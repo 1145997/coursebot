@@ -8,6 +8,10 @@
 
 这些是截图识别及替身状态机验证；本轮未在真实平台自动作答或提交重做，不能声称完整平台重做已实测。截图和 OCR 原文仅留本地 logs，不进入发行包。
 
+独立 exp.3 客户端于 10:52 启动并成功注册 F8；10:53 在实际 2560×1528 课程窗口执行扫描预览，preview_last_ocr.txt 读到单选第 1 题 A 和第 2 题 C 均为 red-x，客户端日志显示逐题批改。只读扫描完成，统计仍为完成 0 节、自动答题 0 题；未启动自动学习、修改答案或提交。凭证为本地 logs/retry_preview_verified.png。
+
+本地 Windows ZIP 含 1099 个条目，完整性检查通过，含 OCR 模型、不含个人配置或日志。BUILD_INFO.json 指向代码 ed6a376，local_changes=false、remote_published=false、settings_included=false；源码 ZIP 单独保存。旧包保留，本轮没有 push、tag 或公开 Release。
+
 记录日期：2026-10-31 至 2026-11-02。以下各轮实测在本地完成，文中的“未推送”等为当时状态；这些修复现归入 v2.0.0-dev.8 预发布版。原始日志、截图和个人配置保留本地。
 
 ## 历史审查
