@@ -1212,6 +1212,8 @@ class CourseBotApp:
             if view.task_completed is False:
                 log("warning", "当前小节任务点为黄色（视频未完成），运行时会自动开始/继续播放")
             if view.exam.detected:
+                if inventory.complete and inventory.quiz_completed is True and not view.exam.retry_required:
+                    log('success', '当前章节测验任务点已完成：开始后处理后续待办，无需再次作答或提交')
                 log(
                     "warning",
                     f"检测到章节测验：{len(view.exam.questions)} 题可见，"

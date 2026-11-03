@@ -51,6 +51,17 @@ def worker():
 
 
 class VideoRecognitionTests(unittest.TestCase):
+    def test_current_chapter_pending_blocks_other_pending_chapters_after_quiz(self):
+        w=worker(); w._activate_accessible=Mock()
+        s=CourseSnapshot('course:chapter@1',quiz_completed=True,pending=[
+            PendingChapter('curchapter','当前节','current'),PendingChapter('curnext','下一节','next')])
+        with patch('coursebot.automation.time.monotonic',return_value=100):
+            self.assertTrue(w._open_accessible_pending(s))
+        with patch('coursebot.automation.time.monotonic',return_value=131):
+            with self.assertRaisesRegex(NavigationFailed,'本节目录仍有待办'):
+                w._open_accessible_pending(s)
+        w._activate_accessible.assert_not_called()
+
     def test_single_player_visual_completion_supplements_unmarked_native_tree(self):
         w=worker(); w._visual_task_evidence=('course:chapter',True)
         s=CourseSnapshot('course:chapter',[CourseVideo('v',1,None,task_required=False)])

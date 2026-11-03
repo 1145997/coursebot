@@ -266,6 +266,12 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
     elif ("题量" in text or any(node.label in {"开始答题", "重新答题"} for node in main_nodes)
           or (any(label in text for label in ("章节测验","学习测验")) and any(cue in text for cue in ("得分", "成绩", "已提交")))):
         snapshot.page_kind = "quiz"
+    if snapshot.page_kind == 'quiz' and markers:
+        statuses = [task_status(marker) for marker in markers]
+        if all(status is True for status in statuses):
+            snapshot.quiz_completed = True
+        elif any(status is False for status in statuses):
+            snapshot.quiz_completed = False
     return snapshot
 
 

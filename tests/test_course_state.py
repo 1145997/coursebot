@@ -26,6 +26,23 @@ def video(key="1", order=1, done=False, current=0, duration=500, paused=True):
 
 
 class WholePageInventoryTests(unittest.TestCase):
+    def test_quiz_completion_is_read_from_current_body_task_marker(self):
+        for label,expected in [('任务点已完成',True),('任务点未完成',False),('任务点',None)]:
+            with self.subTest(label=label):
+                s=snapshot_from_tree(page(Node(automation_id='mainid',children=[Node(name='题量:3'),Node(name=label)])))
+                self.assertEqual(s.page_kind,'quiz')
+                self.assertIs(s.quiz_completed,expected)
+
+    def test_sidebar_completion_does_not_confirm_current_quiz(self):
+        s=snapshot_from_tree(page(Node(automation_id='mainid',children=[Node(name='题量:3')]),
+                                 Node(automation_id='curOther',children=[Node(name='任务点已完成')])))
+        self.assertIsNone(s.quiz_completed)
+
+    def test_completed_video_marker_is_not_quiz_completion(self):
+        s=snapshot_from_tree(page(Node(name='任务点已完成'),player(1),Node(name='2 学习测验',role='option')))
+        self.assertEqual(s.page_kind,'video')
+        self.assertIsNone(s.quiz_completed)
+
     def test_unmarked_video_is_kept_unknown_as_task_but_allowed_as_playback_resource(self):
         snapshot = snapshot_from_tree(page(player(1)))
         v = snapshot.videos[0]

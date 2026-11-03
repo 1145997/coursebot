@@ -50,6 +50,7 @@ class CourseSnapshot:
     next_offscreen: bool | None = None
     next_enabled: bool | None = None
     body_token: str = ""
+    quiz_completed: bool | None = None
 
     def navigation_block(self, quiz_done: bool = False) -> str:
         """只检查能否离开当前节；看到页尾按钮不等于任务已完成。"""
@@ -62,7 +63,7 @@ class CourseSnapshot:
         chapter = self.page_key.split(":")[-1].split("@")[0]
         if any(row.key == f"cur{chapter}" for row in self.pending):
             return "本节目录仍有待办，等待完成状态回写"
-        if (self.quiz_tab_token or self.page_kind == "quiz") and not quiz_done:
+        if (self.quiz_tab_token or self.page_kind == "quiz") and not (quiz_done or self.quiz_completed is True):
             return "本节测验尚未核验完成"
         if not self.videos and not quiz_done and self.page_kind not in {"intro", "empty"}:
             return "尚未确认本节任务完成"

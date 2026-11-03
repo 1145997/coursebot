@@ -152,6 +152,8 @@ class ExamPage:
     confirm_submit: OcrLine | None = None
     cancel: OcrLine | None = None
     result: bool = False
+    passed: bool = False
+    result_evidence: str = ""
     next_button: OcrLine | None = None
     quiz_tab: OcrLine | None = None
     total: int | None = None
@@ -1072,8 +1074,13 @@ def detect_exam_page(
 
     has_result = any("我的答案" in compact_text(t) for t in texts)
     exam.review=has_result
+    exam.passed = bool(has_result and not exam.retry_required and any(
+        l.x0 < width*.72 and compact_text(l.text) in {'任务点已完成','章节测验已完成','测验已通过','已通过','已完成'}
+        for l in lines))
+    if exam.passed:
+        exam.result_evidence = 'visible-completion-label'
     has_score = any(re.search(r"\d+(?:\.\d+)?\s*分", t) for t in texts)
-    exam.result = bool(has_result and (next_button or has_score) and not exam.retry_required)
+    exam.result = bool((exam.passed or (has_result and (next_button or has_score))) and not exam.retry_required)
 
     alerts = [t for t in texts if any(k in t for k in ("请完成所有题目", "还有题目未作答", "请答完", "未作答"))]
     exam.alert = " ".join(alerts[:3])
@@ -1622,7 +1629,7 @@ def ocr_debug_text(view: PageView) -> str:
         f"completion={'yes' if view.completion_line else 'no'}",
         f"task_point={'completed' if view.task_completed else 'pending' if view.task_completed is False else 'unknown'}",
         f"quiz={view.quiz.detected} kind={view.quiz.kind} options={len(view.quiz.options)}",
-        f"exam={view.exam.detected} questions={len(view.exam.questions)} confirm={view.exam.confirm} result={view.exam.result} total={view.exam.total} review={view.exam.review} retry_required={view.exam.retry_required} retry_dialog={view.exam.retry_dialog}",
+        f"exam={view.exam.detected} questions={len(view.exam.questions)} confirm={view.exam.confirm} result={view.exam.result} passed={view.exam.passed} evidence={view.exam.result_evidence} total={view.exam.total} review={view.exam.review} retry_required={view.exam.retry_required} retry_dialog={view.exam.retry_dialog}",
         "exam_feedback=" + repr([(f.question.number, f.question.kind, f.answer, f.verdict, f.evidence) for f in view.exam.feedback]),
         f"quiz_tab={view.exam.quiz_tab.text if view.exam.quiz_tab else '-'}",
         f"next_button={view.next_button.text if view.next_button else '-'}",

@@ -127,6 +127,25 @@ class RetryMemoryTests(unittest.TestCase):
 
 
 class FeedbackVisionTests(unittest.TestCase):
+    def test_completed_result_header_is_positive_evidence(self):
+        image=np.full((1000,1400,3),255,np.uint8)
+        lines=[line('已完成',700,200),line('我的答案:B',100,600)]
+        exam=detect_exam_page(image,lines,1400,1000,False)
+        self.assertTrue(exam.passed and exam.result)
+        self.assertEqual(exam.result_evidence,'visible-completion-label')
+
+    def test_scores_and_correct_answer_alone_are_not_positive_pass_evidence(self):
+        image=np.full((1000,1400,3),255,np.uint8)
+        lines=[line('我的答案:B',100,600),line('正确答案:B',100,650),line('33.3分',700,600)]
+        exam=detect_exam_page(image,lines,1400,1000,False)
+        self.assertTrue(exam.result)
+        self.assertFalse(exam.passed)
+
+    def test_sidebar_completed_label_and_failed_banner_do_not_confirm_success(self):
+        image=np.full((1000,1400,3),255,np.uint8)
+        for lines in [[line('已完成',1100,200),line('我的答案:B',100,600)],
+                      [line('任务点已完成',100,200),line('未达到及格线，请重做',500,300),line('我的答案:B',100,600)]]:
+            self.assertFalse(detect_exam_page(image,lines,1400,1000,False).passed)
     def test_answer_card_border_cannot_become_a_fifth_option(self):
         image = np.full((1000, 1400, 3), 255, np.uint8)
         lines = [line('1【单选题】普通题目', 100, 100)]
@@ -241,6 +260,96 @@ class RetryLLMTests(unittest.TestCase):
 
 
 class RetryFlowTests(unittest.TestCase):
+    def test_unchanged_correct_last_question_accepts_new_native_completion_after_submit(self):
+        q=question('3'); view=page([q],total=3,result=True); view.exam.review=True
+        view.exam.feedback=[ExamFeedback(q,['A'],'correct')]
+        w,frame=worker(view); w._click_line=Mock(); w._browser_reader=Mock()
+        w._course_controller.page_key='course:chapter@1'
+        w._browser_reader.read.side_effect=[CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=False),
+            CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=True)]
+        _,result=AutomationWorker._submit_exam(w,view,frame,previous_feedback=(('1',('A',),'wrong'),('3',('A',),'correct')))
+        self.assertTrue(result.exam.passed)
+        w._click_line.assert_called_once()
+        w._scroll_exam_to_top.assert_not_called()
+
+    def test_already_passed_result_is_accepted_without_answering_even_when_auto_quiz_off(self):
+        view=page([question('3')],total=3,result=True); view.exam.review=True
+        w,frame=worker(view); w.settings.auto_quiz=False; w._browser_reader=Mock()
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=True)
+        w._select_exam_options=Mock()
+        self.assertTrue(w._handle_exam(view,frame))
+        self.assertTrue(w._chapter_quiz_done)
+        w.llm.solve.assert_not_called(); w._select_exam_options.assert_not_called(); w._submit_exam.assert_not_called()
+
+    def test_already_completed_result_is_not_submitted_again(self):
+        view=page([question('3')],result=True); view.exam.review=True
+        w,frame=worker(view); w._click_line=Mock(); w._browser_reader=Mock()
+        w._course_controller.page_key='course:chapter@1'
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=True)
+        _,result=AutomationWorker._submit_exam(w,view,frame,previous_feedback=())
+        self.assertTrue(result.exam.passed)
+        w._click_line.assert_not_called()
+
+    def test_completion_from_another_chapter_is_not_accepted(self):
+        view=page([],result=True); view.exam.review=True
+        w,frame=worker(view); w._browser_reader=Mock(); w._course_controller.page_key='course:chapter'
+        w._browser_reader.read.return_value=CourseSnapshot('course:other',page_kind='quiz',quiz_completed=True)
+        with self.assertRaisesRegex(NavigationFailed,'章节已变化'):
+            w._confirm_exam_result(view)
+        self.assertFalse(view.exam.passed)
+
+    def test_native_incomplete_or_false_status_cannot_be_replaced_by_visible_success_text(self):
+        for s in [CourseSnapshot('course:chapter',complete=False,quiz_completed=True),
+                  CourseSnapshot('course:chapter',quiz_completed=False)]:
+            view=page([],result=True); view.exam.review=True; view.exam.passed=True
+            view.exam.result_evidence='visible-completion-label'
+            w,frame=worker(view); w._browser_reader=Mock(); w._browser_reader.read.return_value=s
+            self.assertFalse(w._confirm_exam_result(view))
+
+    def test_changed_grading_still_waits_for_native_task_completion(self):
+        q=question(); view=page([q],total=1,result=True); view.exam.review=True
+        view.exam.feedback=[ExamFeedback(q,['B'],'correct')]
+        w,frame=worker(view); w._browser_reader=Mock(); w._click_line=Mock()
+        w._course_controller.page_key='course:chapter@1'
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=False)
+        with self.assertRaisesRegex(NavigationFailed,'未确认新的批改'):
+            AutomationWorker._submit_exam(w,view,frame,previous_feedback=(('1',('A',),'wrong'),))
+        w._click_line.assert_called_once()
+        self.assertFalse(w._chapter_quiz_done)
+
+    def test_header_completion_is_read_when_last_visible_feedback_has_not_changed(self):
+        q=question('3'); bottom=page([q],total=3,result=True); bottom.exam.review=True
+        bottom.exam.feedback=[ExamFeedback(q,['A'],'correct')]
+        top=page([],total=3,result=True); top.exam.review=True; top.exam.passed=True
+        top.exam.result_evidence='visible-completion-label'
+        w,frame=worker(bottom); stage=[False]; w._click_line=Mock()
+        w._scan.side_effect=lambda _:top if stage[0] else bottom
+        def scroll_top():
+            stage[0]=True
+            return frame
+        w._scroll_exam_to_top.side_effect=scroll_top
+        _,result=AutomationWorker._submit_exam(w,bottom,frame,previous_feedback=(('3',('A',),'correct'),))
+        self.assertTrue(result.exam.passed)
+        w._click_line.assert_called_once(); w._scroll_exam_to_top.assert_called_once()
+
+    def test_native_completed_quiz_continues_to_pending_flow_without_llm_or_submit(self):
+        view=page([question('3')],result=True); view.exam.review=True
+        w,frame=worker(view); w.settings.auto_quiz=False; w._browser_reader=Mock()
+        snapshot=CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=True)
+        w._browser_reader.read.return_value=snapshot; w._open_accessible_pending=Mock(return_value=True)
+        self.assertTrue(w._handle_accessible_nonvideo(snapshot))
+        w._open_accessible_pending.assert_called_once()
+        w.llm.solve.assert_not_called(); w._submit_exam.assert_not_called()
+
+    def test_readonly_inspection_confirms_passed_quiz_without_resolving_questions(self):
+        view=page([question('3')],result=True); view.exam.review=True
+        w,frame=worker(view); w.capture=Mock(); w._browser_reader=Mock()
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=True)
+        w._collect_exam_review=Mock()
+        w._inspect_exam_review()
+        w._collect_exam_review.assert_not_called(); w._submit_exam.assert_not_called()
+        self.assertIn('已通过',w._stop_reason)
+
     def test_four_choice_wrong_answers_accumulate_until_only_untried_choice_remains(self):
         q=question(selected='A')
         q.options += [QuizOption('C','选项丙',line('丙',160,460)), QuizOption('D','选项丁',line('丁',160,540))]
