@@ -1,6 +1,6 @@
-# 网课自动学习助手（CourseBot）v2.0.0-dev.9
+# 网课自动学习助手（CourseBot）v2.0.0-exp.1
 
-> 当前本地开发版 dev.9 增加原像素分块 OCR、按需增强补读、缩放自适应选项定位和输入失败恢复。最近公开版本为 dev.8。适配范围、性能和剩余限制见 [兼容性记录](docs/COMPATIBILITY.md)。
+> 当前为本地实验版 exp.1，增加长正文页尾导航、学习视频/学习测验标签兼容和 UIA 正文诊断。最近公开版本为 dev.8。实验开关、验证与限制见 [实验版说明](docs/EXPERIMENTAL.md)；保留 dev.9 的分辨率适配。
 >
 > [下载 v2.0.0-dev.8](https://github.com/1145997/coursebot/releases/tag/v2.0.0-dev.8) · [Windows 免安装包](https://github.com/1145997/coursebot/releases/download/v2.0.0-dev.8/CourseBot-v2.0.0-dev.8-win64.zip) · [更新记录](RELEASE_NOTES.md) · [实测范围](docs/VALIDATION.md)
 
@@ -13,6 +13,9 @@ Windows 桌面端网课自动化工具：
 ---
 
 ## 本版更新
+
+- **长正文实验（exp.1）**：优先定位正文页尾控件，不可用时分步滚动正文；静止画面不当作末节，按钮出现也须核验当前任务完成。支持「学习视频 / 学习测验」标签。
+- **实验检查入口**：在「运行设置 → 实验」启用或关闭长页导航，点击「从顶部检查页尾（不切换）」只滚动定位。扫描预览同时保存正文节点和题面覆盖诊断；这份 UIA 导出不参与自动作答。
 
 - **跨电脑适配（dev.9，本地）**：高分辨率原像素重叠分块，识别坐标还原并去重；小字或低置信度时增强补读。按钮按真实尺寸与文字大小定位。截图和输入统一物理坐标，窗口位置、尺寸、DPI 改变后撤销旧动作。定位失败先等待、重读页面后继续；不在未确认的位置点击。详见 [适配记录](docs/COMPATIBILITY.md)。
 
@@ -30,7 +33,7 @@ Windows 桌面端网课自动化工具：
 - **视频弹题**：增加独立 OCR 巡检；限制选项识别范围，漏字时局部补读；明确题型不受讲义文字或括号影响。
 - **选中和提交核验**：单选/判断只检查真正圆钮内的颜色，避免蓝色讲义造成误判；确认选中后提交，未知反馈有限重试。
 
-已在 Windows + Edge 的超星课程页面验证多视频交接、目录待办、两节共 16 道章节测验，以及原失败判断题的提交与恢复播放；当前 155 项回归测试通过。悬浮窗已验证最小化保留、恢复主界面、关闭同步设置及真实扫描时间同步。其他平台、页面布局和题型需单独验证。详见 [验证记录](docs/VALIDATION.md)。
+已在 Windows + Edge 的超星课程页面验证多视频交接、目录待办、两节共 16 道章节测验，以及原失败判断题的提交与恢复播放；当前 183 项回归测试通过。悬浮窗已验证最小化保留、恢复主界面、关闭同步设置及真实扫描时间同步。其他平台、页面布局和题型需单独验证。详见 [验证记录](docs/VALIDATION.md)。
 
 ## 1. 主要功能
 
@@ -257,10 +260,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1
 
 产物：
 
-- `dist\CourseBot-v2.0.0-dev.9-win64\CourseBot\CourseBot.exe`
-- `release\CourseBot-v2.0.0-dev.9-win64\`
-- `release\CourseBot-v2.0.0-dev.9-win64.zip`
-- `release\CourseBot-v2.0.0-dev.9-win64.sha256`
+- `dist\CourseBot-v2.0.0-exp.1-win64\CourseBot\CourseBot.exe`
+- `release\CourseBot-v2.0.0-exp.1-win64\`
+- `release\CourseBot-v2.0.0-exp.1-win64.zip`
+- `release\CourseBot-v2.0.0-exp.1-win64.sha256`
 
 脚本从 `coursebot/__init__.py` 读取版本，包含 `BUILD_INFO.json` 和验证记录，不打包个人配置或日志。已有同名产物时拒绝覆盖；重复构建可使用 `-Label` 指定新后缀。打包不会自动推送 Git 或发布 GitHub Release。
 
@@ -325,4 +328,4 @@ logs/
 python -m unittest discover -s tests -v
 ```
 
-155 项测试覆盖多播放器选择、任务点关联、相同时长、原生动作、失效控件、加载等待、弹题巡检、漏字补读、蓝色背景、选中/反馈核验，以及悬浮窗抓帧排除、异常恢复、长时间等待前台和恢复后的旧动作撤销。测试使用桌面输入替身，不操作真实浏览器；客户端实页结果另见 [验证记录](docs/VALIDATION.md)。
+183 项测试覆盖多播放器选择、任务点关联、相同时长、原生动作、失效控件、加载等待、弹题巡检、漏字补读、蓝色背景、选中/反馈核验，以及悬浮窗抓帧排除、异常恢复、长时间等待前台和恢复后的旧动作撤销。测试使用桌面输入替身，不操作真实浏览器；客户端实页结果另见 [验证记录](docs/VALIDATION.md)。

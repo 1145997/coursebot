@@ -89,11 +89,12 @@ class AutomationWorker(threading.Thread):
         window: WindowInfo,
         out_queue: queue.Queue,
         stop_event: threading.Event,
-        *, verify_exam_only: bool = False,
+        *, verify_exam_only: bool = False, inspect_footer_only: bool = False,
     ):
         super().__init__(daemon=True, name="coursebot-automation")
         self.settings = settings
         self.verify_exam_only = verify_exam_only
+        self.inspect_footer_only = inspect_footer_only
         self.window = window
         self.queue = out_queue
         self.stop_event = stop_event
@@ -285,6 +286,9 @@ class AutomationWorker(threading.Thread):
             if self.settings.dry_run:
                 self._log("试运行模式：只识别、不点击", "warning")
             self._preflight()
+            if self.inspect_footer_only:
+                self._inspect_footer()
+                return
             if self.verify_exam_only:
                 self._verify_answered_exam()
                 return
@@ -305,6 +309,52 @@ class AutomationWorker(threading.Thread):
         finally:
             self._cleanup()
             self._emit("stopped", reason=self._stop_reason)
+
+    def _inspect_footer(self) -> None:
+        """实验入口只滚动及诊断，绝不调用作答或下一节操作。"""
+        while not self.stop_event.is_set():
+            try:
+                self._inspect_footer_once()
+                return
+            except ForegroundRecheck:
+                self._log('输入或页面状态变化，重新检查页尾','warning')
+        raise StopAutomation()
+
+    def _inspect_footer_once(self) -> None:
+        if self.capture is None:
+            self._prepare_window_capture()
+        if self._browser_reader is None:
+            self._browser_reader = BrowserAccessibility(self.window)
+        snapshot = self._browser_reader.read()
+        if not snapshot.complete:
+            raise NavigationFailed(snapshot.problem or '无法读取完整课程正文')
+        if self.settings.dry_run:
+            self._log(f'试运行只读取页尾信息：{snapshot.next_label or "未读取到控件"}；不滚动或切换')
+            self._stop_reason = '试运行页尾检查完成，未滚动或切换'
+            return
+        origin=snapshot.page_key
+        self._require_input_foreground()
+        try:
+            moved=bool(snapshot.body_token and self._browser_reader.scroll_body_to_start(snapshot.body_token))
+        except AccessibilityActionError:
+            moved=False
+        if moved:
+            self._sleep(.4)
+        else:
+            self._scroll_exam_to_top(max_rounds=40)
+        snapshot=self._browser_reader.read()
+        if not snapshot.complete or snapshot.page_key != origin:
+            raise NavigationFailed('回到顶部时章节或正文已变化，已撤销检查')
+        self._log('已回到正文顶部，开始检查长页页尾')
+        frame,view,snapshot = self._seek_footer(snapshot)
+        self._save_debug(frame,view,'footer_inspection')
+        if self.settings.save_debug_frames:
+            (LOG_DIR/'footer_uia.json').write_text(json.dumps(self._browser_reader.diagnostic_tree(),ensure_ascii=False,indent=2),encoding='utf-8')
+        block = snapshot.navigation_block(self._chapter_quiz_done) if snapshot else '未确认任务完成'
+        self._log(f"已定位页尾：{snapshot.next_label if snapshot and snapshot.next_token else view.next_button.text}；仅检查，未切换章节",'success')
+        if block:
+            self._log(f'当前仍不可自动离开：{block}','warning')
+        self._stop_reason = '页尾检查完成，未作答或切换章节'
 
     def _verify_answered_exam(self) -> None:
         """用户已作答测验的独立核验入口；不调用 LLM，也不改动选项。"""
@@ -537,7 +587,7 @@ class AutomationWorker(threading.Thread):
             crop = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
             lines = self.ocr.full(crop)
             for line in lines:
-                if "章节测验" not in line.text:
+                if not any(label in line.text for label in ("章节测验","学习测验")):
                     continue
                 return OcrLine(
                     line.text,
@@ -1042,6 +1092,8 @@ class AutomationWorker(threading.Thread):
                 return True
             now = time.monotonic()
         if snapshot.page_key != self._course_controller.page_key:
+            if snapshot.page_key.split('@')[0] != self._course_controller.page_key.split('@')[0]:
+                self._chapter_quiz_done = False
             self._reset_video_tracking()
             self._video_retry_count = 0
             self._last_video_retry = 0
@@ -1171,6 +1223,8 @@ class AutomationWorker(threading.Thread):
             self._click_line(view.quiz_entry, "进入章节测验")
             self._sleep(1)
             return True
+        if self.settings.experimental_navigation and snapshot.page_kind in {'intro','empty'}:
+            return self._navigate_footer(snapshot)
         if snapshot.page_kind == "empty" and self._click_empty_next(view):
             return True
         if snapshot.page_kind == "intro" and self._click_intro_next(view):
@@ -1195,6 +1249,12 @@ class AutomationWorker(threading.Thread):
         if not pending:
             if snapshot.pending:
                 raise NavigationFailed("本节视频已完成，但仍有其他类型任务，未找到可处理入口")
+            if self.settings.experimental_navigation:
+                if snapshot.quiz_tab_token and not self._chapter_quiz_done:
+                    if self._activate_accessible(snapshot.quiz_tab_token,'核验本节测验后再离开'):
+                        self._sleep(1)
+                    return True
+                return self._navigate_footer(snapshot)
             self._stop_reason = "整页目录未发现橙色待办"
             raise StopAutomation()
         target = pending[0]
@@ -1213,6 +1273,128 @@ class AutomationWorker(threading.Thread):
                 self._log(f"进入橙色待办：{target.title}；重新盘点正文")
                 return True
         raise NavigationFailed("已操作橙色目录，但未确认章节切换，停止重复点击")
+
+    def _seek_footer(self, snapshot: CourseSnapshot | None = None):
+        """UIA 先显露页尾；否则仅在正文滚动。静止画面不能证明到达末节。"""
+        origin = snapshot.page_key if snapshot else None
+        reveals = 0
+        native_end_tried = False
+        previous = None
+        stalls = 0
+        view = None
+        for step in range(64):
+            self._check_stop()
+            self._require_input_foreground()
+            if self._browser_reader:
+                snapshot = self._browser_reader.read()
+                if not snapshot.complete or not snapshot.page_key:
+                    raise NavigationFailed(snapshot.problem or '寻找页尾时清单不完整，未切换')
+                if origin is None:
+                    origin = snapshot.page_key
+                if snapshot.page_key != origin:
+                    raise NavigationFailed('寻找页尾期间章节已变化，已撤销本次导航')
+                bounds = snapshot.next_bounds
+                visible = bounds and self.window.contains(int((bounds[0]+bounds[2])/2),int((bounds[1]+bounds[3])/2))
+                if snapshot.next_token and snapshot.next_offscreen is not True and visible:
+                    frame = self._grab()
+                    return frame,self._scan(frame,track_time=False),snapshot
+                if snapshot.next_token and reveals < 2:
+                    reveals += 1
+                    try:
+                        self._require_input_foreground()
+                        self._browser_reader.reveal(snapshot.next_token)
+                        self._log('已请求显露正文页尾，重新读取位置后复核')
+                    except AccessibilityActionError as exc:
+                        self._log(str(exc),'warning')
+                    self._sleep(.35)
+                    continue
+                if snapshot.body_token and not native_end_tried:
+                    native_end_tried = True
+                    try:
+                        self._require_input_foreground()
+                        if self._browser_reader.scroll_body_to_end(snapshot.body_token):
+                            self._log('已滚动正文容器到页尾，等待内容和按钮加载')
+                            self._sleep(.5)
+                            continue
+                    except AccessibilityActionError as exc:
+                        self._log(str(exc),'warning')
+                        continue
+            frame = self._grab()
+            signature = self._content_signature(frame)
+            changed = previous is None or float(np.mean(cv2.absdiff(previous,signature))) > .7
+            stalls = 0 if changed else stalls+1
+            previous = signature
+            # UIA 不暴露按钮时才用 OCR；长文滚动期间无需每次重复整页 OCR。
+            if step % 4 == 0 or stalls:
+                view = self._scan(frame,track_time=False)
+                if self._visible_footer_line(frame,view):
+                    return frame,view,snapshot
+            if stalls >= 5:
+                self._save_debug(frame,view,'footer_not_confirmed')
+                raise NavigationFailed('正文连续滚动无变化，但未确认下一节按钮；没有当作末节或继续点击')
+            self._status('navigating',f'查找正文页尾（{step+1}/64），不滚动目录')
+            anchor=.58 if stalls >= 2 else .35
+            self._scroll_screen(self.window.left+int(self.window.width*anchor),self.window.top+int(self.window.height*.72),-max(4,min(10,self.window.height//180)))
+            self._sleep(.35)
+        raise NavigationFailed('长正文查找达到上限，尚未确认页尾导航；未切换章节')
+
+    @staticmethod
+    def _visible_footer_line(frame: Frame, view: PageView) -> OcrLine | None:
+        line=view.next_button
+        if not line or line.x1>=frame.width*.76 or line.cy<=frame.height*.45:
+            return None
+        paired=any(compact_text(l.text) in {'上一节','上一页'} and abs(l.cy-line.cy)<max(25,line.height*2) for l in view.lines)
+        crop=frame.image[max(0,line.y0-12):min(frame.height,line.y1+12),max(0,line.x0-20):min(frame.width,line.x1+20)]
+        blue=0
+        if crop.size:
+            hsv=cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
+            blue=float(((hsv[:,:,0]>85)&(hsv[:,:,0]<140)&(hsv[:,:,1]>75)).mean())
+        return line if paired or blue>.2 else None
+
+    def _navigate_footer(self, snapshot: CourseSnapshot) -> bool:
+        if not self.settings.auto_next or self.sections_finished >= self.settings.max_sections:
+            self._stop_reason = '自动下一节已关闭或已达到连续学习上限'
+            raise StopAutomation()
+        block = snapshot.navigation_block(self._chapter_quiz_done)
+        if block:
+            raise NavigationFailed(block+'；未点击页尾下一节')
+        if self.settings.dry_run:
+            self._stop_reason = '试运行不滚动或切换页尾'
+            raise StopAutomation()
+        frame,view,located = self._seek_footer(snapshot)
+        fresh = self._browser_reader.read()
+        if not fresh.complete or fresh.page_key != snapshot.page_key:
+            raise NavigationFailed('定位页尾后章节或清单改变，未点击旧按钮')
+        block = fresh.navigation_block(self._chapter_quiz_done)
+        if block or fresh.next_enabled is False:
+            raise NavigationFailed((block or '下一节按钮不可用')+'；未切换')
+        if len(fresh.diagnostics.get('footer_candidates',[]))>1:
+            raise NavigationFailed('正文存在多个不同的页尾候选，尚未确认目标；未猜测点击')
+        if fresh.next_token:
+            if not self._activate_accessible(fresh.next_token,'正文页尾下一节'):
+                return True
+        elif view.next_button:
+            # 刷新期间原坐标可能已滚动；用最新截图重新定位，不复用 seek 返回的框。
+            current_frame=self._grab()
+            current_view=self._scan(current_frame,track_time=False)
+            current_line=self._visible_footer_line(current_frame,current_view)
+            if not current_line or (current_view.exam.detected and not current_view.exam.result) or current_view.quiz.detected:
+                raise NavigationFailed('页尾按钮已变化，未复用旧坐标')
+            self._click_line(current_line,'正文页尾下一节')
+        else:
+            raise NavigationFailed('页尾控件未确认，未执行导航')
+        self._log('已操作正文页尾，等待确认章节身份；不重复点击')
+        for _ in range(15):
+            self._sleep(.8)
+            check=self._browser_reader.read()
+            if check.complete and check.page_key and check.page_key != fresh.page_key:
+                self.sections_finished += 1
+                self._chapter_quiz_done = False
+                self._reset_video_tracking()
+                self._emit('stats',sections=self.sections_finished,quizzes=self.quizzes_solved)
+                self._log('已确认页尾导航进入新章节，重新盘点正文','success')
+                return True
+        raise NavigationFailed('已操作页尾，但未确认章节改变；停止重复点击')
 
     def _refresh_geometry(self, force: bool = False) -> bool:
         now = time.time()
@@ -3581,6 +3763,10 @@ class AutomationWorker(threading.Thread):
                 if self._audit_outline_large(frame, view):
                     self.completion_handled = False
                     return True
+                if self.settings.experimental_navigation:
+                    frame,view,_ = self._seek_footer()
+                    target_button = view.next_button
+            if not target_button and not target_row:
                 self._status("finished", "已经是最后一节")
                 self._log("没有找到下一节，可能已到课程最后一节", "success")
                 self._stop_reason = "已到最后一节"

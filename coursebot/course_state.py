@@ -37,6 +37,29 @@ class CourseSnapshot:
     video_tab_selected: bool | None = None
     diagnostics: dict = field(default_factory=dict)
     page_kind: str = "unknown"
+    next_token: str = ""
+    next_label: str = ""
+    next_bounds: tuple[float, float, float, float] | None = None
+    next_offscreen: bool | None = None
+    next_enabled: bool | None = None
+    body_token: str = ""
+
+    def navigation_block(self, quiz_done: bool = False) -> str:
+        """只检查能否离开当前节；看到页尾按钮不等于任务已完成。"""
+        if not self.complete or not self.page_key:
+            return self.problem or "整页清单不完整"
+        if self.popup_quiz:
+            return "当前视频弹题尚未完成"
+        if any(video.completed is not True for video in self.videos):
+            return "本节仍有未完成或状态未知的视频"
+        chapter = self.page_key.split(":")[-1].split("@")[0]
+        if any(row.key == f"cur{chapter}" for row in self.pending):
+            return "本节目录仍有待办，等待完成状态回写"
+        if (self.quiz_tab_token or self.page_kind == "quiz") and not quiz_done:
+            return "本节测验尚未核验完成"
+        if not self.videos and not quiz_done and self.page_kind not in {"intro", "empty"}:
+            return "尚未确认本节任务完成"
+        return ""
 
     def inventory_text(self) -> str:
         done = [str(v.order) for v in self.videos if v.completed is True]

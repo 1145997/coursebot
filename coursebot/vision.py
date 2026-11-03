@@ -515,7 +515,7 @@ def find_quiz_tab(lines: Iterable[OcrLine], width: int, height: int) -> OcrLine 
     candidates = []
     for line in lines:
         text = compact_text(line.text)
-        if "章节测验" not in text:
+        if not any(label in text for label in ("章节测验","学习测验")):
             continue
         if line.y0 > height * 0.28:
             continue

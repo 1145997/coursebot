@@ -219,6 +219,7 @@ class CourseBotApp:
         self.var_overlay = tk.BooleanVar(value=s.progress_overlay)
         self.var_preview = tk.BooleanVar(value=s.preview_enabled)
         self.var_debug = tk.BooleanVar(value=s.save_debug_frames)
+        self.var_experimental_nav = tk.BooleanVar(value=s.experimental_navigation)
         self.var_max_sections = tk.StringVar(value=str(s.max_sections))
         self.var_stall = tk.StringVar(value=f"{s.stall_seconds:g}")
         self.var_margin = tk.StringVar(value=f"{s.completion_margin:g}")
@@ -430,12 +431,15 @@ class CourseBotApp:
         self.tab_run = tk.Frame(self.notebook, bg=CARD)
         self.tab_llm = tk.Frame(self.notebook, bg=CARD)
         self.tab_adv = tk.Frame(self.notebook, bg=CARD)
+        self.tab_experimental = tk.Frame(self.notebook, bg=CARD)
         self.notebook.add(self.tab_run, text=" 运行 ")
         self.notebook.add(self.tab_llm, text=" LLM ")
         self.notebook.add(self.tab_adv, text=" 高级 ")
+        self.notebook.add(self.tab_experimental, text=" 实验 ")
         self._build_run_tab()
         self._build_llm_tab()
         self._build_adv_tab()
+        self._build_experimental_tab()
 
         # 日志
         log_card = self.card(self.root)
@@ -725,6 +729,22 @@ class CourseBotApp:
         self.label(f, "保留已有选择，不调用模型；仍有未选题时不提交。",
                    font=self.font_tiny, fg=MUTED).grid(row=10, column=0, columnspan=2, sticky="w")
 
+    def _build_experimental_tab(self) -> None:
+        f=self.tab_experimental
+        f.configure(padx=self.px(12),pady=self.px(12))
+        tk.Checkbutton(f,text='启用长正文页尾导航（实验）',variable=self.var_experimental_nav,
+            font=self.font_body,bg=CARD,fg=TEXT,activebackground=CARD,activeforeground=TEXT,
+            selectcolor=INPUT_BG,highlightthickness=0,bd=0,anchor='w').pack(anchor='w')
+        self.label(f,'本节任务完成后，优先定位正文页尾的下一节；按钮不可见时滚动正文查找。',
+            font=self.font_tiny,fg=MUTED,wraplength=self.px(330),justify='left').pack(anchor='w',pady=self.px(10))
+        self.footer_check_btn=self.button(f,'从顶部检查页尾（不切换）',lambda:self.start(inspect_footer_only=True),
+            'secondary',font=self.font_tiny)
+        self.footer_check_btn.pack(anchor='w',pady=self.px(8))
+        self.label(f,'检查只滚动定位，不播放、不作答、不点击下一节。任务未完成也可以检查。',
+            font=self.font_tiny,fg=MUTED,wraplength=self.px(330),justify='left').pack(anchor='w',pady=self.px(8))
+        self.label(f,'扫描预览会保存正文控件诊断，便于核对长页按钮、题目文字和位置；树完整不代表题目完整。',
+            font=self.font_tiny,fg=MUTED,wraplength=self.px(330),justify='left').pack(anchor='w',pady=self.px(8))
+
     def _separator(self, parent: tk.Widget, row: int) -> None:
         line = tk.Frame(parent, bg=BORDER, height=1)
         line.grid(row=row, column=0, columnspan=2, sticky="ew", pady=self.px(8))
@@ -805,6 +825,7 @@ class CourseBotApp:
         self.var_overlay.set(s.progress_overlay)
         self.var_preview.set(s.preview_enabled)
         self.var_debug.set(s.save_debug_frames)
+        self.var_experimental_nav.set(s.experimental_navigation)
         self.var_max_sections.set(str(s.max_sections))
         self.var_stall.set(f"{s.stall_seconds:g}")
         self.var_margin.set(f"{s.completion_margin:g}")
@@ -850,6 +871,7 @@ class CourseBotApp:
         s.progress_overlay = bool(self.var_overlay.get())
         s.preview_enabled = bool(self.var_preview.get())
         s.save_debug_frames = bool(self.var_debug.get())
+        s.experimental_navigation = bool(self.var_experimental_nav.get())
         s.max_sections = int(num(self.var_max_sections, "最多连续学习", s.max_sections, 1, 500, int))
         s.stall_seconds = num(self.var_stall, "无进度判定", s.stall_seconds, 4, 300)
         s.completion_margin = num(self.var_margin, "结束判定余量", s.completion_margin, 0.5, 60)
@@ -1102,6 +1124,9 @@ class CourseBotApp:
             (LOG_DIR / "preview_inventory.json").write_text(
                 json.dumps(asdict(inventory), ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            diagnostic=reader.diagnostic_tree()
+            (LOG_DIR/'preview_uia.json').write_text(json.dumps(diagnostic,ensure_ascii=False,indent=2),encoding='utf-8')
+            log('info',f"正文诊断：{diagnostic['node_count']} 节点；题号线索 {diagnostic['question_headers']}；选择控件 {diagnostic['choice_controls']}；页尾候选 {len(inventory.diagnostics.get('footer_candidates',[]))}")
             if inventory.complete and inventory.page_key:
                 log("info", inventory.inventory_text())
             else:
@@ -1214,7 +1239,7 @@ class CourseBotApp:
             self.queue.put({"type": "llm_test", "ok": False, "error": str(exc)})
 
     # ------------------------------------------------------------------ 运行控制
-    def start(self, *, verify_exam_only: bool = False) -> None:
+    def start(self, *, verify_exam_only: bool = False, inspect_footer_only: bool = False) -> None:
         if self.running:
             return
         win = self.selected_window
@@ -1224,7 +1249,7 @@ class CourseBotApp:
         if not self._collect_settings(strict=True):
             return
         if (
-            not verify_exam_only and self.settings.auto_quiz
+            not verify_exam_only and not inspect_footer_only and self.settings.auto_quiz
             and self.settings.llm_mode != "local"
             and not self.settings.api_key
         ):
@@ -1245,6 +1270,7 @@ class CourseBotApp:
         self.stop_btn.configure(state="normal", bg="#3a1720")
         self.start_btn.configure(state="disabled", bg="#244b36", text="运行中…")
         self.verify_exam_btn.configure(state="disabled")
+        self.footer_check_btn.configure(state="disabled")
         self.running = True
         self.state_text.configure(text="正在启动…")
         self.time_text.configure(text="--:-- / --:--", fg=MUTED)
@@ -1253,7 +1279,7 @@ class CourseBotApp:
         self._apply_progress_overlay()
         self._append_log(
             "info",
-            f"{'核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
+            f"{'检查正文页尾（不切换）' if inspect_footer_only else '核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
         )
         focus_window(win.hwnd)
         overlap = self._root_overlaps(win)
@@ -1265,7 +1291,7 @@ class CourseBotApp:
         if self.settings.dry_run:
             self._append_log("dry", "试运行：日志中的“将点击”不会实际移动鼠标。")
         self.worker = AutomationWorker(copy.copy(self.settings), win, self.queue, self.stop_event,
-                                       verify_exam_only=verify_exam_only)
+                                       verify_exam_only=verify_exam_only,inspect_footer_only=inspect_footer_only)
         self.worker.start()
 
     def _minimize_self(self) -> None:
@@ -1307,6 +1333,7 @@ class CourseBotApp:
         self._last_error_reason = reason
         self.start_btn.configure(state="normal", bg=ACCENT, text="开始自动学习")
         self.verify_exam_btn.configure(state="normal")
+        self.footer_check_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled", text="停止  F8")
         self.header_status.configure(text="已停止" if "出错" not in reason else "异常停止", fg=MUTED)
         self.state_text.configure(text="已停止" if "出错" not in reason else "异常停止")

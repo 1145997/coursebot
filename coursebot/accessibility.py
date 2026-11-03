@@ -9,6 +9,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
+import math
 
 from .course_state import CourseSnapshot, CourseVideo, PendingChapter
 from .vision import parse_time_text
@@ -29,6 +30,9 @@ class AccessibleNode:
     token: str = ""
     children: list[AccessibleNode] = field(default_factory=list)
     selected: bool | None = None
+    bounds: tuple[float, float, float, float] | None = None
+    offscreen: bool | None = None
+    enabled: bool | None = None
 
     @property
     def label(self) -> str:
@@ -92,6 +96,43 @@ def select_course_document(root: AccessibleNode) -> AccessibleNode | None:
         if page_identity(node) and any(child.automation_id.startswith("cur") for child in node.walk()):
             return node
     return None
+
+
+def cached_bounds(value) -> tuple[float, float, float, float] | None:
+    """UIA 属性数组为 x/y/width/height；对外统一成 left/top/right/bottom。"""
+    try:
+        if all(hasattr(value, key) for key in ("left", "top", "right", "bottom")):
+            bounds = tuple(float(getattr(value,key)) for key in ("left","top","right","bottom"))
+        elif isinstance(value,(tuple,list)) and len(value) == 4:
+            x,y,w,h = map(float,value)
+            bounds = (x,y,x+w,y+h)
+        else:
+            return None
+        return bounds if all(math.isfinite(n) for n in bounds) and bounds[2]>bounds[0] and bounds[3]>bounds[1] else None
+    except (TypeError,ValueError):
+        return None
+
+
+def footer_candidates(root: AccessibleNode) -> list[AccessibleNode]:
+    result = []
+    def visit(node, blocked=False):
+        parsed = urlparse(node.value or node.name) if node.kind == 'DocumentControl' else None
+        blocked = (blocked or is_player(node) or node.automation_id.startswith("cur") or
+                   node.automation_id in {"coursetree","chapterList","prev_tab"} or
+                   bool(parsed and any(part in parsed.path for part in ('/work/','/quiz/','/exam/'))))
+        if blocked:
+            return
+        label = re.sub(r"\s+", "", node.label)
+        interactive = node.kind in {"ButtonControl","HyperlinkControl"} or node.role in {"button","link"}
+        known_id = node.automation_id.lower() in {"next","nextchapter","nextpage","nextbtn"}
+        if label in {"下一节","下一页"} and node.token and (interactive or known_id):
+            result.append(node)
+            return  # 不重复登记按钮内同名的文字节点。
+        for child in node.children:
+            visit(child,blocked)
+    visit(root)
+    # 多个不同入口时不能猜；由诊断报告候选，正文滚动后再复核。
+    return result
 
 
 def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str = "") -> CourseSnapshot:
@@ -175,16 +216,24 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
         tab_nodes += [node for node in tab_bar.walk() if re.fullmatch(r"dct\d+", node.automation_id)]
     if not snapshot.videos:
         video_tab = next((node for node in tab_nodes if
-                          re.fullmatch(r"\d*\s*视频", node.label) and node.token), None)
+                          re.fullmatch(r"\d*\s*(?:学习)?视频", node.label) and node.token), None)
         if video_tab:
             snapshot.video_tab_token = video_tab.token
             snapshot.video_tab_selected = video_tab.selected
     quiz_tab = next((node for node in tab_nodes if
-                     re.fullmatch(r"\d*\s*章节测验", node.label) and node.token), None)
+                     re.fullmatch(r"\d*\s*(?:章节测验|学习测验)", node.label) and node.token), None)
     if quiz_tab:
         snapshot.quiz_tab_token = quiz_tab.token
     main = next((node for node in ordered if node.automation_id == "mainid"), root)
     main_nodes = list(main.walk())
+    snapshot.body_token = main.token if main is not root else root.token
+    navigation = footer_candidates(root)
+    snapshot.diagnostics["footer_candidates"] = [dict(label=n.label,token=n.token,bounds=n.bounds,
+            offscreen=n.offscreen,enabled=n.enabled) for n in navigation]
+    if len(navigation) == 1:
+        footer = navigation[0]
+        snapshot.next_token, snapshot.next_label = footer.token, footer.label
+        snapshot.next_bounds, snapshot.next_offscreen, snapshot.next_enabled = footer.bounds, footer.offscreen, footer.enabled
     text = " ".join(node.label for node in main_nodes)
     if snapshot.videos:
         snapshot.page_kind = "video"
@@ -193,7 +242,7 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
     elif any(cue in text for cue in ("本章学习目标", "通过本章", "你需要掌握")):
         snapshot.page_kind = "intro"
     elif ("题量" in text or any(node.label in {"开始答题", "重新答题"} for node in main_nodes)
-          or ("章节测验" in text and any(cue in text for cue in ("得分", "成绩", "已提交")))):
+          or (any(label in text for label in ("章节测验","学习测验")) and any(cue in text for cue in ("得分", "成绩", "已提交")))):
         snapshot.page_kind = "quiz"
     return snapshot
 
@@ -250,6 +299,7 @@ class BrowserAccessibility:
         props = {
             "name": 30005, "type": 30003, "id": 30011, "help": 30013,
             "role": 30101, "value": 30045, "legacy_value": 30093, "selected": 30079, "offscreen": 30022,
+            "bounds": 30001, "enabled": 30010,
         }
         for prop in props.values():
             request.AddProperty(prop)
@@ -274,7 +324,9 @@ class BrowserAccessibility:
             if count > self.node_limit or depth > 90:
                 truncated = True
                 return AccessibleNode()
-            kind = {50030: "DocumentControl", 50000: "ButtonControl"}.get(value(element, "type"), "")
+            kind = {50030:"DocumentControl",50000:"ButtonControl",50005:"HyperlinkControl",
+                    50013:"RadioButtonControl",50002:"CheckBoxControl",50020:"TextControl",
+                    50033:"PaneControl",50025:"CustomControl"}.get(value(element,"type"), "")
             token = f"{self._generation}:{count}"
             url = string(element, "value") or string(element, "legacy_value")
             node = AccessibleNode(
@@ -285,6 +337,11 @@ class BrowserAccessibility:
             selected = value(element, "selected")
             if isinstance(selected, (bool, int)):
                 node.selected = bool(selected)
+            node.bounds = cached_bounds(value(element,"bounds"))
+            for key in ("offscreen","enabled"):
+                raw = value(element,key)
+                if isinstance(raw,(bool,int)):
+                    setattr(node,key,bool(raw))
             self._controls[token] = self._auto.Control(element=element)
             self._ancestors[token] = ancestors
             self._offscreen[token] = value(element, "offscreen") is True
@@ -313,10 +370,11 @@ class BrowserAccessibility:
         self.last_tree = document
         result = snapshot_from_tree(document, not truncated,
                                     "浏览器文档树读取被截断" if truncated else "")
+        diagnostics.update(result.diagnostics)
         result.diagnostics = diagnostics
         tab_candidates = []
         def inspect_tabs(node, parents=()):
-            if re.fullmatch(r"\d*\s*(?:视频|章节测验)", node.label):
+            if re.fullmatch(r"\d*\s*(?:视频|学习视频|章节测验|学习测验)", node.label):
                 tab_candidates.append({"label": node.label, "id": node.automation_id, "role": node.role,
                                        "parents": list(parents[-5:])})
             label = node.label.split("?")[0][:60]
@@ -338,6 +396,9 @@ class BrowserAccessibility:
                 return CourseSnapshot("", complete=False, problem="目标浏览器窗口已失效")
             self._generation += 1
             self._controls.clear()
+            self._ancestors.clear()
+            self._offscreen.clear()
+            self.last_tree = None
             started = time.monotonic()
             count = 0
             truncated = False
@@ -357,7 +418,7 @@ class BrowserAccessibility:
             document = find_document(root)
             if document is None:
                 return CourseSnapshot("", complete=False, problem="没有找到当前课程文档，请确认已选择课程浏览器窗口")
-            def visit(control, depth=0):
+            def visit(control, depth=0, ancestors=()):
                 nonlocal count, truncated
                 count += 1
                 if count > self.node_limit or depth > 55 or time.monotonic() - started > self.seconds:
@@ -379,19 +440,26 @@ class BrowserAccessibility:
                                 value = candidate
                                 break
                     node = AccessibleNode(name, help_text, automation_id, role, kind, value, token)
+                    node.bounds = cached_bounds(control.BoundingRectangle)
+                    node.offscreen = bool(control.IsOffscreen)
+                    enabled = getattr(control,'IsEnabled',None)
+                    node.enabled = enabled if isinstance(enabled,bool) else None
                     if role in {"option", "tab"}:
                         selection = control.GetPattern(self._auto.PatternId.SelectionItemPattern)
                         if selection:
                             node.selected = bool(control.GetPropertyValue(self._auto.PropertyId.SelectionItemIsSelectedProperty))
                     self._controls[token] = control
+                    self._ancestors[token] = ancestors
+                    self._offscreen[token] = node.offscreen
                     # 地址栏/工具栏不属于课程页面；只遍历文档内的内容。
                     for child in control.GetChildren():
-                        node.children.append(visit(child, depth + 1))
+                        node.children.append(visit(child, depth + 1, ancestors+(token,)))
                     return node
                 except Exception:
                     truncated = True
                     return AccessibleNode()
             tree = visit(document)
+            self.last_tree = tree
             result = snapshot_from_tree(tree, not truncated,
                                         "浏览器可访问性树读取不完整，请重试扫描" if truncated else "")
             if not result.complete or not result.page_key:
@@ -399,6 +467,64 @@ class BrowserAccessibility:
             return result
         except Exception as exc:
             return CourseSnapshot("", complete=False, problem=f"整页可访问性读取失败：{type(exc).__name__}")
+
+    def reveal(self, token: str) -> bool:
+        """只滚动目标的祖先，不触发按钮；随后必须重新读取树再决定操作。"""
+        if token not in self._controls or not token.startswith(f'{self._generation}:'):
+            raise AccessibilityActionError('页尾目标已过期，需重新读取')
+        attempted = False
+        try:
+            for key in self._ancestors.get(token,())+(token,):
+                control = self._controls.get(key)
+                pattern = control.GetPattern(self._auto.PatternId.ScrollItemPattern) if control else None
+                if pattern:
+                    pattern.ScrollIntoView(waitTime=.1)
+                    attempted = True
+            return attempted
+        except Exception as exc:
+            self._controls.clear()
+            raise AccessibilityActionError('滚动页尾目标时控件变化，需重新读取') from exc
+
+    def scroll_body_to_end(self, token: str) -> bool:
+        """仅在正文及其祖先中寻找滚动容器；不遍历右侧目录的滚动条。"""
+        return self._scroll_body_percent(token,100)
+
+    def scroll_body_to_start(self, token: str) -> bool:
+        return self._scroll_body_percent(token,0)
+
+    def _scroll_body_percent(self, token: str, percent: int) -> bool:
+        if token not in self._controls or not token.startswith(f'{self._generation}:'):
+            raise AccessibilityActionError('正文目标已过期，需重新读取')
+        pattern_id = getattr(self._auto.PatternId,'ScrollPattern',None)
+        if pattern_id is None:
+            return False
+        try:
+            for key in reversed(self._ancestors.get(token,())+(token,)):
+                control = self._controls.get(key)
+                pattern = control.GetPattern(pattern_id) if control else None
+                if pattern and pattern.VerticallyScrollable:
+                    pattern.SetScrollPercent(-1,percent,waitTime=.1)
+                    return True
+            return False
+        except Exception as exc:
+            self._controls.clear()
+            raise AccessibilityActionError('正文滚动容器已变化，需重新读取') from exc
+
+    def diagnostic_tree(self) -> dict:
+        """导出最近缓存中的正文节点，不访问其它标签或再次跨进程读取。"""
+        nodes = []
+        if self.last_tree:
+            for node in self.last_tree.walk():
+                def clean(value):
+                    return value.split('?',1)[0][:1200] if '://' in value else value[:1200]
+                nodes.append(dict(token=node.token,label=clean(node.label),id=node.automation_id,
+                    role=node.role,kind=node.kind,value=clean(node.value),bounds=node.bounds,
+                    selected=node.selected,offscreen=node.offscreen,enabled=node.enabled))
+        return dict(nodes=nodes,node_count=len(nodes),
+            question_headers=sum(bool(re.match(r'^\d+\s*[.【\[]',n['label'])) for n in nodes),
+            choice_controls=sum(n['kind'] in {'RadioButtonControl','CheckBoxControl'} for n in nodes),
+            question_text_complete=False,
+            note='树完整不等于题目完整；此导出不参与自动作答')
 
     def activate(self, token: str, click) -> None:
         """原生语义操作不依赖屏幕坐标；只有坐标回退才要求滚到可见。"""
