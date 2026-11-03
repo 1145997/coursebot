@@ -136,6 +136,14 @@ class ExamQuestion:
 
 
 @dataclass
+class ExamFeedback:
+    question: ExamQuestion
+    answer: list[str] = field(default_factory=list)
+    verdict: str = "unknown"
+    evidence: str = ""
+
+
+@dataclass
 class ExamPage:
     detected: bool = False
     questions: list[ExamQuestion] = field(default_factory=list)
@@ -148,6 +156,12 @@ class ExamPage:
     quiz_tab: OcrLine | None = None
     total: int | None = None
     alert: str = ""
+    review: bool = False
+    retry_required: bool = False
+    retry_cancel: OcrLine | None = None
+    retry_confirm: OcrLine | None = None
+    retry_button: OcrLine | None = None
+    feedback: list[ExamFeedback] = field(default_factory=list)
 
     @property
     def answered_count(self) -> int:
@@ -767,6 +781,25 @@ def _exam_control_rows(image: np.ndarray, q: ExamQuestion, next_y: int) -> list[
     h, w = image.shape[:2]
     scale = _exam_scale(q)
     expected_x = q.start.x0 + 27 * scale
+    if q.kind == '多选题':
+        # 多选为方框，Hough 圆检测容易只找到 A/B 或漏掉未选中的 C/D。
+        sx0, sx1 = max(0, int(expected_x-45*scale)), min(w, int(expected_x+55*scale))
+        sy0, sy1 = max(0, q.start.y1+int(12*scale)), min(h, next_y-int(5*scale))
+        if sx1 > sx0 and sy1 > sy0:
+            gray = cv2.cvtColor(image[sy0:sy1, sx0:sx1], cv2.COLOR_BGR2GRAY)
+            contours, _ = cv2.findContours((gray<248).astype(np.uint8)*255,
+                                           cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            squares = []
+            for contour in contours:
+                bx, by, bw, bh = cv2.boundingRect(contour)
+                cx, cy = sx0+bx+bw//2, sy0+by+bh//2
+                if (12*scale <= min(bw,bh) <= 62*scale and .8 < bw/max(1,bh) < 1.25
+                    and abs(cx-expected_x) <= 28*scale and cv2.contourArea(contour)/(bw*bh) > .65):
+                    radius = round((bw+bh)/4)
+                    half = max(8, int(18*scale))
+                    squares.append((max(sy0,cy-half), min(sy1,cy+half), cx, cy, radius))
+            if squares:
+                return sorted(squares, key=lambda row: row[3])
     x0, x1 = max(0, int(expected_x - 38 * scale)), min(w, int(expected_x + 38 * scale))
     y0, y1 = max(0, q.start.y1 + max(5,int(12*scale))), min(h, next_y - max(3,int(5*scale)))
     if x1 <= x0 or y1 <= y0:
@@ -809,6 +842,11 @@ def _build_exam_questions(
     result: list[ExamQuestion] = []
     for i, q in enumerate(starts):
         next_y = starts[i + 1].start.y0 if i + 1 < len(starts) else height - 20
+        # 批改卡不属于选项区域；卡片边框和“我的答案 A”不能成为新的圆钮/选项。
+        cards = [l.y0 for l in lines if q.start.y1 < l.y0 < next_y
+                 and l.x0 < width*.72 and '我的答案' in compact_text(l.text)]
+        if cards:
+            next_y = min(cards) - max(8, int(q.start.height*.7))
         reference = [l.height for l in lines if q.start.y1 < l.y0 < next_y
                      and q.start.x0 < l.x0 < width*.7 and l.height >= 8]
         if len(reference) >= 2 and q.start.height > float(np.median(reference))*1.6:
@@ -838,7 +876,7 @@ def _build_exam_questions(
                 text = "对" if option_idx == 0 else "错"
             if not text or any(
                 k in compact_text(text)
-                for k in ("暂时保存", "提交", "题量", "满分", "ai讲解", "上一节", "下一节")
+                for k in ("暂时保存", "提交", "题量", "满分", "ai讲解", "上一节", "下一节", "我的答案", "正确答案", "答案解析")
             ):
                 if control_rows:
                     # 真实圆钮已经占据一个选项位置；漏字不能让后续 B/C 被改成 A/B。
@@ -920,6 +958,65 @@ def _find_confirm_submit(lines: list[OcrLine]) -> tuple[OcrLine | None, OcrLine 
     return submit, cancel, True
 
 
+def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int) -> tuple[str, str]:
+    """只看答案卡右侧标记；红框批注、橙色部分得分不当作明确答错。"""
+    h,w=image.shape[:2]
+    x0=max(anchor.x1+10,int(body_right*.65)); x1=min(w,body_right)
+    pad=max(18,int(anchor.height*1.1))
+    y0,y1=max(0,anchor.cy-pad),min(h,anchor.cy+pad)
+    if x1<=x0 or y1<=y0:
+        return 'unknown',''
+    hsv=cv2.cvtColor(image[y0:y1,x0:x1],cv2.COLOR_BGR2HSV)
+    masks={
+        'wrong':((hsv[:,:,0]<9)|(hsv[:,:,0]>170))&(hsv[:,:,1]>105)&(hsv[:,:,2]>100),
+        'correct':(hsv[:,:,0]>38)&(hsv[:,:,0]<95)&(hsv[:,:,1]>90)&(hsv[:,:,2]>110),
+        'partial':(hsv[:,:,0]>=9)&(hsv[:,:,0]<38)&(hsv[:,:,1]>100)&(hsv[:,:,2]>130),
+    }
+    for verdict in ('wrong','correct','partial'):
+        mask=masks[verdict].astype(np.uint8)*255
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        # 连通域能读到批注矩形内部的独立叉号；外轮廓检索会丢掉它。
+        for component in range(1, count):
+            x,y,bw,bh,_ = stats[component]
+            if not (max(7,anchor.height*.3)<=bw<=anchor.height*3 and max(7,anchor.height*.3)<=bh<=anchor.height*3):
+                continue
+            if not .45<bw/max(1,bh)<1.8:
+                continue
+            yy,xx=np.where(labels[y:y+bh,x:x+bw]==component)
+            if len(xx)<12:
+                continue
+            if verdict=='wrong':
+                nx,ny=xx/max(1,bw-1),yy/max(1,bh-1)
+                d1,d2=np.abs(nx-ny)<.22,np.abs(nx+ny-1)<.22
+                if float((d1|d2).mean())<.72 or float(d1.mean())<.25 or float(d2.mean())<.25:
+                    continue
+            return verdict,{'wrong':'red-x','correct':'green-mark','partial':'orange-mark'}[verdict]
+    return 'unknown',''
+
+
+def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[ExamQuestion], width: int) -> list[ExamFeedback]:
+    feedback=[]
+    for anchor in lines:
+        text=normalize_text(anchor.text)
+        if '我的答案' not in compact_text(text) or anchor.x0>=width*.72:
+            continue
+        question=next((q for q in reversed(questions) if q.start.y0<anchor.y0),None)
+        if question is None:
+            continue
+        match=re.search(r'我的答案\s*[:：]?\s*([A-H](?:[\s,，、]*[A-H])*)',text,re.I)
+        if not match:
+            following=[l for l in lines if l is not anchor and l.x0>=anchor.x1-2 and
+                       l.x1<width*.6 and abs(l.cy-anchor.cy)<max(12,anchor.height*.6) and
+                       re.fullmatch(r'[A-H](?:[\s,，、]*[A-H])*',normalize_text(l.text),re.I)]
+            if following:
+                text+=' '+min(following,key=lambda l:l.x0).text
+                match=re.search(r'我的答案\s*[:：]?\s*([A-H](?:[\s,，、]*[A-H])*)',text,re.I)
+        letters=sorted(set(re.findall(r'[A-H]',match.group(1).upper()))) if match else []
+        verdict,evidence=_answer_feedback_mark(image,anchor,int(width*.72))
+        feedback.append(ExamFeedback(question,letters,verdict,evidence))
+    return feedback
+
+
 def detect_exam_page(
     image: np.ndarray,
     lines: list[OcrLine],
@@ -949,21 +1046,39 @@ def detect_exam_page(
 
     next_button = find_next_button(lines)
     exam.next_button = next_button
+    fail_lines=[line for line in lines if any(cue in compact_text(line.text) for cue in
+        ('未达到及格线','未达及格线','未通过请重做','不及格请重做'))]
+    exam.retry_required=bool(fail_lines)
+    if fail_lines:
+        notice=fail_lines[0]
+        def dialog_button(label):
+            candidates=[l for l in lines if compact_text(l.text)==label and
+                        notice.cy<l.cy<notice.cy+height*.25 and width*.2<l.cx<width*.75]
+            return min(candidates,key=lambda l:abs(l.cy-notice.cy)) if candidates else None
+        exam.retry_cancel=dialog_button('取消')
+        exam.retry_confirm=dialog_button('确定')
+    exam.retry_button=find_button(lines,['重新答题','重新作答','重做','再做一次'],exact=True)
+    exam.retry_required |= exam.retry_button is not None
 
     has_result = any("我的答案" in compact_text(t) for t in texts)
+    exam.review=has_result
     has_score = any(re.search(r"\d+(?:\.\d+)?\s*分", t) for t in texts)
-    exam.result = bool(has_result and (next_button or has_score))
+    exam.result = bool(has_result and (next_button or has_score) and not exam.retry_required)
 
     alerts = [t for t in texts if any(k in t for k in ("请完成所有题目", "还有题目未作答", "请答完", "未作答"))]
     exam.alert = " ".join(alerts[:3])
 
-    if exam.result or exam.confirm:
+    if exam.confirm:
         exam.detected = True
         return exam
 
     questions = _build_exam_questions(image, lines, width, height, line_reader)
     exam.questions = questions
+    exam.feedback=read_exam_feedback(image,lines,questions,width)
     exam.submit = find_button(lines, ["提交", "提交试卷", "交卷"], exact=True)
+    if exam.review or exam.retry_required:
+        exam.detected=True
+        return exam
     if questions:
         if len(questions) >= 2:
             exam.detected = True
@@ -1497,7 +1612,8 @@ def ocr_debug_text(view: PageView) -> str:
         f"completion={'yes' if view.completion_line else 'no'}",
         f"task_point={'completed' if view.task_completed else 'pending' if view.task_completed is False else 'unknown'}",
         f"quiz={view.quiz.detected} kind={view.quiz.kind} options={len(view.quiz.options)}",
-        f"exam={view.exam.detected} questions={len(view.exam.questions)} confirm={view.exam.confirm} result={view.exam.result} total={view.exam.total}",
+        f"exam={view.exam.detected} questions={len(view.exam.questions)} confirm={view.exam.confirm} result={view.exam.result} total={view.exam.total} review={view.exam.review} retry_required={view.exam.retry_required}",
+        "exam_feedback=" + repr([(f.question.number, f.question.kind, f.answer, f.verdict, f.evidence) for f in view.exam.feedback]),
         f"quiz_tab={view.exam.quiz_tab.text if view.exam.quiz_tab else '-'}",
         f"next_button={view.next_button.text if view.next_button else '-'}",
     ]

@@ -299,11 +299,16 @@ class LLMClient:
         kind: str = "选择题",
         feedback: str = "",
         previous_letters: list[str] | None = None,
+        excluded_letters: set[str] | None = None,
     ) -> LLMAnswer:
         if isinstance(options, dict):
             pairs = list(options.items())
         else:
             pairs = list(options)
+        excluded = set(excluded_letters or ()) if kind in {"单选题", "判断题"} else set()
+        pairs = [(letter, text) for letter, text in pairs if letter not in excluded]
+        if excluded and not pairs:
+            raise LLMError("平台判错的选项已覆盖全部候选，未请求模型")
         option_text = "\n".join(f"{letter}. {text}" for letter, text in pairs)
         user = f"题型：{kind}\n题目：\n{question.strip()}\n\n选项：\n{option_text}"
         if not pairs:
@@ -312,6 +317,8 @@ class LLMClient:
             user += f"\n\n上一轮提交后的页面反馈：\n{feedback[:1200]}\n请据此重新判断。"
         if previous_letters:
             user += f"\n上一轮选择：{', '.join(previous_letters)}"
+        if excluded:
+            user += f"\n平台已明确判错，禁止再次选择：{', '.join(sorted(excluded))}。只从上列保留原字母的选项中选择。"
         user += "\n\n请严格按系统要求输出 JSON。"
         start = time.time()
         content, reasoning, _ = self._chat(SYSTEM_PROMPT, user, json_mode=True)
@@ -321,6 +328,9 @@ class LLMClient:
         if not content:
             raise LLMError("LLM 返回内容为空，可能输出被 max_tokens 截断")
         answer = parse_llm_answer(content, {p[0] for p in pairs})
+        # 使用完整字母集合再读一遍，防止解析器过滤掉无效字母后掩盖违规输出。
+        if excluded and set(parse_llm_answer(content, {"A", "B", "C", "D", "E", "F", "G", "H"}).letters) & excluded:
+            raise LLMError("模型仍返回平台已判错的选项，未点击")
         answer.latency = latency
         answer.raw = content
         return answer

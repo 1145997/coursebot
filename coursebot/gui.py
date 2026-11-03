@@ -1209,6 +1209,12 @@ class CourseBotApp:
                     f"本章总题量 {view.exam.total or '未知'}，提交按钮"
                     f"{'可见' if view.exam.submit else '未可见'}",
                 )
+                if view.exam.retry_required:
+                    log("warning", "检测到未及格/重做提示：运行时先盘点批改，单选/判断排除明确错项，多选不参与排除")
+                for feedback in view.exam.feedback:
+                    log("warning", f"批改第 {feedback.question.number} 题【{feedback.question.kind}】："
+                        f"我的答案 {','.join(feedback.answer) or '未读到'}，标记 {feedback.verdict}；"
+                        + ("多选不排除" if feedback.question.kind == "多选题" else "仅明确红叉会记录排除"))
             if not view.sections:
                 log("warning", "未识别到右侧目录，请确认窗口选择正确且页面已加载")
         except Exception as exc:
