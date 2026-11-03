@@ -1314,6 +1314,15 @@ class AutomationWorker(threading.Thread):
             self._status('scanning', '测验结果已读取，等待本节目录完成同步；暂不切章')
             return True
         self._pending_writeback_at = None
+        if self.settings.experimental_navigation and snapshot.next_token:
+            # 页尾是平台给出的顺序入口。远处的橙色任务不能使尚未开始的
+            # 灰旗小节被跳过；仍先核验本节测验，再由导航门槛复核完成状态。
+            if snapshot.quiz_tab_token and not self._chapter_quiz_done:
+                if self._activate_accessible(snapshot.quiz_tab_token, '核验本节测验后顺序切节'):
+                    self._sleep(1)
+                return True
+            self._log('已确认顺序页尾入口，优先进入下一节，不跳至远处橙色待办')
+            return self._navigate_footer(snapshot)
         pending = [row for row in snapshot.pending if row.key != f"cur{chapter_id}"]
         if not pending:
             if snapshot.pending:

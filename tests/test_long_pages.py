@@ -250,6 +250,38 @@ class FooterNavigationTests(unittest.TestCase):
         self.assertTrue(w._open_accessible_pending(snapshot()))
         w._navigate_footer.assert_called_once()
 
+    def test_known_footer_precedes_distant_orange_tasks(self):
+        w=worker();s=snapshot(visible=True)
+        s.pending=[PendingChapter('curdistant','2.1.1 远处待办','distant')]
+        w._navigate_footer=Mock(return_value=True)
+        self.assertTrue(w._open_accessible_pending(s))
+        w._navigate_footer.assert_called_once_with(s)
+        w._activate_accessible.assert_not_called()
+
+    def test_known_footer_still_checks_current_quiz_first(self):
+        w=worker();s=snapshot(visible=True);s.quiz_tab_token='quiz'
+        s.pending=[PendingChapter('curdistant','远处待办','distant')]
+        w._navigate_footer=Mock()
+        self.assertTrue(w._open_accessible_pending(s))
+        w._activate_accessible.assert_called_once_with('quiz','核验本节测验后顺序切节')
+        w._navigate_footer.assert_not_called()
+
+    def test_current_pending_is_not_bypassed_by_sequential_footer(self):
+        w=worker();s=snapshot(visible=True)
+        s.pending=[PendingChapter('curchapter','当前节','current')]
+        w._navigate_footer=Mock()
+        self.assertTrue(w._open_accessible_pending(s))
+        w._navigate_footer.assert_not_called();w._activate_accessible.assert_not_called()
+
+    def test_disabled_experiment_keeps_orange_queue(self):
+        w=worker();w.settings.experimental_navigation=False;s=snapshot(visible=True)
+        s.pending=[PendingChapter('curdistant','远处待办','distant')]
+        w._navigate_footer=Mock()
+        w._browser_reader.read.return_value=snapshot('course:distant')
+        self.assertTrue(w._open_accessible_pending(s))
+        w._activate_accessible.assert_called_once_with('distant','curdistant')
+        w._navigate_footer.assert_not_called()
+
     def test_inspection_preserves_unfinished_tasks_and_never_solves_or_navigates(self):
         w=worker();w.capture=Mock();s=snapshot(pending=True);s.body_token='body';w._browser_reader.read.return_value=s
         w._seek_footer=Mock(return_value=(w._grab(),page(),snapshot(visible=True,pending=True)))
