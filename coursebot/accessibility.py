@@ -51,12 +51,20 @@ def is_player(node: AccessibleNode) -> bool:
 
 
 def task_status(node: AccessibleNode) -> bool | None:
-    text = node.label.replace(" ", "")
-    if text in {"任务点未完成", "未完成任务点"}:
-        return False
-    if text in {"任务点已完成", "已完成任务点"}:
-        return True
-    return None
+    states = set()
+    for value in (node.name, node.help):
+        text = re.sub(r"\s+", "", value)
+        if text in {"任务点未完成", "未完成任务点"}:
+            states.add(False)
+        if text in {"任务点已完成", "已完成任务点"}:
+            states.add(True)
+    return states.pop() if len(states) == 1 else None
+
+
+def is_task_marker(node: AccessibleNode) -> bool:
+    return any(re.sub(r"\s+", "", value) in
+        {"任务点", "任务点未完成", "未完成任务点", "任务点已完成", "已完成任务点", "任务点状态未知"}
+        for value in (node.name, node.help))
 
 
 def page_identity(root: AccessibleNode) -> str:
@@ -151,6 +159,10 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                 if course and chapter and base and f"{course[0]}:{chapter[0]}" != base:
                     snapshot.complete = False
                     snapshot.problem = "章节正文正在切换，整页任务清单尚未同步"
+    main = next((node for node in ordered if node.automation_id == "mainid"), root)
+    content_nodes = list(main.walk())
+    markers = [node for node in content_nodes if is_task_marker(node)]
+    marker_free = complete and snapshot.complete and not markers
     # 跳过浏览器有时提供的嵌套 video/region 重复壳，只保留最外层播放器。
     players: list[AccessibleNode] = []
     def collect(node):
@@ -159,14 +171,14 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
         else:
             for child in node.children:
                 collect(child)
-    collect(root)
+    collect(main)
     last_task: bool | None = None
     previous_task_node = ""
     associated_tasks: set[str] = set()
     player_ids = {id(node) for node in players}
-    for index, node in enumerate(ordered):
+    for index, node in enumerate(content_nodes):
         status = task_status(node)
-        if status is not None:
+        if is_task_marker(node):
             last_task = status
             previous_task_node = node.token or f"marker:{index}"
         if id(node) not in player_ids:
@@ -181,9 +193,15 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                 any(item.label.strip() in {"提交", "提交答案"} for item in inside)):
             snapshot.popup_quiz = True
         pause = next((item for item in buttons if item.label in {"暂停", "暂停视频", "Pause"}), None)
-        play = next((item for item in buttons if item.label in {"播放视频", "播放", "Play"}), None)
+        play = next((item for item in buttons if item.label in {"播放视频", "播放", "Play", "重新播放", "重播", "Replay"}), None)
+        replay = bool(play and play.label in {"重新播放", "重播", "Replay"})
         state = last_task
-        if previous_task_node in associated_tasks:
+        local_markers = [item for item in inside if is_task_marker(item)]
+        if local_markers:
+            local_states = {task_status(item) for item in local_markers if task_status(item) is not None}
+            state = next(iter(local_states)) if len(local_states) == 1 else None
+            associated_tasks.update(item.token for item in local_markers if item.token)
+        elif previous_task_node in associated_tasks:
             # 缺失一个任务标记时不能借用上一段的状态。
             state = None
         elif previous_task_node:
@@ -195,7 +213,11 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             paused=False if pause else True if play else None,
             play_token=(pause or play).token if (pause or play) else "",
             error_text=next((cue for cue in ("下载中途失败", "尝试其他线路", "视频加载失败") if cue in raw), ""),
+            task_required=False if marker_free else True if (previous_task_node or local_markers) else None,
+            playback_finished=bool(not pause and (replay or (parsed and parsed[1] > 0 and parsed[0] >= parsed[1]-.5 and play))),
         ))
+    snapshot.diagnostics['video_tasks'] = dict(markers=len(markers), marker_free=marker_free,
+        unmarked_players=sum(v.task_required is False for v in snapshot.videos))
     for node in ordered:
         if node.automation_id.startswith("cur"):
             children = list(node.walk())[1:]

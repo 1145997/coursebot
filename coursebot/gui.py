@@ -1205,6 +1205,8 @@ class CourseBotApp:
                     "目录待办（进入后识别类型）："
                     + "、".join(r.title for r in pending[:6]),
                 )
+            if any(v.task_required is False for v in inventory.videos):
+                log("warning", "检测到无任务标记的视频：正常起播，按播放器自然结束核验；不把它当作任务点读取失败")
             if view.quiz.detected:
                 log("warning", f"检测到题目：{view.quiz.kind}，{len(view.quiz.options)} 个选项")
             if view.task_completed is False:

@@ -9,7 +9,7 @@ import time
 import traceback
 import uuid
 from datetime import datetime
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +175,7 @@ class AutomationWorker(threading.Thread):
         self._last_popup_probe_at = 0.0
         self._popup_unreadable_since = None
         self._focus_generation = 0
+        self._visual_task_evidence: tuple[str, bool] | None = None
 
     # ------------------------------------------------------------------ 基础
     def _setup_logging(self) -> None:
@@ -1133,6 +1134,7 @@ class AutomationWorker(threading.Thread):
                     or len(snapshot.videos) != signature[2]):
                 return True
             now = time.monotonic()
+        snapshot = self._apply_visual_task_evidence(snapshot)
         if snapshot.page_key != self._course_controller.page_key:
             if snapshot.page_key.split('@')[0] != self._course_controller.page_key.split('@')[0]:
                 self._chapter_quiz_done = False
@@ -1214,6 +1216,10 @@ class AutomationWorker(threading.Thread):
         self._last_popup_probe_at = now
         frame = self._grab()
         view = self._scan(frame, track_time=False)
+        if (len(snapshot.videos) == 1 and snapshot.videos[0].task_required is False
+            and len(view.videos) == 1 and view.task_completed is not None):
+            # 单播放器时才可无歧义地补充 OCR 任务点；多播放器不借用全局任务状态。
+            self._visual_task_evidence = (snapshot.page_key, view.task_completed)
         self._last_popup_probe_at = time.monotonic()
         if view.quiz.detected:
             self._popup_unreadable_since = None
@@ -1231,6 +1237,14 @@ class AutomationWorker(threading.Thread):
             return True
         self._popup_unreadable_since = None
         return False
+
+    def _apply_visual_task_evidence(self, snapshot: CourseSnapshot) -> CourseSnapshot:
+        evidence = self._visual_task_evidence
+        if (evidence and evidence[0] == snapshot.page_key and len(snapshot.videos) == 1
+            and snapshot.videos[0].completed is None and snapshot.videos[0].task_required is False):
+            return replace(snapshot, videos=[replace(snapshot.videos[0], completed=evidence[1], task_required=True)],
+                           diagnostics={**snapshot.diagnostics, 'visual_task_status': evidence[1]})
+        return snapshot
 
     def _activate_accessible(self, token: str, identity: str) -> bool:
         """失败后只重新观察，不在旧控件上重复切换播放或重复导航。"""

@@ -51,6 +51,25 @@ def worker():
 
 
 class VideoRecognitionTests(unittest.TestCase):
+    def test_single_player_visual_completion_supplements_unmarked_native_tree(self):
+        w=worker(); w._visual_task_evidence=('course:chapter',True)
+        s=CourseSnapshot('course:chapter',[CourseVideo('v',1,None,task_required=False)])
+        refined=w._apply_visual_task_evidence(s)
+        self.assertTrue(refined.videos[0].completed)
+        self.assertTrue(refined.videos[0].task_required)
+        self.assertIsNone(s.videos[0].completed)
+
+    def test_visual_task_evidence_is_not_reused_for_another_page_or_multiple_players(self):
+        w=worker(); w._visual_task_evidence=('course:chapter',True)
+        v=CourseVideo('v',1,None,task_required=False)
+        for s in [CourseSnapshot('other',[v]),CourseSnapshot('course:chapter',[v,v])]:
+            self.assertIs(w._apply_visual_task_evidence(s),s)
+
+    def test_visual_task_evidence_does_not_override_explicit_native_status(self):
+        w=worker(); w._visual_task_evidence=('course:chapter',True)
+        s=CourseSnapshot('course:chapter',[CourseVideo('v',1,False,task_required=True)])
+        self.assertIs(w._apply_visual_task_evidence(s),s)
+
     def test_ocr_letter_o_in_zero_minutes_is_corrected(self):
         self.assertEqual(parse_time_text("O:12/13:33"), (12, 813))
         view = analyze_page(image(), [line("O:12/13:33", 400), reading(335, 736, 800).line])

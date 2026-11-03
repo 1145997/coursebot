@@ -15,6 +15,13 @@ class CourseVideo:
     paused: bool | None = None
     play_token: str = ""
     error_text: str = ""
+    task_required: bool | None = None
+    playback_finished: bool = False
+
+    @property
+    def finished(self) -> bool:
+        """无任务标记的视频用播放器自然结束核验，不伪造任务点已完成。"""
+        return self.completed is True or (self.completed is None and self.task_required is False and self.playback_finished)
 
 
 @dataclass(frozen=True)
@@ -50,7 +57,7 @@ class CourseSnapshot:
             return self.problem or "整页清单不完整"
         if self.popup_quiz:
             return "当前视频弹题尚未完成"
-        if any(video.completed is not True for video in self.videos):
+        if any(not video.finished for video in self.videos):
             return "本节仍有未完成或状态未知的视频"
         chapter = self.page_key.split(":")[-1].split("@")[0]
         if any(row.key == f"cur{chapter}" for row in self.pending):
@@ -64,9 +71,10 @@ class CourseSnapshot:
     def inventory_text(self) -> str:
         done = [str(v.order) for v in self.videos if v.completed is True]
         pending = [str(v.order) for v in self.videos if v.completed is False]
-        unknown = [str(v.order) for v in self.videos if v.completed is None]
+        unknown = [str(v.order) for v in self.videos if v.completed is None and v.task_required is not False]
+        unmarked = [str(v.order) for v in self.videos if v.task_required is False]
         return (f"整页视频 {len(self.videos)} 个；已完成：{','.join(done) or '无'}；"
-                f"未完成：{','.join(pending) or '无'}；状态未知：{','.join(unknown) or '无'}")
+                f"未完成：{','.join(pending) or '无'}；无任务标记：{','.join(unmarked) or '无'}；状态未知：{','.join(unknown) or '无'}")
 
 
 class Action(Enum):
@@ -107,6 +115,7 @@ class CourseController:
         self.tab_clicked_at: float | None = None
         self.tab_attempts = 0
         self.pause_requests: dict[str, float] = {}
+        self.unknown_since: dict[str, float] = {}
 
     def decide(self, snapshot: CourseSnapshot, now: float, auto_resume: bool = True) -> Decision:
         if not snapshot.complete or not snapshot.page_key:
@@ -118,6 +127,7 @@ class CourseController:
             self.tab_clicked_at = None
             self.tab_attempts = 0
             self.pause_requests.clear()
+            self.unknown_since.clear()
         if not snapshot.videos:
             if snapshot.page_kind in {"quiz", "empty"}:
                 return Decision(Action.LEGACY_PAGE, "处理当前测验或空内容页")
@@ -136,13 +146,21 @@ class CourseController:
             if now - self.page_seen_at > 20:
                 return Decision(Action.STOP, "页面正文未完整加载，未确认任务类型，停止输入")
             return Decision(Action.WAIT, "等待章节正文和播放器加载完整")
-        if any(video.completed is None for video in snapshot.videos):
-            return Decision(Action.STOP, "有播放器无法关联任务点状态，停止操作以免重播或漏播")
-        pending = [video for video in snapshot.videos if video.completed is False]
+        ambiguous = [v for v in snapshot.videos if v.completed is None and v.task_required is not False]
+        for key in list(self.unknown_since):
+            if not any(v.key == key for v in ambiguous):
+                self.unknown_since.pop(key)
+        if ambiguous:
+            first = ambiguous[0]
+            since = self.unknown_since.setdefault(first.key, now)
+            if now-since < 15:
+                return Decision(Action.WAIT, f"等待第 {first.order} 个视频的任务点状态复核")
+            return Decision(Action.STOP, "任务标记持续缺失或不明确，复核后仍无法关联，未启动或跳过视频")
+        pending = [video for video in snapshot.videos if not video.finished]
         if not pending:
             # 任务点完成后不再把播放钮当成“继续”，禁止重播。
-            return Decision(Action.PAGE_DONE, "整页所有视频任务点已完成")
-        completed_playing = next((v for v in snapshot.videos if v.completed is True and v.paused is False), None)
+            return Decision(Action.PAGE_DONE, "整页视频已核验完成（任务点或无标记视频自然结束）")
+        completed_playing = next((v for v in snapshot.videos if v.finished and v.paused is False), None)
         if completed_playing:
             if completed_playing.key in self.pause_requests:
                 if now - self.pause_requests[completed_playing.key] > 5:
@@ -185,7 +203,9 @@ class CourseController:
             return Decision(Action.WAIT, "等待上一次播放操作生效", video_key=video.key)
         if p.attempts >= 2:
             return Decision(Action.STOP, "两次播放操作后仍未确认进度，停止继续点击")
-        return Decision(Action.PLAY, f"播放第 {video.order} 个未完成视频", video.play_token, video.key)
+        reason = (f"播放第 {video.order} 个无任务标记视频，按播放器自然结束核验"
+                  if video.task_required is False else f"播放第 {video.order} 个未完成视频")
+        return Decision(Action.PLAY, reason, video.play_token, video.key)
 
     def acted(self, decision: Decision, now: float) -> None:
         """只有实际输入成功后才更新点击冷却，试运行不会改变状态。"""

@@ -1,6 +1,6 @@
 import unittest
 
-from coursebot.accessibility import AccessibleNode as Node, snapshot_from_tree
+from coursebot.accessibility import AccessibleNode as Node, snapshot_from_tree, task_status
 from coursebot.course_state import Action, CourseController, CourseSnapshot, CourseVideo
 
 
@@ -26,6 +26,67 @@ def video(key="1", order=1, done=False, current=0, duration=500, paused=True):
 
 
 class WholePageInventoryTests(unittest.TestCase):
+    def test_unmarked_video_is_kept_unknown_as_task_but_allowed_as_playback_resource(self):
+        snapshot = snapshot_from_tree(page(player(1)))
+        v = snapshot.videos[0]
+        self.assertIsNone(v.completed)
+        self.assertIs(v.task_required, False)
+        self.assertFalse(v.finished)
+        self.assertEqual(CourseController().decide(snapshot, 0).action, Action.PLAY)
+
+    def test_name_does_not_hide_explicit_help_status(self):
+        self.assertIs(task_status(Node(name='任务点', help='任务点未完成')), False)
+        self.assertIs(task_status(Node(name='任务点', help='任务点已完成')), True)
+
+    def test_marker_inside_video_document_is_associated_only_with_that_video(self):
+        first=player(1); first.children.insert(0,Node(name='任务点未完成',token='inside-task'))
+        s=snapshot_from_tree(page(first,player(2)))
+        self.assertEqual([v.completed for v in s.videos],[False,None])
+
+    def test_actual_marker_free_video_document_wrapper_can_start(self):
+        wrapper=Node(kind='DocumentControl',value='https://mooc1.chaoxing.com/ananas/modules/video/index.html',
+                     children=[player(1)])
+        s=snapshot_from_tree(page(Node(automation_id='mainid',children=[wrapper])))
+        self.assertEqual(len(s.videos),1)
+        self.assertEqual(CourseController().decide(s,0).token,'play-1')
+
+    def test_conflicting_or_generic_marker_is_ambiguous_not_unmarked(self):
+        for marker in [Node(name='任务点'), Node(name='任务点未完成',help='任务点已完成')]:
+            s=snapshot_from_tree(page(marker,player(1)))
+            self.assertIsNone(s.videos[0].completed)
+            self.assertIsNot(s.videos[0].task_required,False)
+            self.assertEqual(CourseController().decide(s,0).action,Action.WAIT)
+
+    def test_missing_marker_in_mixed_page_does_not_become_unmarked_resource(self):
+        s=snapshot_from_tree(page(Node(name='任务点已完成',token='task'),player(1),player(2)))
+        self.assertIsNone(s.videos[1].completed)
+        self.assertIsNot(s.videos[1].task_required,False)
+
+    def test_sidebar_task_marker_does_not_attach_to_content_video(self):
+        main=Node(automation_id='mainid',children=[player(1)])
+        sidebar=Node(automation_id='cur123',children=[Node(name='任务点已完成')])
+        s=snapshot_from_tree(page(main,sidebar))
+        self.assertIs(s.videos[0].task_required,False)
+        self.assertIsNone(s.videos[0].completed)
+
+    def test_unmarked_resource_needs_end_time_and_paused_or_native_replay(self):
+        for current,paused,ended in [('1:00',True,True),('0:59',True,False),('1:00',False,False)]:
+            with self.subTest(current=current,paused=paused):
+                v=snapshot_from_tree(page(player(1,current,'1:00',paused))).videos[0]
+                self.assertEqual(v.finished,ended)
+                self.assertIsNone(v.completed)
+        replay=player(1); replay.children=[button('重新播放')]
+        self.assertTrue(snapshot_from_tree(page(replay)).videos[0].finished)
+
+    def test_task_video_end_time_does_not_replace_platform_completion(self):
+        v=snapshot_from_tree(page(Node(name='任务点未完成'),player(1,'1:00','1:00',True))).videos[0]
+        self.assertFalse(v.finished)
+        self.assertFalse(v.completed)
+
+    def test_incomplete_tree_does_not_classify_absence_as_unmarked(self):
+        s=snapshot_from_tree(page(player(1)),complete=False)
+        self.assertIsNot(s.videos[0].task_required,False)
+
     def test_actual_three_video_mixed_completion_case(self):
         tree = page(
             Node(help="任务点未完成", token="task1"), player(1),
@@ -135,7 +196,31 @@ class SinglePlaybackControllerTests(unittest.TestCase):
         self.assertEqual(self.decide(video(done=True)).action, Action.PAGE_DONE)
 
     def test_unknown_task_status_prevents_all_input(self):
-        self.assertEqual(self.decide(video(done=None)).action, Action.STOP)
+        self.assertEqual(self.decide(video(done=None)).action, Action.WAIT)
+        self.assertEqual(self.decide(video(done=None),now=16).action, Action.STOP)
+
+    def test_resolved_task_state_clears_unknown_wait(self):
+        self.decide(video(done=None),now=0)
+        self.assertEqual(self.decide(video(done=False),now=5).action,Action.PLAY)
+        self.assertEqual(self.decide(video(done=None),now=6).action,Action.WAIT)
+
+    def test_unmarked_end_allows_navigation_without_forging_task_status(self):
+        from dataclasses import replace
+        v=replace(video(done=None,current=500),task_required=False,playback_finished=True)
+        s=CourseSnapshot('chapter',[v],page_kind='video')
+        self.assertEqual(self.controller.decide(s,0).action,Action.PAGE_DONE)
+        self.assertEqual(s.navigation_block(),'')
+        self.assertIsNone(s.videos[0].completed)
+
+    def test_unmarked_playing_video_is_not_clicked_again(self):
+        from dataclasses import replace
+        v=replace(video(done=None,paused=False),task_required=False)
+        self.assertEqual(self.decide(v).action,Action.WAIT)
+
+    def test_auto_resume_off_also_applies_to_unmarked_video(self):
+        from dataclasses import replace
+        v=replace(video(done=None),task_required=False)
+        self.assertEqual(self.controller.decide(CourseSnapshot('chapter',[v]),0,False).action,Action.WAIT)
 
     def test_playing_video_never_clicked_even_with_zero_progress(self):
         self.assertEqual(self.decide(video(paused=False)).action, Action.WAIT)
