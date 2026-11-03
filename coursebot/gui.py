@@ -226,6 +226,7 @@ class CourseBotApp:
         self.var_poll = tk.StringVar(value=f"{s.poll_interval:g}")
         self.var_full_scan = tk.StringVar(value=f"{s.full_scan_interval:g}")
         self.var_quiz_retry = tk.StringVar(value=str(s.quiz_retry))
+        self.var_exam_retry = tk.StringVar(value=str(s.exam_retry))
         self.var_llm_mode = tk.StringVar(value=s.llm_mode)
         self.var_api_url = tk.StringVar(value=s.api_url)
         self.var_api_key = tk.StringVar(value=s.api_key)
@@ -529,7 +530,7 @@ class CourseBotApp:
         self._field_row(f, 8, "最多连续学习", self.var_max_sections, "节")
         self._field_row(f, 9, "无进度判定", self.var_stall, "秒后尝试恢复")
         self._field_row(f, 10, "结束判定余量", self.var_margin, "秒")
-        self._field_row(f, 11, "答题重试次数", self.var_quiz_retry, "次")
+        self._field_row(f, 11, "测验重做上限", self.var_exam_retry, "轮")
         self.label(
             f,
             "提示：首次使用建议勾选“试运行”，先观察预览与日志里的定位是否正确。",
@@ -728,6 +729,7 @@ class CourseBotApp:
         self.verify_exam_btn.grid(row=9, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
         self.label(f, "保留已有选择，不调用模型；仍有未选题时不提交。",
                    font=self.font_tiny, fg=MUTED).grid(row=10, column=0, columnspan=2, sticky="w")
+        self._field_row(f, 11, "弹题模型重试", self.var_quiz_retry, "次")
 
     def _build_experimental_tab(self) -> None:
         f=self.tab_experimental
@@ -740,6 +742,9 @@ class CourseBotApp:
         self.footer_check_btn=self.button(f,'从顶部检查页尾（不切换）',lambda:self.start(inspect_footer_only=True),
             'secondary',font=self.font_tiny)
         self.footer_check_btn.pack(anchor='w',pady=self.px(8))
+        self.review_check_btn=self.button(f,'盘点整页批改（只读）',lambda:self.start(inspect_review_only=True),
+            'secondary',font=self.font_tiny)
+        self.review_check_btn.pack(anchor='w',pady=self.px(8))
         self.label(f,'检查只滚动定位，不播放、不作答、不点击下一节。任务未完成也可以检查。',
             font=self.font_tiny,fg=MUTED,wraplength=self.px(330),justify='left').pack(anchor='w',pady=self.px(8))
         self.label(f,'扫描预览会保存正文控件诊断，便于核对长页按钮、题目文字和位置；树完整不代表题目完整。',
@@ -832,6 +837,7 @@ class CourseBotApp:
         self.var_poll.set(f"{s.poll_interval:g}")
         self.var_full_scan.set(f"{s.full_scan_interval:g}")
         self.var_quiz_retry.set(str(s.quiz_retry))
+        self.var_exam_retry.set(str(s.exam_retry))
         self.var_llm_mode.set(getattr(s, "llm_mode", "cloud"))
         self.var_api_url.set(s.api_url)
         self.var_api_key.set(s.api_key)
@@ -878,6 +884,7 @@ class CourseBotApp:
         s.poll_interval = num(self.var_poll, "轮询间隔", s.poll_interval, 0.2, 5)
         s.full_scan_interval = num(self.var_full_scan, "整页扫描间隔", s.full_scan_interval, 5, 300)
         s.quiz_retry = int(num(self.var_quiz_retry, "答题重试次数", s.quiz_retry, 0, 5, int))
+        s.exam_retry = int(num(self.var_exam_retry, "测验重做上限", s.exam_retry, 0, 5, int))
         s.llm_mode = self.var_llm_mode.get().strip() or "cloud"
         s.api_url = self.var_api_url.get().strip()
         s.api_key = self.var_api_key.get().strip()
@@ -1247,7 +1254,7 @@ class CourseBotApp:
             self.queue.put({"type": "llm_test", "ok": False, "error": str(exc)})
 
     # ------------------------------------------------------------------ 运行控制
-    def start(self, *, verify_exam_only: bool = False, inspect_footer_only: bool = False) -> None:
+    def start(self, *, verify_exam_only: bool = False, inspect_footer_only: bool = False, inspect_review_only: bool = False) -> None:
         if self.running:
             return
         win = self.selected_window
@@ -1257,7 +1264,7 @@ class CourseBotApp:
         if not self._collect_settings(strict=True):
             return
         if (
-            not verify_exam_only and not inspect_footer_only and self.settings.auto_quiz
+            not verify_exam_only and not inspect_footer_only and not inspect_review_only and self.settings.auto_quiz
             and self.settings.llm_mode != "local"
             and not self.settings.api_key
         ):
@@ -1279,6 +1286,7 @@ class CourseBotApp:
         self.start_btn.configure(state="disabled", bg="#244b36", text="运行中…")
         self.verify_exam_btn.configure(state="disabled")
         self.footer_check_btn.configure(state="disabled")
+        self.review_check_btn.configure(state="disabled")
         self.running = True
         self.state_text.configure(text="正在启动…")
         self.time_text.configure(text="--:-- / --:--", fg=MUTED)
@@ -1287,7 +1295,7 @@ class CourseBotApp:
         self._apply_progress_overlay()
         self._append_log(
             "info",
-            f"{'检查正文页尾（不切换）' if inspect_footer_only else '核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
+            f"{'只读盘点整页批改' if inspect_review_only else '检查正文页尾（不切换）' if inspect_footer_only else '核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
         )
         focus_window(win.hwnd)
         overlap = self._root_overlaps(win)
@@ -1299,7 +1307,8 @@ class CourseBotApp:
         if self.settings.dry_run:
             self._append_log("dry", "试运行：日志中的“将点击”不会实际移动鼠标。")
         self.worker = AutomationWorker(copy.copy(self.settings), win, self.queue, self.stop_event,
-                                       verify_exam_only=verify_exam_only,inspect_footer_only=inspect_footer_only)
+                                       verify_exam_only=verify_exam_only,inspect_footer_only=inspect_footer_only,
+                                       inspect_review_only=inspect_review_only)
         self.worker.start()
 
     def _minimize_self(self) -> None:
@@ -1342,6 +1351,7 @@ class CourseBotApp:
         self.start_btn.configure(state="normal", bg=ACCENT, text="开始自动学习")
         self.verify_exam_btn.configure(state="normal")
         self.footer_check_btn.configure(state="normal")
+        self.review_check_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled", text="停止  F8")
         self.header_status.configure(text="已停止" if "出错" not in reason else "异常停止", fg=MUTED)
         self.state_text.configure(text="已停止" if "出错" not in reason else "异常停止")

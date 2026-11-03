@@ -12,8 +12,9 @@ from coursebot.automation import AutomationWorker, ExamProgress, NavigationFaile
 from coursebot.exam_retry import ExamRetryMemory, question_identity
 from coursebot.llm import LLMClient, LLMError
 from coursebot.config import Settings
+from coursebot.course_state import CourseSnapshot
 from coursebot.vision import (ExamFeedback, _answer_feedback_mark, read_exam_feedback,
-                             detect_exam_page, _build_exam_questions)
+                             detect_exam_page, _build_exam_questions, QuizOption)
 from test_exam_recovery import line, question, page, worker
 
 
@@ -24,6 +25,23 @@ def select_and_confirm(q, letters):
 
 
 class RetryMemoryTests(unittest.TestCase):
+    def test_new_wrong_answers_accumulate_and_survive_restart(self):
+        q=question(); memory=ExamRetryMemory()
+        memory.observe(ExamFeedback(q,['A'],'wrong'))
+        memory.observe(ExamFeedback(q,['B'],'wrong'))
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'history.json'; memory.save(path,'scope')
+            loaded=ExamRetryMemory(); loaded.load(path,'scope')
+            self.assertEqual(loaded.excluded(q),{'A','B'})
+
+    def test_exam_retry_migration_is_separate_from_popup_retry_and_keeps_explicit_choices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'config.json'
+            for payload,expected in [({},3),({'quiz_retry':1},3),({'quiz_retry':0},0),
+                                     ({'quiz_retry':5},5),({'quiz_retry':1,'exam_retry':1},1)]:
+                with self.subTest(payload=payload):
+                    path.write_text(json.dumps(payload),encoding='utf-8')
+                    self.assertEqual(Settings.load(path).exam_retry,expected)
     def test_single_wrong_is_excluded_but_unknown_and_partial_are_not(self):
         q = question()
         for verdict, expected in [('wrong', {'A'}), ('unknown', set()), ('partial', set())]:
@@ -223,6 +241,92 @@ class RetryLLMTests(unittest.TestCase):
 
 
 class RetryFlowTests(unittest.TestCase):
+    def test_four_choice_wrong_answers_accumulate_until_only_untried_choice_remains(self):
+        q=question(selected='A')
+        q.options += [QuizOption('C','选项丙',line('丙',160,460)), QuizOption('D','选项丁',line('丁',160,540))]
+        first=page([q],total=1); first.exam.review=True; first.exam.retry_required=True
+        first.exam.feedback=[ExamFeedback(q,['A'],'wrong')]
+        w,frame=worker(first); stage=[first]; submits=[0]
+        w.settings.quiz_retry=1; w.settings.exam_retry=3
+        w._scan.side_effect=lambda _:stage[0]
+        w._select_exam_options=Mock(side_effect=select_and_confirm)
+        w.llm.solve.side_effect=[Mock(letters=['B'],reason='test',latency=0,confidence=1),
+                                 Mock(letters=['C'],reason='test',latency=0,confidence=1)]
+        def submit(*args,**kwargs):
+            submits[0]+=1
+            if submits[0]==3:
+                stage[0]=page([],result=True)
+            else:
+                stage[0]=page([q],total=1)
+                stage[0].exam.review=True; stage[0].exam.retry_required=True
+                stage[0].exam.feedback=[ExamFeedback(q,['B' if submits[0]==1 else 'C'],'wrong')]
+            return frame,stage[0]
+        w._submit_exam.side_effect=submit
+        progress=ExamProgress(initialized=True)
+        self.assertTrue(w._handle_exam(first,frame,_progress=progress))
+        self.assertEqual(progress.memory.excluded(q),{'A','B','C'})
+        self.assertEqual(w._select_exam_options.call_args.args[1],['D'])
+        self.assertEqual(w.llm.solve.call_count,2)
+        self.assertEqual(w._submit_exam.call_count,3)
+        self.assertEqual(w.quizzes_solved,1)
+
+    def test_missing_grading_is_rescanned_before_next_attempt(self):
+        first=page([question('1')],total=2); first.exam.review=True
+        first.exam.feedback=[ExamFeedback(first.exam.questions[0],['A'],'wrong')]
+        second=page([question('1'),question('2')],total=2); second.exam.review=True
+        second.exam.feedback=[ExamFeedback(q,['A'],'wrong') for q in second.exam.questions]
+        w,frame=worker(first); stage=[0]
+        def top():
+            stage[0]+=1
+            return frame
+        w._scroll_exam_to_top.side_effect=top
+        w._scan.side_effect=lambda _:first if stage[0]==1 else second
+        progress=ExamProgress()
+        self.assertTrue(w._collect_exam_review(progress)[2])
+        self.assertEqual(w._scroll_exam_to_top.call_count,2)
+        self.assertEqual(progress.retry_attempts,0)
+        w.llm.solve.assert_not_called(); w._submit_exam.assert_not_called()
+
+    def test_persistently_missing_grading_never_starts_another_attempt(self):
+        view=page([question('2')],total=2); view.exam.review=True
+        view.exam.feedback=[ExamFeedback(view.exam.questions[0],['A'],'wrong')]
+        w,frame=worker(view); progress=ExamProgress()
+        with self.assertRaisesRegex(NavigationFailed,'批改仍未读齐.*1'):
+            w._collect_exam_review(progress)
+        self.assertEqual(w._scroll_exam_to_top.call_count,2)
+        self.assertEqual(progress.retry_attempts,0)
+        w._submit_exam.assert_not_called()
+
+    def test_unchanged_failed_multiselect_is_not_submitted_again(self):
+        q=question(selected='A'); q.kind='多选题'
+        view=page([q],total=1); w,frame=worker(view)
+        progress=ExamProgress(initialized=True,in_retry=True,review_feedback={'1':(('A',),'wrong')})
+        w._select_exam_options=Mock(side_effect=select_and_confirm)
+        with self.assertRaisesRegex(NavigationFailed,'完全相同，未重复提交'):
+            w._handle_exam(view,frame,_progress=progress)
+        w._submit_exam.assert_not_called()
+
+    def test_read_only_review_inspection_never_solves_selects_submits_or_navigates(self):
+        view=page([question()],total=1); w,frame=worker(view)
+        w.capture=Mock(); w._browser_reader=Mock()
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter',complete=True)
+        w._collect_exam_review=Mock(return_value=(frame,view,True))
+        w._select_exam_options=Mock(); w._advance=Mock()
+        w._inspect_exam_review()
+        w._collect_exam_review.assert_called_once()
+        w.llm.solve.assert_not_called(); w._select_exam_options.assert_not_called()
+        w._submit_exam.assert_not_called(); w._advance.assert_not_called()
+        self.assertIn('未改选项',w._stop_reason)
+
+    def test_read_only_review_does_not_close_a_modal(self):
+        view=page([],total=1); view.exam.retry_dialog=True
+        w,frame=worker(view); w.capture=Mock(); w._browser_reader=Mock()
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter',complete=True)
+        w._collect_exam_review=Mock(); w._click_line=Mock()
+        with self.assertRaisesRegex(NavigationFailed,'请先手动关闭'):
+            w._inspect_exam_review()
+        w._click_line.assert_not_called(); w._collect_exam_review.assert_not_called()
+
     def test_editable_failed_badge_can_be_retried_in_place_and_does_not_loop(self):
         q = question(selected='A'); view = page([q], total=1)
         view.exam.retry_required = True; view.exam.review = True
@@ -367,7 +471,8 @@ class RetryFlowTests(unittest.TestCase):
         q = question(selected='A'); view = page([q], total=1)
         view.exam.review = True; view.exam.feedback = [ExamFeedback(q, ['A'], 'wrong')]
         w, frame = worker(view); progress = ExamProgress(retry_attempts=1)
-        with self.assertRaisesRegex(NavigationFailed, '用完 1 次'):
+        w.settings.exam_retry = 1
+        with self.assertRaisesRegex(NavigationFailed, '用完 1/1 轮'):
             w._retry_failed_exam(view, frame, progress)
         self.assertEqual(progress.memory.excluded(q), {'A'})
         self.assertFalse(w._chapter_quiz_done)
@@ -375,7 +480,7 @@ class RetryFlowTests(unittest.TestCase):
 
     def test_overall_failure_does_not_blacklist_ungraded_questions(self):
         view = page([question(selected='A')], total=1); view.exam.review = True
-        w, frame = worker(view); w.settings.quiz_retry = 0
+        w, frame = worker(view); w.settings.exam_retry = 0
         progress = ExamProgress()
         with self.assertRaises(NavigationFailed): w._retry_failed_exam(view, frame, progress)
         self.assertEqual(progress.memory.records, {})
@@ -409,7 +514,7 @@ class RetryFlowTests(unittest.TestCase):
         modal.exam.retry_confirm = line('确定', 700, 500)
         q = question(); review = page([q], total=1); review.exam.review = True
         review.exam.feedback = [ExamFeedback(q, ['A'], 'wrong')]
-        w, frame = worker(review); w._click_line = Mock(); w.settings.quiz_retry = 0
+        w, frame = worker(review); w._click_line = Mock(); w.settings.exam_retry = 0
         progress = ExamProgress()
         with self.assertRaisesRegex(NavigationFailed, '用完'):
             w._retry_failed_exam(modal, frame, progress)

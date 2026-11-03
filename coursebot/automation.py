@@ -97,12 +97,13 @@ class AutomationWorker(threading.Thread):
         window: WindowInfo,
         out_queue: queue.Queue,
         stop_event: threading.Event,
-        *, verify_exam_only: bool = False, inspect_footer_only: bool = False,
+        *, verify_exam_only: bool = False, inspect_footer_only: bool = False, inspect_review_only: bool = False,
     ):
         super().__init__(daemon=True, name="coursebot-automation")
         self.settings = settings
         self.verify_exam_only = verify_exam_only
         self.inspect_footer_only = inspect_footer_only
+        self.inspect_review_only = inspect_review_only
         self.window = window
         self.queue = out_queue
         self.stop_event = stop_event
@@ -295,6 +296,9 @@ class AutomationWorker(threading.Thread):
             if self.settings.dry_run:
                 self._log("试运行模式：只识别、不点击", "warning")
             self._preflight()
+            if self.inspect_review_only:
+                self._inspect_exam_review()
+                return
             if self.inspect_footer_only:
                 self._inspect_footer()
                 return
@@ -318,6 +322,35 @@ class AutomationWorker(threading.Thread):
         finally:
             self._cleanup()
             self._emit("stopped", reason=self._stop_reason)
+
+    def _inspect_exam_review(self) -> None:
+        """只读盘点当前测验批改；不改选项、不提交、不调用模型或切章。"""
+        while not self.stop_event.is_set():
+            try:
+                if self.capture is None:
+                    self._prepare_window_capture()
+                if self._browser_reader is None:
+                    self._browser_reader = BrowserAccessibility(self.window)
+                snapshot = self._browser_reader.read()
+                if not snapshot.complete or not snapshot.page_key:
+                    raise NavigationFailed('无法确认当前课程，未盘点批改')
+                frame = self._grab()
+                view = self._scan(frame)
+                if view.exam.retry_dialog:
+                    raise NavigationFailed('当前有遮罩弹窗，请先手动关闭；只读盘点未点击弹窗')
+                if not view.exam.detected:
+                    raise NavigationFailed('当前未识别到章节测验，未盘点批改')
+                if self.settings.dry_run:
+                    self._stop_reason = '试运行不滚动，未执行整页批改盘点'
+                    return
+                progress = ExamProgress(scope=snapshot.page_key.split('@')[0], initialized=True)
+                progress.memory.load(LOG_DIR / 'exam_retry_history.json', progress.scope)
+                self._collect_exam_review(progress)
+                self._stop_reason = '整页批改盘点完成，未改选项、调用模型、提交或切换章节'
+                return
+            except ForegroundRecheck:
+                self._log('页面或输入状态变化，重新盘点批改', 'warning')
+        raise StopAutomation()
 
     def _inspect_footer(self) -> None:
         """实验入口只滚动及诊断，绝不调用作答或下一节操作。"""
@@ -2417,47 +2450,10 @@ class AutomationWorker(threading.Thread):
         if view.exam.retry_required:
             self._log("未及格为页内状态条，题面可继续识别和改选，无需关闭弹窗")
 
-        frame = self._scroll_exam_to_top()
-        view = self._scan(frame)
-        previous = None
-        stable = 0
-        observed = set()
-        saw_review = False
-        for _ in range(90):
-            self._check_stop()
-            saw_review |= view.exam.review
-            for feedback in view.exam.feedback:
-                if feedback.answer and feedback.verdict in {"wrong", "correct", "partial"}:
-                    progress.review_feedback[feedback.question.number] = (tuple(feedback.answer), feedback.verdict)
-                signature = (question_identity(feedback.question), tuple(feedback.answer), feedback.verdict)
-                if signature in observed:
-                    continue
-                observed.add(signature)
-                try:
-                    excluded = progress.memory.observe(feedback)
-                except ValueError as exc:
-                    raise NavigationFailed(str(exc)) from exc
-                if excluded:
-                    self._log(f"第 {feedback.question.number} 题平台明确判错 {','.join(feedback.answer)}，本题重试排除", "warning")
-                elif feedback.question.kind == "多选题" and feedback.verdict in {"wrong", "partial"}:
-                    self._log(f"第 {feedback.question.number} 题多选批改为 {feedback.verdict}，不排除任何选项")
-            if previous is not None and self._content_diff(previous, frame) < .7:
-                stable += 1
-            else:
-                stable = 0
-            if stable >= 2:
-                break
-            previous = frame
-            self._scroll_exam(up=False, amount=3)
-            self._sleep(.55)
-            frame = self._grab()
-            view = self._scan(frame)
-        else:
-            raise NavigationFailed("未及格批改未完成整页盘点，未开始下一次提交")
-
-        progress.memory.save(LOG_DIR / "exam_retry_history.json", progress.scope)
-        if progress.retry_attempts >= max(0, int(self.settings.quiz_retry)):
-            raise NavigationFailed(f"测验未及格，已用完 {progress.retry_attempts} 次重做；保留批改和排除记录")
+        frame, view, saw_review = self._collect_exam_review(progress)
+        limit = max(0, min(5, int(self.settings.exam_retry)))
+        if progress.retry_attempts >= limit:
+            raise NavigationFailed(f"测验未及格，已用完 {progress.retry_attempts}/{limit} 轮重做；保留批改和排除记录")
         if not saw_review:
             raise NavigationFailed("未读到逐题批改，未开始重做；保留当前页面")
         # 页面有显式重做入口时先进入；否则仅允许在现有可提交题面重新选择。
@@ -2484,6 +2480,76 @@ class AutomationWorker(threading.Thread):
             return self._handle_exam(self._scan(frame), frame, _progress=progress)
         finally:
             self.exam_active = True
+
+    def _collect_exam_review(self, progress: ExamProgress, _pass: int = 0) -> tuple[Frame, PageView, bool]:
+        frame = self._scroll_exam_to_top()
+        view = self._scan(frame)
+        previous = None
+        stable = 0
+        observed = set()
+        saw_review = False
+        diagnostics = []
+        graded = set()
+        seen_numbers = set()
+        for step in range(90):
+            self._check_stop()
+            saw_review |= view.exam.review
+            progress.total = view.exam.total or progress.total
+            seen_numbers.update(q.number for q in view.exam.questions if q.number.isdigit())
+            diagnostic = dict(step=step, questions=[dict(number=q.number, kind=q.kind, complete=q.complete,
+                text=q.text, options=[(o.letter, o.text) for o in q.options]) for q in view.exam.questions],
+                feedback=[dict(number=f.question.number, answer=f.answer, verdict=f.verdict,
+                    eligible=bool(question_identity(f.question)), evidence=f.evidence) for f in view.exam.feedback])
+            diagnostics.append(diagnostic)
+            self._save_debug(frame, view, f'exam_review_{progress.retry_attempts}_{step:02}')
+            for feedback in view.exam.feedback:
+                if feedback.answer and feedback.verdict in {"wrong", "correct", "partial"}:
+                    progress.review_feedback[feedback.question.number] = (tuple(feedback.answer), feedback.verdict)
+                signature = (feedback.question.number, question_identity(feedback.question), tuple(feedback.answer), feedback.verdict)
+                if signature in observed:
+                    continue
+                observed.add(signature)
+                self._log(f"批改第 {feedback.question.number} 题：提交 {','.join(feedback.answer) or '?'}；"
+                    f"{feedback.verdict}；题面{'完整' if question_identity(feedback.question) else '不完整，暂不记忆'}")
+                try:
+                    excluded = progress.memory.observe(feedback)
+                except ValueError as exc:
+                    raise NavigationFailed(str(exc)) from exc
+                if (question_identity(feedback.question) and feedback.answer and
+                    set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
+                    feedback.verdict in {'correct','wrong','partial'}):
+                    graded.add(feedback.question.number)
+                if excluded:
+                    self._log(f"第 {feedback.question.number} 题平台明确判错 {','.join(feedback.answer)}，本题重试排除", "warning")
+                elif feedback.question.kind == "多选题" and feedback.verdict in {"wrong", "partial"}:
+                    self._log(f"第 {feedback.question.number} 题多选批改为 {feedback.verdict}，不排除任何选项")
+            if previous is not None and self._content_diff(previous, frame) < .7:
+                stable += 1
+            else:
+                stable = 0
+            if stable >= 2:
+                break
+            previous = frame
+            self._scroll_exam(up=False, amount=3)
+            self._sleep(.55)
+            frame = self._grab()
+            view = self._scan(frame)
+        else:
+            raise NavigationFailed("未及格批改未完成整页盘点，未开始下一次提交")
+
+        progress.memory.save(LOG_DIR / "exam_retry_history.json", progress.scope)
+        if self.settings.save_debug_frames:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            (LOG_DIR / 'exam_review_latest.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+        last = progress.total or max((int(n) for n in seen_numbers), default=0)
+        missing = [str(n) for n in range(1, last+1) if str(n) not in graded]
+        if missing or not graded:
+            if _pass == 0:
+                self._log(f"批改未读齐（缺第 {','.join(missing) or '?'} 题），回顶重扫一次；未开始下一轮作答", 'warning')
+                return self._collect_exam_review(progress, _pass=1)
+            raise NavigationFailed(f"批改仍未读齐（缺第 {','.join(missing) or '?'} 题），保留已读记录；未开始下一轮作答")
+        self._log(f"整页批改已核验 {len(graded)}/{last} 题，已保存本轮排除与正确选择")
+        return frame, view, saw_review
 
     def _handle_exam(
         self, view: PageView, frame: Frame, _rescan_depth: int = 0,
@@ -2774,6 +2840,10 @@ class AutomationWorker(threading.Thread):
                     else:
                         if not answered:
                             raise NavigationFailed("未确认任何题目的选中状态，未提交")
+                        if (progress.in_retry and len(progress.review_feedback) == len(answered)
+                            and all(set(letters) == answered.get(number) for number, (letters, _verdict)
+                                    in progress.review_feedback.items())):
+                            raise NavigationFailed("重做答案与上一轮完全相同，未重复提交；请检查模型或手动作答")
                         self._log(
                             f"已到页面底部，共答 {len(answered)} 题，点击提交"
                         )

@@ -59,6 +59,7 @@ class Settings:
     nav_wait_seconds: float = 1.5
     max_nav_attempts: int = 3
     quiz_retry: int = 1
+    exam_retry: int = 3
     max_quiz_questions: int = 20
 
     # ---- 行为 / 界面 ----
@@ -94,6 +95,12 @@ class Settings:
             data["api_key"] = env_key
 
         obj = cls()
+        if 'exam_retry' not in data and 'quiz_retry' in data:
+            try:
+                legacy = int(data['quiz_retry'])
+                obj.exam_retry = 0 if legacy == 0 else max(3, min(5, legacy))
+            except (ValueError, TypeError):
+                pass
         valid = {f.name for f in fields(cls)}
         for key, value in data.items():
             if key not in valid:
