@@ -51,6 +51,10 @@ class CourseSnapshot:
     next_enabled: bool | None = None
     body_token: str = ""
     quiz_completed: bool | None = None
+    quiz_submit_token: str = ""
+    quiz_submit_bounds: tuple[float, float, float, float] | None = None
+    quiz_submit_offscreen: bool | None = None
+    quiz_submit_enabled: bool | None = None
 
     def navigation_block(self, quiz_done: bool = False) -> str:
         """只检查能否离开当前节；看到页尾按钮不等于任务已完成。"""

@@ -1166,6 +1166,13 @@ class CourseBotApp:
             view = analyze_page(
                 frame.image, lines, line_reader=self._preview_ocr.line, popup_reader=self._preview_ocr.full
             )
+            if inventory.complete and inventory.page_kind == 'quiz' and not inventory.videos:
+                if not view.exam.detected:
+                    view.exam.detected = True
+                    view.quiz.detected = False
+                    log('info', '整页正文确认测验：当前只显示部分题目，开始后会回顶核验题量与已有选择')
+                if not view.exam.submit and inventory.quiz_submit_token:
+                    log('info', '提交文字未被 OCR 读到；正文原生提交入口已确认，运行时重新读取后操作')
             annotated = annotate_frame(
                 frame.image,
                 view,

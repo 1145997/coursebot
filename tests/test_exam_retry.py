@@ -266,6 +266,7 @@ class RetryFlowTests(unittest.TestCase):
         w,frame=worker(view); w._click_line=Mock(); w._browser_reader=Mock()
         w._course_controller.page_key='course:chapter@1'
         w._browser_reader.read.side_effect=[CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=False),
+            CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=False),
             CourseSnapshot('course:chapter@1',page_kind='quiz',quiz_completed=True)]
         _,result=AutomationWorker._submit_exam(w,view,frame,previous_feedback=(('1',('A',),'wrong'),('3',('A',),'correct')))
         self.assertTrue(result.exam.passed)

@@ -1271,6 +1271,7 @@ class AutomationWorker(threading.Thread):
     def _handle_accessible_nonvideo(self, snapshot: CourseSnapshot) -> bool:
         frame = self._grab()
         view = self._scan(frame, track_time=False)
+        view = self._restore_native_exam_context(frame, view, snapshot)
         if view.exam.detected:
             self._handle_exam(view, frame)
             if self._chapter_quiz_done:
@@ -1755,6 +1756,38 @@ class AutomationWorker(threading.Thread):
         return TimeReading(current, duration, line, text)
 
     # ------------------------------------------------------------------ 扫描 / 暂停
+    def _restore_native_exam_context(self, frame: Frame, view: PageView,
+                                     expected: CourseSnapshot | None = None) -> PageView:
+        """整页已确认测验时，视口不必同时显示题量、标签或提交文字。"""
+        if self._browser_reader is None:
+            return view
+        snapshot = self._browser_reader.read()
+        if (not isinstance(snapshot, CourseSnapshot) or not snapshot.complete or not snapshot.page_key
+                or snapshot.page_kind != 'quiz' or snapshot.videos):
+            return view
+        origin = expected.page_key if expected is not None else self._course_controller.page_key
+        if origin and snapshot.page_key.split('@')[0] != origin.split('@')[0]:
+            raise NavigationFailed('恢复测验识别时章节已变化，未接受旧题面或按钮')
+        restored = not view.exam.detected
+        view.exam.detected = True
+        view.quiz.detected = False
+        bounds = snapshot.quiz_submit_bounds
+        if (not view.exam.confirm and not view.exam.retry_dialog and snapshot.quiz_submit_token and bounds
+                and snapshot.quiz_submit_offscreen is not True and snapshot.quiz_submit_enabled is not False):
+            x0,y0,x1,y1 = [int(value) for value in bounds]
+            if (x1>x0 and y1>y0 and frame.left<=x0<x1<=frame.left+frame.width
+                    and frame.top<=y0<y1<=frame.top+frame.height):
+                missing = view.exam.submit is None
+                view.exam.submit = OcrLine('提交', 1.0, x0-frame.left, y0-frame.top,
+                                          x1-frame.left, y1-frame.top)
+                signature = (snapshot.page_key.split('@')[0], restored, missing)
+                if (restored or missing) and signature != getattr(self, '_last_exam_context_log', None):
+                    self._last_exam_context_log = signature
+                    self._log('整页原生测验上下文已恢复；提交入口由当前正文按钮确认，不依赖全屏 OCR 漏字')
+        elif restored:
+            self._log('整页确认当前为测验，回到顶部恢复题量与题面，不按视频弹题处理')
+        return view
+
     def _scan(self, frame: Frame, *, track_time: bool = True) -> PageView:
         if not self.ocr:
             raise RuntimeError("OCR 未初始化")
@@ -1769,6 +1802,8 @@ class AutomationWorker(threading.Thread):
             preferred_time=self.time_box if track_time else None,
             popup_reader=self.ocr.full,
         )
+        if self.exam_active:
+            view = self._restore_native_exam_context(frame, view)
         self.view = view
         if diag:
             profile = (diag.get('width'), diag.get('height'), diag.get('tiles'))
@@ -2882,6 +2917,12 @@ class AutomationWorker(threading.Thread):
                     and (not q.complete or len(q.options) < 2)
                     and q.kind not in ("填空题", "简答题")
                 ]
+                if stable_scrolls >= 2 and not view.exam.submit:
+                    self._save_debug(frame, view, 'exam_submit_missing')
+                    if _rescan_depth < 1:
+                        self._log('测验正文连续两次不变但提交入口未确认；保留选择，回顶补扫一次', 'warning')
+                        return self._restart_exam_after_incomplete(view, frame, _rescan_depth, progress)
+                    raise NavigationFailed('测验底部提交入口仍未确认，回顶补扫后停止空滚；已保留已有选择')
                 if incomplete_visible and stable_scrolls >= 2:
                     self._log(
                         "页面底部仍有题目未完整显示，向上微调后继续识别："
@@ -3061,7 +3102,28 @@ class AutomationWorker(threading.Thread):
             origin = before.page_key
         if self._confirm_exam_result(view, origin):
             return frame, view
-        self._click_line(submit, "提交章节测验")
+        native = self._browser_reader.read() if self._browser_reader is not None else None
+        if isinstance(native, CourseSnapshot):
+            if (not native.complete or not native.page_key or native.page_kind != 'quiz'
+                    or (origin and native.page_key.split('@')[0] != origin.split('@')[0])):
+                raise NavigationFailed('提交前测验身份或完整性改变，未点击旧按钮')
+            if native.quiz_completed is True and view.exam.review and not view.exam.retry_required:
+                view.exam.passed = view.exam.result = True
+                view.exam.result_evidence = 'current-chapter-task-completed'
+                self._log('提交前复核发现当前测验已完成，保留结果，不重复提交', 'success')
+                return frame, view
+            if native.quiz_submit_token:
+                if native.quiz_submit_enabled is False:
+                    raise NavigationFailed('当前测验提交按钮不可用，未提交')
+                if not self._activate_accessible(native.quiz_submit_token, '提交当前章节测验'):
+                    return frame, view
+                self._log('已通过当前正文原生按钮提交章节测验')
+            elif native.diagnostics.get('quiz_submit_candidates', 0) > 1:
+                raise NavigationFailed('测验正文存在多个提交按钮，未猜测提交目标')
+            else:
+                self._click_line(submit, "提交章节测验")
+        else:
+            self._click_line(submit, "提交章节测验")
         self._sleep(0.8)
         frame = self._grab()
         view = self._scan(frame)

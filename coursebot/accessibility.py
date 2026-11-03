@@ -272,6 +272,16 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             snapshot.quiz_completed = True
         elif any(status is False for status in statuses):
             snapshot.quiz_completed = False
+    if snapshot.page_kind == 'quiz':
+        submits = [node for node in main_nodes if node.label.strip() in {'提交', '提交试卷', '交卷'}
+                   and (node.kind == 'ButtonControl' or node.role == 'button') and node.token]
+        snapshot.diagnostics['quiz_submit_candidates'] = len(submits)
+        if len(submits) == 1:
+            submit = submits[0]
+            snapshot.quiz_submit_token = submit.token
+            snapshot.quiz_submit_bounds = submit.bounds
+            snapshot.quiz_submit_offscreen = submit.offscreen
+            snapshot.quiz_submit_enabled = submit.enabled
     return snapshot
 
 
