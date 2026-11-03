@@ -40,6 +40,8 @@ from .vision import (
     pick_next_section,
     preview_jpeg,
     selected_exam_options,
+    apply_native_exam_controls,
+    read_exam_feedback,
 )
 from .windows import (
     Clicker,
@@ -1771,6 +1773,13 @@ class AutomationWorker(threading.Thread):
         restored = not view.exam.detected
         view.exam.detected = True
         view.quiz.detected = False
+        if view.exam.confirm or view.exam.retry_dialog:
+            view.exam.submit = None
+            return view
+        if snapshot.quiz_question_controls:
+            apply_native_exam_controls(frame.image, view, snapshot.quiz_question_controls,
+                                       frame.left, frame.top, self.ocr.line if self.ocr else None)
+            view.exam.feedback = read_exam_feedback(frame.image, view.lines, view.exam.questions, view.width)
         bounds = snapshot.quiz_submit_bounds
         if (not view.exam.confirm and not view.exam.retry_dialog and snapshot.quiz_submit_token and bounds
                 and snapshot.quiz_submit_offscreen is not True and snapshot.quiz_submit_enabled is not False):
@@ -3117,7 +3126,7 @@ class AutomationWorker(threading.Thread):
                     raise NavigationFailed('当前测验提交按钮不可用，未提交')
                 if not self._activate_accessible(native.quiz_submit_token, '提交当前章节测验'):
                     return frame, view
-                self._log('已通过当前正文原生按钮提交章节测验')
+                self._log('已触发当前正文原生提交入口，等待平台确认')
             elif native.diagnostics.get('quiz_submit_candidates', 0) > 1:
                 raise NavigationFailed('测验正文存在多个提交按钮，未猜测提交目标')
             else:
@@ -3127,10 +3136,12 @@ class AutomationWorker(threading.Thread):
         self._sleep(0.8)
         frame = self._grab()
         view = self._scan(frame)
+        confirmed_once = False
         if view.exam.retry_dialog or (view.exam.retry_required and previous_feedback is None):
             return frame, view
         if view.exam.confirm:
             view = self._confirm_exam(view)
+            confirmed_once = True
             frame = self._grab()
             if self._exam_incomplete_rescan or view.exam.retry_dialog or (view.exam.retry_required and previous_feedback is None):
                 return frame, view
@@ -3167,7 +3178,28 @@ class AutomationWorker(threading.Thread):
             self._save_debug(frame, view, 'exam_result_unconfirmed')
             # 旧的“我的答案”可能一直留在题面，不能用它证明新一轮已提交。
             raise NavigationFailed("重做提交后未确认新的批改或未及格提示，保留页面；未重复提交")
-        return frame, view
+        for _ in range(3):
+            if view.exam.confirm:
+                if not confirmed_once:
+                    view = self._confirm_exam(view)
+                    confirmed_once = True
+                    frame = self._grab()
+                    if getattr(self, '_exam_incomplete_rescan', False):
+                        return frame, view
+                    if view.exam.retry_dialog or view.exam.retry_required or self._exam_result_ready(view):
+                        return frame, view
+                # 同一确认框尚未消失时只观察，不重复确认或穿过遮罩提交。
+            elif view.exam.retry_dialog or view.exam.retry_required or view.exam.alert:
+                return frame, view
+            elif self._exam_result_ready(view) or self._confirm_exam_result(view, origin):
+                return frame, view
+            self._sleep(.8)
+            frame = self._grab()
+            view = self._scan(frame)
+        if self._exam_result_ready(view) or self._confirm_exam_result(view, origin):
+            return frame, view
+        self._save_debug(frame, view, 'exam_submission_pending')
+        raise NavigationFailed('提交后未确认结果或有效提示，已保留页面并停止重复提交')
 
     # ------------------------------------------------------------------ 弹窗答题
     def _handle_quiz(self, view: QuizView | PageView, frame: Frame) -> None:

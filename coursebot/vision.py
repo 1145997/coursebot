@@ -623,7 +623,8 @@ def _read_pending_badge(patch: np.ndarray, row_center_y: int) -> int | None:
 
 def _clean_option_text(text: str) -> str:
     text = normalize_text(text)
-    text = re.sub(r"^[^0-9A-Za-z\u4e00-\u9fff]+", "", text)
+    if not re.match(r'^\(\s*\d',text):
+        text = re.sub(r"^[^0-9A-Za-z\u4e00-\u9fff]+", "", text)
     text = re.sub(r"^[A-Ha-h]\s*[.．、:：)）]\s*", "", text)
     text = re.sub(r"^[A-Ha-h]\s+(?=[\u4e00-\u9fff])", "", text)
     text = re.sub(r"[\s·•,，。;；:：!！?？、\-—_/\\|]+$", "", text)
@@ -766,8 +767,8 @@ def _option_selected(image: np.ndarray, q: ExamQuestion, center_y: int,
         return False
     b = patch[:, :, 0].astype(np.int16)
     g = patch[:, :, 1].astype(np.int16)
-    r = patch[:, :, 2].astype(np.int16)
-    blue = (b > 165) & (b > r + 55) & (g > r + 15) & (g < 235)
+    red = patch[:, :, 2].astype(np.int16)
+    blue = (b > 165) & (b > red + 55) & (g > red + 15) & (g < 235)
     yy, xx = np.ogrid[y0:y1, x0:x1]
     inside = (xx-cx)**2 + (yy-center_y)**2 <= (r*.8)**2
     return bool(inside.any() and float(blue[inside].mean()) > .15)
@@ -926,13 +927,69 @@ def _build_exam_questions(
     return result
 
 
+def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
+                               left: int = 0, top: int = 0,
+                               line_reader: Callable[[np.ndarray], str] | None = None) -> None:
+    """原生控件只提供选项边界和状态；题干/选项文字仍读实际渲染图像。"""
+    by_number = {group['number']: group for group in groups}
+    for q in view.exam.questions:
+        group = by_number.get(q.number)
+        if group is None:
+            continue
+        choices = group.get('choices', [])
+        letters = [row['letter'] for row in choices]
+        if len(choices)<2 or letters != [chr(ord('A')+i) for i in range(len(choices))]:
+            q.complete = False
+            continue
+        options = []
+        all_visible = True
+        first_y = min(row['bounds'][1]-top for row in choices)
+        paragraphs = [normalize_text(line.text) for line in view.lines
+            if q.start.y1<=line.y0<first_y and q.start.x0-15<=line.x0 and line.x1<view.width*.72
+            and not QUESTION_RE.match(normalize_text(line.text))]
+        for text in paragraphs:
+            if text and compact_text(text) not in compact_text(q.text):
+                q.text = normalize_text(q.text+' '+text)
+        for row in choices:
+            x0,y0,x1,y1 = row['bounds']
+            x0,x1,y0,y1 = x0-left,x1-left,y0-top,y1-top
+            control = row.get('control_bounds')
+            if not control or row.get('offscreen') is True or not (0<=y0<y1<=view.height):
+                all_visible = False
+                continue
+            a,b,c,d = control
+            cx,cy = int((a+c)/2-left),int((b+d)/2-top)
+            radius = max(4,round(min(c-a,d-b)/2))
+            if not (0<=cx-radius<cx+radius<=view.width and 0<=cy-radius<cy+radius<=view.height):
+                all_visible = False
+                continue
+            words = [line for line in view.lines if y0<=line.cy<y1
+                     and c-left+2<=line.x0 and line.x1<view.width*.72]
+            text = normalize_text(' '.join(line.text for line in sorted(words,key=lambda l:(l.y0,l.x0))))
+            if not text:
+                text = _read_band_text(image,q,max(0,int(cy-radius)),min(view.height,int(cy+radius)),
+                                       line_reader,view.lines,left_edge=int(c-left+3))
+            text = _clean_option_text(text)
+            selected = row.get('selected')
+            if selected is not True and selected is not False:
+                selected = _option_selected(image,q,cy,cx,radius)
+            options.append(QuizOption(row['letter'],text,
+                OcrLine(text,1.0,int(c-left+3),max(0,int(y0)),min(view.width,int(x1)),min(view.height,int(y1))),
+                selected=selected,control_center=(cx,cy),control_radius=radius))
+        q.kind = group['kind']
+        q.options = options
+        q.complete = all_visible and len(options)==len(choices) and all(option.text for option in options)
+
+
 def _find_confirm_submit(lines: list[OcrLine], width: int | None = None) -> tuple[OcrLine | None, OcrLine | None, bool]:
     confirm_line = None
     for line in lines:
         text = compact_text(line.text)
         # 悬浮窗会显示“已确认提交，等待结果…”，它不是待操作的弹窗。
         # 题干中引用此短语、目录/悬浮窗里的状态文字也不能作为弹窗标题。
-        if (text.startswith(('确认提交', '是否确认提交', '是否提交'))
+        request = (text.startswith(('确认提交', '是否确认提交', '是否提交')) or
+                   ('确认提交' in text and any(cue in text for cue in ('未做完', '未作答', '还有未', '尚未'))))
+        if (request and not QUESTION_RE.match(normalize_text(line.text))
                 and not any(cue in text for cue in ('等待结果', '已确认提交'))
                 and (width is None or line.cx < width*.75)):
             confirm_line = line
@@ -1092,7 +1149,7 @@ def detect_exam_page(
     has_score = any(re.search(r"\d+(?:\.\d+)?\s*分", t) for t in texts)
     exam.result = bool((exam.passed or (has_result and (next_button or has_score))) and not exam.retry_required)
 
-    alerts = [t for t in texts if any(k in t for k in ("请完成所有题目", "还有题目未作答", "请答完", "未作答"))]
+    alerts = [t for t in texts if any(k in t for k in ("请完成所有题目", "还有题目未作答", "请答完", "未作答", "未做完"))]
     exam.alert = " ".join(alerts[:3])
 
     if exam.confirm:

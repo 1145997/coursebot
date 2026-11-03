@@ -98,7 +98,8 @@ class NativeExamRecoveryTests(unittest.TestCase):
         w,f=worker(v);w._browser_reader=Mock();w._browser_reader.read.return_value=native()
         w._course_controller.page_key='course:chapter@1';w._activate_accessible=Mock(return_value=True)
         w._click_line=Mock()
-        AutomationWorker._submit_exam(w,v,f)
+        with self.assertRaisesRegex(NavigationFailed,'停止重复提交'):
+            AutomationWorker._submit_exam(w,v,f)
         w._activate_accessible.assert_called_once_with('1:submit','提交当前章节测验')
         w._click_line.assert_not_called()
 

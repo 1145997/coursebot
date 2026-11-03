@@ -273,6 +273,33 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
         elif any(status is False for status in statuses):
             snapshot.quiz_completed = False
     if snapshot.page_kind == 'quiz':
+        for group in main_nodes:
+            if not re.fullmatch(r'question\d+', group.automation_id):
+                continue
+            nodes = list(group.walk())[1:]
+            number = next((node.label.strip() for node in nodes if re.fullmatch(r'\d{1,3}', node.label.strip())), '')
+            kind = next((match.group(1) for node in nodes
+                         if (match := re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', node.label.strip()))), '')
+            choices = []
+            for node in nodes:
+                if node.kind not in {'RadioButtonControl','CheckBoxControl'} and node.role not in {'radio','checkbox'}:
+                    continue
+                inside = list(node.walk())
+                letter = next((child.label.strip() for child in inside if re.fullmatch(r'[A-H]', child.label.strip())), '')
+                if not letter:
+                    match = re.match(r'^([A-H])(?:\s|[.、．])',node.label)
+                    letter = match.group(1) if match else ''
+                if not letter or not node.bounds:
+                    continue
+                x0,y0,x1,y1 = node.bounds
+                control = next((child.bounds for child in inside[1:] if child.bounds and
+                    abs(child.bounds[0]-x0)<5 and 8<child.bounds[2]-child.bounds[0]<100
+                    and .65<(child.bounds[2]-child.bounds[0])/max(1,child.bounds[3]-child.bounds[1])<1.5),None)
+                choices.append(dict(letter=letter,token=node.token,bounds=node.bounds,control_bounds=control,
+                                    selected=node.selected,offscreen=node.offscreen,enabled=node.enabled))
+            if number and kind:
+                snapshot.quiz_question_controls.append(dict(number=number,kind=kind,key=group.automation_id,
+                                                            bounds=group.bounds,choices=choices))
         submits = [node for node in main_nodes if node.label.strip() in {'提交', '提交试卷', '交卷'}
                    and (node.kind == 'ButtonControl' or node.role == 'button') and node.token]
         snapshot.diagnostics['quiz_submit_candidates'] = len(submits)

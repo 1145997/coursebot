@@ -1,0 +1,98 @@
+"""漏题弹窗、提交结果等待和原生选项几何隔离。"""
+import unittest
+from unittest.mock import Mock
+import cv2
+import numpy as np
+
+from coursebot.automation import AutomationWorker, NavigationFailed
+from coursebot.accessibility import AccessibleNode as Node, snapshot_from_tree
+from coursebot.vision import (_find_confirm_submit,apply_native_exam_controls,QuizOption,PageView,
+                            _option_selected)
+from coursebot.course_state import CourseSnapshot
+from test_exam_recovery import line,question,page,worker
+
+
+class SubmitModalTests(unittest.TestCase):
+    def test_unfinished_message_can_precede_confirmation_words(self):
+        message=line('您还有未做完的 单选题，确认提交吗？',500,450,400)
+        cancel=line('取消',550,600);submit=line('提交',750,600)
+        self.assertEqual(_find_confirm_submit([message,cancel,submit],1400),(submit,cancel,True))
+
+    def test_question_quoting_unfinished_confirmation_is_not_a_modal(self):
+        message=line('1【单选题】您还有未做完的题，确认提交吗？',100,200,400)
+        self.assertEqual(_find_confirm_submit([message,line('提交',700,900)],1400),(None,None,False))
+
+    def test_unresolved_submission_stops_after_one_input(self):
+        v=page([question('1','A')],total=1);w,f=worker(v);w._click_line=Mock()
+        with self.assertRaisesRegex(NavigationFailed,'停止重复提交'):
+            AutomationWorker._submit_exam(w,v,f)
+        w._click_line.assert_called_once()
+        self.assertLess(w._scan.call_count,8)
+
+    def test_delayed_confirmation_is_processed_without_second_submit(self):
+        v=page([question('1','A')],total=1);w,f=worker(v);w._click_line=Mock()
+        dialog=page([]);dialog.exam.confirm=True
+        done=page([],result=True)
+        w._scan.side_effect=[v,dialog]
+        w._confirm_exam=Mock(return_value=done)
+        _,result=AutomationWorker._submit_exam(w,v,f)
+        self.assertTrue(result.exam.result)
+        w._click_line.assert_called_once();w._confirm_exam.assert_called_once()
+
+    def test_incomplete_confirmation_cancels_and_returns_for_rescan(self):
+        v=page([]);v.exam.confirm=True;v.lines=[line('您还有未做完的单选题，确认提交吗？',500,450)]
+        v.exam.cancel=line('取消',550,600)
+        w,f=worker(v);w._click_line=Mock()
+        AutomationWorker._confirm_exam(w,v)
+        self.assertTrue(w._exam_incomplete_rescan)
+        self.assertEqual(w._click_line.call_args.args[1],'取消提交-还有未做题')
+
+    def test_modal_never_injects_background_native_submit(self):
+        v=page([]);v.exam.confirm=True
+        w,f=worker(v);w._browser_reader=Mock()
+        w._browser_reader.read.return_value=CourseSnapshot('course:chapter',page_kind='quiz',
+            quiz_submit_token='background',quiz_submit_bounds=(700,850,830,910))
+        w._restore_native_exam_context(f,v)
+        self.assertIsNone(v.exam.submit)
+
+
+class NativeChoiceGeometryTests(unittest.TestCase):
+    def test_paragraph_rows_are_removed_and_original_letters_restored(self):
+        q=question('3');q.text='请选择组合';q.start=line('3【单选题】请选择组合',100,100)
+        q.options=[QuizOption(chr(65+i),'假选项',line('假选项',160,140+i*40)) for i in range(6)]
+        v=PageView(1400,1000,[line('(1) 条件甲',110,160),line('(2) 条件乙',110,210),
+            line('(1)(2)',180,310),line('(1)(2)(3)',180,390)])
+        v.exam.questions=[q]
+        choices=[dict(letter=l,bounds=(100,y-35,900,y+35),control_bounds=(106,y-20,146,y+20),
+            selected=l=='B',offscreen=False) for l,y in [('A',320),('B',400)]]
+        apply_native_exam_controls(np.full((1000,1400,3),255,np.uint8),v,
+            [dict(number='3',kind='单选题',choices=choices)])
+        self.assertEqual([(o.letter,o.text) for o in q.options],[('A','(1)(2)'),('B','(1)(2)(3)')])
+        self.assertIn('条件甲',q.text);self.assertIn('条件乙',q.text)
+        self.assertEqual(q.options[0].control_center,(126,320))
+        self.assertTrue(q.options[1].selected);self.assertTrue(q.complete)
+
+    def test_hidden_native_choice_prevents_full_question_claim(self):
+        q=question();v=page([q]);choices=[dict(letter=l,bounds=(100,y-35,900,y+35),
+            control_bounds=(106,y-20,146,y+20),offscreen=l=='B') for l,y in [('A',320),('B',400)]]
+        apply_native_exam_controls(np.full((1000,1400,3),255,np.uint8),v,
+            [dict(number='1',kind='单选题',choices=choices)])
+        self.assertFalse(q.complete)
+
+    def test_native_reader_preserves_choice_geometry_and_ignores_obfuscated_text(self):
+        option=Node(name='A 错乱字选择',kind='RadioButtonControl',token='radio',selected=True,
+            bounds=(100,300,900,380),children=[Node(name='A'),Node(bounds=(100,310,140,350))])
+        group=Node(automation_id='question123',children=[Node(name='1'),Node(name='【单选题】'),option])
+        tree=Node(kind='DocumentControl',value='https://mooc1.chaoxing.com/mycourse/studentstudy?courseId=c&chapterId=p',
+            children=[Node(automation_id='mainid',children=[Node(name='题量：1'),group])])
+        s=snapshot_from_tree(tree)
+        row=s.quiz_question_controls[0]['choices'][0]
+        self.assertEqual((row['letter'],row['control_bounds'],row['selected']),('A',(100,310,140,350),True))
+        self.assertNotIn('错乱字',str(s.quiz_question_controls))
+
+    def test_selection_mask_excludes_blue_outside_actual_circle(self):
+        q=question();im=np.full((500,500,3),255,np.uint8)
+        cv2.rectangle(im,(107,293),(113,333),(255,120,0),-1)
+        self.assertFalse(_option_selected(im,q,313,127,20))
+        cv2.circle(im,(127,313),15,(255,120,0),-1)
+        self.assertTrue(_option_selected(im,q,313,127,20))
