@@ -49,3 +49,9 @@ python scripts/validate_ocr_adaptation.py --output logs/adaptation
 
 - Microsoft [DPI awareness contexts](https://learn.microsoft.com/windows/win32/hidpi/dpi-awareness-context)：Per-Monitor V2 及线程 DPI 上下文。
 - Microsoft [MOUSEINPUT](https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-mouseinput)：绝对坐标与虚拟桌面范围。
+
+## 打包客户端实页验证
+
+2026-11-03 08:11:34，独立 dev.9 exe 正常启动并注册 F8。08:11:51 使用“扫描预览”读取当前课程页：客户区 2560×1528、DPI 144、虚拟桌面 (0,0,2560,1600)。08:12:03 完成原像素两块扫描、增强补读 0 块，目录 16 项，当前节 5.4.2，结果页识别为 result=True，并读取下一节入口。未启动自动学习、不调用 LLM、不更改或提交答案。
+
+本地证据为运行目录 logs/preview_frame.png、preview_ocr.txt、preview_inventory.json 及 dev9_adaptation_preview.png。F8 已注册成功；另机 ToDesk、真实混合 DPI 多屏仍不属于该次实测结果。
