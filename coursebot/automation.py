@@ -1302,8 +1302,11 @@ class AutomationWorker(threading.Thread):
                     reveals += 1
                     try:
                         self._require_input_foreground()
-                        self._browser_reader.reveal(snapshot.next_token)
-                        self._log('已请求显露正文页尾，重新读取位置后复核')
+                        if self._browser_reader.reveal(snapshot.next_token):
+                            self._log('已请求显露正文页尾，重新读取位置后复核')
+                        else:
+                            reveals=2
+                            self._log('页尾控件不能直接显露，改用正文容器滚动')
                     except AccessibilityActionError as exc:
                         self._log(str(exc),'warning')
                     self._sleep(.35)

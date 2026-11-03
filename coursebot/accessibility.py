@@ -478,12 +478,17 @@ class BrowserAccessibility:
                 control = self._controls.get(key)
                 pattern = control.GetPattern(self._auto.PatternId.ScrollItemPattern) if control else None
                 if pattern:
-                    pattern.ScrollIntoView(waitTime=.1)
-                    attempted = True
+                    try:
+                        attempted = bool(pattern.ScrollIntoView(waitTime=.1)) or attempted
+                    except Exception:
+                        # 某些浏览器祖先宣称支持模式，但实际不允许滚动；继续试真正的正文子项。
+                        continue
             return attempted
         except Exception as exc:
             self._controls.clear()
             raise AccessibilityActionError('滚动页尾目标时控件变化，需重新读取') from exc
+        finally:
+            self._controls.clear()  # 显露后必须读取新一代控件，不能直接激活旧令牌。
 
     def scroll_body_to_end(self, token: str) -> bool:
         """仅在正文及其祖先中寻找滚动容器；不遍历右侧目录的滚动条。"""
@@ -503,12 +508,13 @@ class BrowserAccessibility:
                 control = self._controls.get(key)
                 pattern = control.GetPattern(pattern_id) if control else None
                 if pattern and pattern.VerticallyScrollable:
-                    pattern.SetScrollPercent(-1,percent,waitTime=.1)
-                    return True
+                    return bool(pattern.SetScrollPercent(-1,percent,waitTime=.1))
             return False
         except Exception as exc:
             self._controls.clear()
             raise AccessibilityActionError('正文滚动容器已变化，需重新读取') from exc
+        finally:
+            self._controls.clear()
 
     def diagnostic_tree(self) -> dict:
         """导出最近缓存中的正文节点，不访问其它标签或再次跨进程读取。"""
@@ -521,7 +527,7 @@ class BrowserAccessibility:
                     role=node.role,kind=node.kind,value=clean(node.value),bounds=node.bounds,
                     selected=node.selected,offscreen=node.offscreen,enabled=node.enabled))
         return dict(nodes=nodes,node_count=len(nodes),
-            question_headers=sum(bool(re.match(r'^\d+\s*[.【\[]',n['label'])) for n in nodes),
+            question_headers=sum(bool(re.match(r'^\d{1,3}\s*[.、．]?\s*[【\[(（]\s*(?:单选题|多选题|判断题|填空题|简答题)',n['label'])) for n in nodes),
             choice_controls=sum(n['kind'] in {'RadioButtonControl','CheckBoxControl'} for n in nodes),
             question_text_complete=False,
             note='树完整不等于题目完整；此导出不参与自动作答')

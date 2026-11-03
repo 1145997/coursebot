@@ -94,8 +94,15 @@ class FooterTreeTests(unittest.TestCase):
             children=[Node(name='1【单选题】普通题目',kind='TextControl'),Node(name='A',kind='RadioButtonControl')])
         report=r.diagnostic_tree()
         self.assertEqual(report['choice_controls'],1)
+        self.assertEqual(report['question_headers'],1)
         self.assertFalse(report['question_text_complete'])
         self.assertNotIn('private',str(report))
+
+    def test_chapter_numbers_and_long_reading_text_are_not_question_headers(self):
+        r=BrowserAccessibility(WindowInfo(1,'test','browser',0,0,1400,1000))
+        r.last_tree=Node(children=[Node(name='1.1.2 大学生安全教育的内容与要求'),
+            Node(name='1、基本知识'),Node(name='2.3 大学生安全常识')])
+        self.assertEqual(r.diagnostic_tree()['question_headers'],0)
 
 
 class FooterScrollAdapterTests(unittest.TestCase):
@@ -130,6 +137,15 @@ class FooterScrollAdapterTests(unittest.TestCase):
         body.GetPattern.return_value=scroll;r._controls={'1:body':body}
         self.assertTrue(r.scroll_body_to_start('1:body'))
         scroll.SetScrollPercent.assert_called_once_with(-1,0,waitTime=.1)
+
+    def test_unsupported_ancestor_reveal_does_not_block_child_and_revokes_tokens(self):
+        r=self.reader();root=Mock();target=Mock();bad=Mock();good=Mock()
+        bad.ScrollIntoView.side_effect=RuntimeError('unsupported');good.ScrollIntoView.return_value=True
+        root.GetPattern.return_value=bad;target.GetPattern.return_value=good
+        r._controls={'1:root':root,'1:next':target};r._ancestors={'1:next':('1:root',)}
+        self.assertTrue(r.reveal('1:next'))
+        good.ScrollIntoView.assert_called_once()
+        with self.assertRaises(AccessibilityActionError):r.activate('1:next',Mock())
 
 
 class FooterSearchTests(unittest.TestCase):
