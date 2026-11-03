@@ -926,16 +926,26 @@ def _build_exam_questions(
     return result
 
 
-def _find_confirm_submit(lines: list[OcrLine]) -> tuple[OcrLine | None, OcrLine | None, bool]:
+def _find_confirm_submit(lines: list[OcrLine], width: int | None = None) -> tuple[OcrLine | None, OcrLine | None, bool]:
     confirm_line = None
     for line in lines:
-        if "确认提交" in compact_text(line.text):
+        text = compact_text(line.text)
+        # 悬浮窗会显示“已确认提交，等待结果…”，它不是待操作的弹窗。
+        # 题干中引用此短语、目录/悬浮窗里的状态文字也不能作为弹窗标题。
+        if (text.startswith(('确认提交', '是否确认提交', '是否提交'))
+                and not any(cue in text for cue in ('等待结果', '已确认提交'))
+                and (width is None or line.cx < width*.75)):
             confirm_line = line
             break
     if confirm_line is None:
         return None, None, False
-    submits = [l for l in lines if compact_text(l.text) == "提交"]
-    cancels = [l for l in lines if compact_text(l.text) == "取消"]
+    def in_dialog_row(line):
+        return (0 <= line.cy-confirm_line.cy <= max(220, confirm_line.height*12)
+                and (width is None or line.cx < width*.75))
+    submits = [l for l in lines if compact_text(l.text) == "提交" and in_dialog_row(l)]
+    cancels = [l for l in lines if compact_text(l.text) == "取消" and in_dialog_row(l)]
+    if not submits and not cancels:
+        return None, None, False
     cancel = None
     if cancels:
         cancel = min(
@@ -1042,7 +1052,7 @@ def detect_exam_page(
         except ValueError:
             exam.total = None
 
-    confirm_submit, cancel, confirm = _find_confirm_submit(lines)
+    confirm_submit, cancel, confirm = _find_confirm_submit(lines, width)
     exam.confirm = confirm
     exam.confirm_submit = confirm_submit
     exam.cancel = cancel

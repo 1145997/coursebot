@@ -13,7 +13,7 @@ from coursebot.config import Settings
 from coursebot.course_state import CourseSnapshot
 from coursebot.ocr import OcrLine, TextOCR
 from coursebot.vision import (ExamPage, ExamQuestion, PageView, QuizOption,
-                             _build_exam_questions, _read_band_text)
+                             _build_exam_questions, _read_band_text, _find_confirm_submit)
 from coursebot.windows import WindowInfo
 
 
@@ -47,6 +47,35 @@ def worker(view):
 
 
 class ExamRecoveryTests(unittest.TestCase):
+    def test_overlay_acknowledgement_is_not_a_submit_dialog(self):
+        for x in (100, 1150):
+            with self.subTest(x=x):
+                status=line('已确认提交，等待结果…',x,100)
+                self.assertEqual(_find_confirm_submit([status],1400),(None,None,False))
+
+    def test_result_with_overlay_and_old_page_submit_is_not_confirmation(self):
+        lines=[line('已确认提交，等待结果…',1100,100),line('我的答案：D',150,400),
+               line('正确答案：D',150,440),line('提交',700,900)]
+        self.assertEqual(_find_confirm_submit(lines,1400),(None,None,False))
+
+    def test_real_submit_dialog_uses_local_button_row(self):
+        title=line('确认提交？',500,450)
+        cancel=line('取消',550,600);submit=line('提交',750,600)
+        actual=_find_confirm_submit([title,cancel,submit,line('提交',700,920)],1400)
+        self.assertEqual(actual,(submit,cancel,True))
+
+    def test_confirmation_words_in_question_are_not_a_modal(self):
+        lines=[line('1【单选题】点击确认提交后如何操作？',100,200),line('提交',700,900)]
+        self.assertEqual(_find_confirm_submit(lines,1400),(None,None,False))
+
+    def test_missing_dialog_submit_is_still_blocked_when_cancel_is_visible(self):
+        title=line('确认提交？',500,450);cancel=line('取消',550,600)
+        self.assertEqual(_find_confirm_submit([title,cancel],1400),(None,cancel,True))
+
+    def test_distant_footer_button_does_not_make_status_text_a_dialog(self):
+        self.assertEqual(_find_confirm_submit([line('确认提交',500,100),line('提交',700,900)],1400),
+                         (None,None,False))
+
     def test_only_explicit_numbers_get_relaxed_recognition_threshold(self):
         ocr = TextOCR.__new__(TextOCR)
         ocr._ensure = Mock(); ocr._lock = threading.RLock()
