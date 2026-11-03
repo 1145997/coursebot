@@ -52,6 +52,7 @@ from .windows import (
     maximize_window,
     virtual_screen,
     window_exists,
+    window_dpi,
 )
 
 
@@ -64,7 +65,7 @@ class NavigationFailed(Exception):
 
 
 class ForegroundRecheck(BaseException):
-    """前台等待后撤销待执行动作；不得被鼠标/测验的普通失败重试吞掉。"""
+    """前台、显示或输入状态改变后撤销旧动作；不得被普通失败重试吞掉。"""
 
 
 @dataclass
@@ -255,10 +256,10 @@ class AutomationWorker(threading.Thread):
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%H%M%S")
             base = LOG_DIR / f"{datetime.now():%Y%m%d}_{stamp}_{tag}"
-            cv2.imwrite(str(base.with_suffix(".jpg")), frame.image)
+            cv2.imwrite(str(base.with_suffix(".png")), frame.image)
             if view:
                 base.with_suffix(".txt").write_text(ocr_debug_text(view), encoding="utf-8")
-            self._debug_files.append(base.with_suffix(".jpg"))
+            self._debug_files.append(base.with_suffix(".png"))
             while len(self._debug_files) > 24:
                 old = self._debug_files.pop(0)
                 try:
@@ -290,7 +291,7 @@ class AutomationWorker(threading.Thread):
             try:
                 self._start()
             except ForegroundRecheck:
-                self._log("前台已恢复，撤销等待前的动作并重新识别页面", "warning")
+                self._log("页面或输入状态变化，撤销旧动作并重新识别页面", "warning")
             self._main_loop()
         except StopAutomation:
             self._log("自动化已停止")
@@ -322,7 +323,7 @@ class AutomationWorker(threading.Thread):
                 self._stop_reason = "本节测验已核验完成，保留原有选择；未进入下一节"
                 return
             except ForegroundRecheck:
-                self._log("前台已恢复，重新核验已有选择", "warning")
+                self._log("页面或输入状态变化，重新核验已有选择", "warning")
         raise StopAutomation()
 
     def _cleanup(self) -> None:
@@ -342,7 +343,7 @@ class AutomationWorker(threading.Thread):
         self._status("starting", "正在加载 OCR 模型…")
         self._log("正在加载 OCR 模型（首次启动约需 2~5 秒）…")
         try:
-            self.ocr = TextOCR(self.settings.ocr_max_width)
+            self.ocr = TextOCR(self.settings.ocr_max_width, check_stop=self._check_stop)
             self.ocr.warmup()
         except Exception as exc:
             raise RuntimeError(f"OCR 初始化失败：{exc}") from exc
@@ -367,6 +368,7 @@ class AutomationWorker(threading.Thread):
         if refreshed is not None:
             self.window = refreshed
         self.capture = ScreenCapture(self.window)
+        self._window_dpi = window_dpi(self.window.hwnd)
         x, y, w, h = virtual_screen()
         if (
             self.window.left < x
@@ -376,6 +378,7 @@ class AutomationWorker(threading.Thread):
         ):
             self._log("目标窗口未完全显示在屏幕内，部分识别/点击可能失败", "warning")
         self._log(f"窗口客户区：{self.window.width}×{self.window.height} @ ({self.window.left},{self.window.top})")
+        self._log(f"显示适配：目标 DPI={self._window_dpi}；虚拟桌面={virtual_screen()}；截图/输入使用物理坐标")
 
     def _start(self) -> None:
         self._prepare_window_capture()
@@ -874,7 +877,7 @@ class AutomationWorker(threading.Thread):
                 self._main_loop_run()
                 return
             except ForegroundRecheck:
-                self._log("前台已恢复，撤销等待前的动作并重新识别页面", "warning")
+                self._log("页面或输入状态变化，撤销旧动作并重新识别页面", "warning")
 
     def _main_loop_run(self) -> None:
         while not self.stop_event.is_set():
@@ -1211,16 +1214,19 @@ class AutomationWorker(threading.Thread):
                 return True
         raise NavigationFailed("已操作橙色目录，但未确认章节切换，停止重复点击")
 
-    def _refresh_geometry(self) -> bool:
+    def _refresh_geometry(self, force: bool = False) -> bool:
         now = time.time()
-        if now - getattr(self, "_last_geom_check", 0) < 4:
+        if not force and now - getattr(self, "_last_geom_check", 0) < 4:
             return False
         self._last_geom_check = now
         info = get_window_info(self.window.hwnd)
         if not info:
             self._stop_reason = "目标窗口已关闭或最小化，自动化停止。"
             raise NavigationFailed(self._stop_reason)
-        if (info.width, info.height) != (self.window.width, self.window.height) or (
+        dpi = window_dpi(self.window.hwnd)
+        dpi_changed = dpi != getattr(self, '_window_dpi', dpi)
+        self._window_dpi = dpi
+        if dpi_changed or (info.width, info.height) != (self.window.width, self.window.height) or (
             info.left,
             info.top,
         ) != (self.window.left, self.window.top):
@@ -1493,12 +1499,19 @@ class AutomationWorker(threading.Thread):
             lines = self.ocr.full(frame.image)
         except OcrError as exc:
             raise RuntimeError(str(exc)) from exc
+        raw_diag = getattr(self.ocr, 'last_diagnostics', {})
+        diag = dict(raw_diag) if isinstance(raw_diag, dict) else {}
         view = analyze_page(
             frame.image, lines, self.current_key, line_reader=self.ocr.line,
             preferred_time=self.time_box if track_time else None,
             popup_reader=self.ocr.full,
         )
         self.view = view
+        if diag:
+            profile = (diag.get('width'), diag.get('height'), diag.get('tiles'))
+            if profile != getattr(self, '_ocr_profile', None):
+                self._ocr_profile = profile
+                self._log(f"OCR 适配：原图 {profile[0]}×{profile[1]}，原像素分块 {profile[2]}；增强补读 {diag.get('enhanced_tiles', 0)} 块")
         self.last_full_scan = time.time()
         if view.sections:
             self.sections = view.sections
@@ -1806,7 +1819,7 @@ class AutomationWorker(threading.Thread):
         x = self.window.left + int(self.window.width * 0.42)
         y = self.window.top + int(self.window.height * 0.55)
         try:
-            self.clicker.scroll(x, y, amount)
+            self._scroll_screen(x, y, amount)
             self._sleep(0.6)
         except Exception:
             pass
@@ -1883,7 +1896,7 @@ class AutomationWorker(threading.Thread):
         self._require_input_foreground()
         x = self.window.left + int(self.window.width * 0.35)
         y = self.window.top + int(self.window.height * 0.58)
-        self.clicker.scroll(x, y, amount if up else -amount)
+        self._scroll_screen(x, y, amount if up else -amount)
 
     def _content_diff(self, first: Frame, second: Frame) -> float:
         """比较左侧题目内容两帧差异，用于判断是否已滚到顶部/底部。"""
@@ -1969,7 +1982,7 @@ class AutomationWorker(threading.Thread):
             stable = 0
             for _ in range(12):
                 try:
-                    self.clicker.scroll(x, y, direction)
+                    self._scroll_screen(x, y, direction)
                 except Exception:
                     break
                 self._sleep(0.35)
@@ -2741,11 +2754,11 @@ class AutomationWorker(threading.Thread):
         if quiz.submit:
             heights.append(quiz.submit.height)
         # OCR 可能把小号选项与大号讲义合框，控件尺寸不能随异常行高一起放大。
-        reference = max(20, min(64, min(heights, default=28)))
+        reference = max(12, min(96, min(heights, default=28)))
         ordered = sorted(quiz.options, key=lambda option: option.line.cy)
         for index, opt in enumerate(ordered):
             line = opt.line
-            margin = max(24, reference)
+            margin = max(12, reference)
             x0 = max(0, line.x0 - max(100, reference * 4))
             x1 = min(w, line.x0 + reference // 2)
             y0, y1 = max(0, line.y0 - margin), min(h, line.y1 + margin)
@@ -2759,19 +2772,19 @@ class AutomationWorker(threading.Thread):
             roi = frame.image[y0:y1, x0:x1]
             gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
             circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, 1, 15, param1=80, param2=10,
-                                      minRadius=max(5, int(reference * .2)),
+                                      minRadius=max(3, int(reference * .2)),
                                       maxRadius=min(48, max(12, int(reference * .8))))
             if circles is None:
                 continue
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
             yy, xx = np.ogrid[:roi.shape[0], :roi.shape[1]]
-            expected_x = line.x0 - 42 * max(.9, reference / 28)
+            expected_x = line.x0 - 42 * max(.45, reference / 28)
             candidates = []
             for x, y, radius in circles[0]:
                 dx = abs(x + x0 - expected_x)
                 dy = max(line.y0 - (y + y0), (y + y0) - line.y1, 0)
                 distance = (dx ** 2 + dy ** 2) ** .5
-                if distance > max(24, reference):
+                if distance > max(14, reference):
                     continue
                 disk = (xx - x) ** 2 + (yy - y) ** 2 <= (radius * .95) ** 2
                 if not np.any(disk) or float((hsv[:, :, 2][disk] >= 150).mean()) < .55:
@@ -3450,7 +3463,7 @@ class AutomationWorker(threading.Thread):
             if not self._ensure_foreground():
                 raise StopAutomation()
             try:
-                self.clicker.scroll(x, y, -2)
+                self._scroll_screen(x, y, -2)
             except Exception as exc:
                 raise NavigationFailed(f"扫描同页视频时滚动失败：{exc}") from exc
             self._sleep(0.8)
@@ -3690,12 +3703,7 @@ class AutomationWorker(threading.Thread):
         try:
             self.clicker.click(x, y)
         except MouseInputError as exc:
-            self._log(f"鼠标操作失败：{exc}", "error")
-            self._stop_reason = (
-                "鼠标未能成功操作。可能被系统/安全软件拦截，或程序与浏览器权限级别不同；"
-                "请尝试以相同权限运行，并查看日志。"
-            )
-            raise NavigationFailed(self._stop_reason) from exc
+            self._recover_pointer(exc)
         except Exception as exc:
             self._log(f"鼠标点击异常：{exc}", "error")
             self._stop_reason = f"鼠标点击异常：{exc}"
@@ -3706,12 +3714,37 @@ class AutomationWorker(threading.Thread):
         self._log(f"点击：{desc} @ ({x}, {y})；鼠标 {before}->{after}，方式 {method}")
         if self.clicker.last_error:
             self._log(f"鼠标输入告警：{self.clicker.last_error}", "warning")
+        self._pointer_failures = 0
+
+    def _scroll_screen(self, x: int, y: int, notches: int) -> None:
+        self._check_stop()
+        if self.settings.dry_run:
+            return
+        self._require_input_foreground()
+        try:
+            self.clicker.scroll(x, y, notches)
+            self._pointer_failures = 0
+        except MouseInputError as exc:
+            self._recover_pointer(exc)
+
+    def _recover_pointer(self, error: MouseInputError) -> None:
+        failures = getattr(self, '_pointer_failures', 0) + 1
+        self._pointer_failures = failures
+        delay = min(10, failures * 2)
+        self._log(f"输入定位未确认，已暂停 {delay} 秒后重读页面；不执行旧动作：{error}", "warning")
+        self._status('waiting_input', '等待鼠标稳定，重新定位后继续')
+        self._sleep(delay)
+        self._reset_after_focus_wait()
+        raise ForegroundRecheck()
 
     def _require_input_foreground(self) -> None:
         generation = self._focus_generation
         if not self._ensure_foreground():
             raise StopAutomation()
         if generation != self._focus_generation:
+            raise ForegroundRecheck()
+        if self._refresh_geometry(force=True):
+            self._reset_after_focus_wait()
             raise ForegroundRecheck()
 
     def _reset_after_focus_wait(self) -> None:
@@ -3729,7 +3762,7 @@ class AutomationWorker(threading.Thread):
         self._body_signature = None
         self._action_failures.clear()
         self._refresh_geometry()
-        self._status("scanning", "前台已恢复，正在重新识别页面", duration=0)
+        self._status("scanning", "正在重新定位并识别页面", duration=0)
 
     def _ensure_foreground(self) -> bool:
         if self.settings.dry_run:

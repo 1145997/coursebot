@@ -6,6 +6,7 @@ import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
+from contextlib import contextmanager
 from typing import Callable, Iterable
 
 user32 = ctypes.windll.user32
@@ -95,8 +96,11 @@ class WindowInfo:
 def enable_dpi_awareness() -> int:
     """开启 Per-Monitor DPI 感知，确保截图像素与鼠标坐标一致。返回 DPI。"""
     try:
-        # PROCESS_PER_MONITOR_DPI_AWARE = 2
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        api = user32.SetProcessDpiAwarenessContext
+        api.argtypes = [ctypes.c_void_p]
+        api.restype = wintypes.BOOL
+        if not api(ctypes.c_void_p(-4)):
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         try:
             user32.SetProcessDPIAware()
@@ -114,11 +118,39 @@ def enable_dpi_awareness() -> int:
     return dpi if dpi > 0 else 96
 
 
+@contextmanager
+def physical_coordinates():
+    """混合 DPI/已被第三方设置过进程感知时，坐标读写使用同一物理空间。"""
+    previous = None
+    try:
+        api = user32.SetThreadDpiAwarenessContext
+        api.argtypes = [ctypes.c_void_p]
+        api.restype = ctypes.c_void_p
+        previous = api(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        pass
+    try:
+        yield
+    finally:
+        if previous:
+            api(previous)
+
+
+def window_dpi(hwnd: int) -> int:
+    try:
+        api = user32.GetDpiForWindow
+        api.argtypes = [wintypes.HWND]
+        return int(api(hwnd)) or 96
+    except (AttributeError, OSError):
+        return 96
+
+
 def virtual_screen() -> tuple[int, int, int, int]:
-    x = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-    y = user32.GetSystemMetrics(77)
-    w = user32.GetSystemMetrics(78)
-    h = user32.GetSystemMetrics(79)
+    with physical_coordinates():
+        x = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        y = user32.GetSystemMetrics(77)
+        w = user32.GetSystemMetrics(78)
+        h = user32.GetSystemMetrics(79)
     return int(x), int(y), int(w), int(h)
 
 
@@ -138,6 +170,11 @@ def get_class_name(hwnd: int) -> str:
 
 
 def client_rect_on_screen(hwnd: int) -> tuple[int, int, int, int] | None:
+    with physical_coordinates():
+        return _client_rect_physical(hwnd)
+
+
+def _client_rect_physical(hwnd: int) -> tuple[int, int, int, int] | None:
     rect = wintypes.RECT()
     if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
         return None
@@ -317,8 +354,14 @@ def maximize_window(hwnd: int) -> None:
 
 def cursor_position() -> tuple[int, int]:
     pt = wintypes.POINT()
-    if user32.GetCursorPos(ctypes.byref(pt)):
-        return int(pt.x), int(pt.y)
+    with physical_coordinates():
+        try:
+            if user32.GetPhysicalCursorPos(ctypes.byref(pt)):
+                return int(pt.x), int(pt.y)
+        except AttributeError:
+            pass
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
     return -1, -1
 
 
@@ -337,10 +380,8 @@ def _send_mouse_inputs(inputs: list[INPUT]) -> int:
 
 
 def _send_absolute_move(x: int, y: int) -> bool:
-    vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-    vy = user32.GetSystemMetrics(77)
-    vw = max(1, user32.GetSystemMetrics(78))
-    vh = max(1, user32.GetSystemMetrics(79))
+    vx, vy, vw, vh = virtual_screen()
+    vw, vh = max(1, vw), max(1, vh)
     nx = int(round((int(x) - vx) * 65535 / max(1, vw - 1)))
     ny = int(round((int(y) - vy) * 65535 / max(1, vh - 1)))
     flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
@@ -360,21 +401,35 @@ class Clicker:
 
     def move(self, x: int, y: int) -> bool:
         x, y = int(x), int(y)
-        ok = bool(user32.SetCursorPos(x, y))
-        time.sleep(0.025)
+        vx, vy, vw, vh = virtual_screen()
+        if not (vx <= x < vx+vw and vy <= y < vy+vh):
+            self.last_error = f"目标不在虚拟桌面内：target=({x},{y}), desktop=({vx},{vy},{vw},{vh})"
+            return False
+        attempts = []
+        with physical_coordinates():
+            attempts.append(("SetCursorPos", lambda: user32.SetCursorPos(x, y)))
+            if hasattr(user32, 'SetPhysicalCursorPos'):
+                attempts.append(("SetPhysicalCursorPos", lambda: user32.SetPhysicalCursorPos(x, y)))
+            attempts.append(("SendInput-Move", lambda: _send_absolute_move(x, y)))
+            for name, action in attempts:
+                ok = bool(action())
+                time.sleep(.04)
+                ax, ay = cursor_position()
+                if ok and abs(ax-x) <= 3 and abs(ay-y) <= 3:
+                    # 远程输入可能立即把指针拉走；稳定两次后才允许按下按钮/滚轮。
+                    time.sleep(.04)
+                    ax, ay = cursor_position()
+                    if abs(ax-x) <= 3 and abs(ay-y) <= 3:
+                        self.last_method = name
+                        return True
         ax, ay = cursor_position()
-        if abs(ax - x) <= 2 and abs(ay - y) <= 2:
-            self.last_method = "SetCursorPos"
-            return True
-        # 光标没动，尝试 SendInput 绝对移动（可能 SetCursorPos 被策略拦截）
-        sent = _send_absolute_move(x, y)
-        time.sleep(0.03)
-        ax, ay = cursor_position()
-        if sent and abs(ax - x) <= 3 and abs(ay - y) <= 3:
-            self.last_method = "SendInput-Move"
-            return True
-        self.last_error = f"SetCursorPos={ok}, SendInput={sent}, cursor=({ax},{ay}), target=({x},{y})"
+        self.last_error = f"物理坐标核验失败，cursor=({ax},{ay}), target=({x},{y}), desktop=({vx},{vy},{vw},{vh})"
         return False
+
+    def _confirm_position(self, x: int, y: int) -> None:
+        ax, ay = cursor_position()
+        if abs(ax-x) > 3 or abs(ay-y) > 3:
+            raise MouseInputError(f"输入前光标位置已变化：cursor=({ax},{ay}), target=({x},{y})")
 
     def click(self, x: int, y: int) -> None:
         if self.dry_run:
@@ -388,6 +443,7 @@ class Clicker:
         if not self.move(x, y):
             raise MouseInputError(f"鼠标无法移动到目标坐标：{self.last_error}")
         time.sleep(0.03)
+        self._confirm_position(x, y)
         down = _mount_mouse_input(MOUSEEVENTF_LEFTDOWN)
         up = _mount_mouse_input(MOUSEEVENTF_LEFTUP)
         sent = _send_mouse_inputs([down, up])
@@ -409,6 +465,7 @@ class Clicker:
         if not self.move(x, y):
             raise MouseInputError(f"滚轮定位失败：{self.last_error}")
         time.sleep(0.02)
+        self._confirm_position(x, y)
         delta = int(120 * notches)
         sent = _send_mouse_inputs([_mount_mouse_input(MOUSEEVENTF_WHEEL, 0, 0, delta)])
         if sent != 1:

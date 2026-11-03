@@ -96,6 +96,7 @@ class QuizOption:
     line: OcrLine
     selected: bool = False
     control_center: tuple[int, int] | None = None
+    control_radius: int | None = None
 
 
 @dataclass
@@ -123,6 +124,7 @@ class ExamQuestion:
     start: OcrLine
     options: list[QuizOption] = field(default_factory=list)
     complete: bool = True
+    layout_scale: float | None = None
 
     @property
     def key(self) -> str:
@@ -651,10 +653,15 @@ def _question_starts(lines: list[OcrLine], width: int, height: int) -> list[Exam
     return sorted(dedup.values(), key=lambda q: (q.start.y0, q.start.x0))
 
 
+def _exam_scale(q: ExamQuestion) -> float:
+    return max(.45, min(3.0, q.layout_scale if q.layout_scale is not None else q.start.height / 28))
+
+
 def _row_bands(image: np.ndarray, q: ExamQuestion, next_y: int, width: int) -> list[tuple[int, int]]:
     h = image.shape[0]
+    scale = _exam_scale(q)
     x0 = max(0, q.start.x0 - 10)
-    x1 = min(width, q.start.x0 + 880)
+    x1 = min(int(width*.72), q.start.x0 + int(880*scale))
     y0 = max(0, q.start.y0 + 8)
     y1 = min(h, next_y - 3)
     if x1 <= x0 or y1 <= y0:
@@ -686,9 +693,9 @@ def _read_band_text(
     left_edge: int | None = None,
 ) -> str:
     h, w = image.shape[:2]
-    scale = max(.65, q.start.height / 28)
-    left = max(0, left_edge if left_edge is not None else q.start.x0 + min(65, int(58 * scale)))
-    right = min(w, int(w * .72), q.start.x0 + 880)
+    scale = _exam_scale(q)
+    left = max(0, left_edge if left_edge is not None else q.start.x0 + int(58 * scale))
+    right = min(w, int(w * .72), q.start.x0 + int(880 * scale))
     if line_reader is None:
         text = ""
         for line in fallback_lines:
@@ -730,12 +737,13 @@ def _read_band_text(
 
 
 def _option_selected(image: np.ndarray, q: ExamQuestion, center_y: int,
-                     center_x: int | None = None) -> bool:
+                     center_x: int | None = None, radius: int | None = None) -> bool:
     h, w = image.shape[:2]
-    x0 = max(0, center_x - 18 if center_x is not None else q.start.x0 + 2)
-    x1 = min(w, center_x + 18 if center_x is not None else q.start.x0 + 58)
-    y0 = max(0, center_y - 18)
-    y1 = min(h, center_y + 18)
+    scale = _exam_scale(q)
+    cx = center_x if center_x is not None else q.start.x0 + int(27*scale)
+    r = max(4, radius or int(18*scale))
+    x0, x1 = max(0,cx-r), min(w,cx+r+1)
+    y0, y1 = max(0,center_y-r), min(h,center_y+r+1)
     patch = image[y0:y1, x0:x1]
     if patch.size == 0:
         return False
@@ -743,34 +751,50 @@ def _option_selected(image: np.ndarray, q: ExamQuestion, center_y: int,
     g = patch[:, :, 1].astype(np.int16)
     r = patch[:, :, 2].astype(np.int16)
     blue = (b > 165) & (b > r + 55) & (g > r + 15) & (g < 235)
-    return float(blue.mean()) > 0.10
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    inside = (xx-cx)**2 + (yy-center_y)**2 <= (r*.8)**2
+    return bool(inside.any() and float(blue[inside].mean()) > .15)
 
 
 def selected_exam_options(image: np.ndarray, q: ExamQuestion) -> set[str]:
     return {opt.letter for opt in q.options if _option_selected(
         image, q, opt.control_center[1] if opt.control_center else opt.line.cy,
-        opt.control_center[0] if opt.control_center else None)}
+        opt.control_center[0] if opt.control_center else None, opt.control_radius)}
 
 
 def _exam_control_rows(image: np.ndarray, q: ExamQuestion, next_y: int) -> list[tuple[int, int, int, int, int]]:
     """正文圆形选项提供行位置；短数字不再依赖连续深色像素行数。"""
     h, w = image.shape[:2]
-    scale = max(.65, min(1.6, q.start.height / 28))
+    scale = _exam_scale(q)
     expected_x = q.start.x0 + 27 * scale
     x0, x1 = max(0, int(expected_x - 38 * scale)), min(w, int(expected_x + 38 * scale))
-    y0, y1 = max(0, q.start.y1 + 12), min(h, next_y - 5)
+    y0, y1 = max(0, q.start.y1 + max(5,int(12*scale))), min(h, next_y - max(3,int(5*scale)))
     if x1 <= x0 or y1 <= y0:
         return []
     gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-    circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, 1, max(24, int(35 * scale)),
-                              param1=45, param2=14, minRadius=max(7, int(8 * scale)),
-                              maxRadius=max(18, int(30 * scale)))
-    if circles is None:
-        return []
-    centers = sorted(((int(round(x + x0)), int(round(y + y0)), int(round(radius)))
-                      for x, y, radius in circles[0]
-                      if abs(x + x0 - expected_x) <= max(9, 12 * scale)), key=lambda c: c[1])
-    half = max(12, int(min(q.start.height, 40) * .65))
+    circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, 1, max(12, int(35 * scale)),
+                              param1=45, param2=max(8,min(18,int(14*scale))), minRadius=max(4, int(8 * scale)),
+                              maxRadius=max(12, int(30 * scale)))
+    centers = [(int(round(x+x0)), int(round(y+y0)), int(round(radius)))
+               for x,y,radius in (circles[0] if circles is not None else [])
+               if abs(x+x0-expected_x) <= max(9,12*scale)]
+    # 实心蓝钮在部分半径下 Hough 会漏掉，补充闭合颜色轮廓；不能把它跳过后重编号。
+    roi = image[y0:y1,x0:x1].astype(np.int16)
+    blue = ((roi[:,:,0]>165) & (roi[:,:,0]>roi[:,:,2]+55) &
+            (roi[:,:,1]>roi[:,:,2]+15) & (roi[:,:,1]<235)).astype(np.uint8)*255
+    contours,_ = cv2.findContours(blue,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        bx,by,bw,bh = cv2.boundingRect(contour)
+        perimeter = cv2.arcLength(contour,True)
+        radius = round((bw+bh)/4)
+        cx,cy = round(x0+bx+bw/2),round(y0+by+bh/2)
+        if (max(4,int(7*scale)) <= radius <= int(30*scale)+2 and .7 < bw/max(1,bh) < 1.4
+                and abs(cx-expected_x) <= max(9,12*scale) and perimeter
+                and 4*np.pi*cv2.contourArea(contour)/(perimeter*perimeter) > .65):
+            centers = [c for c in centers if abs(c[1]-cy) > max(8,int(12*scale))]
+            centers.append((cx,cy,radius))
+    centers.sort(key=lambda c:c[1])
+    half = max(8, int(28 * scale * .65))
     return [(max(y0, cy - half), min(y1, cy + half), cx, cy, radius) for cx, cy, radius in centers]
 
 
@@ -785,6 +809,11 @@ def _build_exam_questions(
     result: list[ExamQuestion] = []
     for i, q in enumerate(starts):
         next_y = starts[i + 1].start.y0 if i + 1 < len(starts) else height - 20
+        reference = [l.height for l in lines if q.start.y1 < l.y0 < next_y
+                     and q.start.x0 < l.x0 < width*.7 and l.height >= 8]
+        if len(reference) >= 2 and q.start.height > float(np.median(reference))*1.6:
+            q.layout_scale = float(np.median(reference))*1.2/28
+        scale = _exam_scale(q)
         bands = _exam_control_rows(image, q, next_y)
         control_rows = bool(bands)
         if not bands:
@@ -792,10 +821,10 @@ def _build_exam_questions(
         options: list[QuizOption] = []
         option_idx = 0
         for b0, b1, cx, cy, radius in bands:
-            if b0 < q.start.y1 + 25:
+            if (cy if cy is not None else b0) < q.start.y1 + max(8, int(20*scale)):
                 continue
             band_h = b1 - b0
-            if band_h < 10 or band_h > 58:
+            if band_h < max(5,int(8*scale)) or band_h > int(65*scale):
                 continue
             if q.kind == "判断题" and option_idx >= 2:
                 break
@@ -838,16 +867,17 @@ def _build_exam_questions(
                 x1=min(width - 2, q.start.x0 + 650),
                 y1=b1,
             )
-            selected = _option_selected(image, q, cy if cy is not None else (b0 + b1) // 2, cx)
+            selected = _option_selected(image, q, cy if cy is not None else (b0 + b1) // 2, cx, radius)
             options.append(QuizOption(letter, text, line, selected=selected,
-                                      control_center=(cx, cy) if cx is not None else None))
+                                      control_center=(cx, cy) if cx is not None else None,
+                                      control_radius=radius))
             option_idx += 1
         q.options = options
         if len(options) >= 2:
             last_bottom = max(o.line.y1 for o in options)
-            if last_bottom > height - 55:
+            if last_bottom > height - int(55*scale):
                 q.complete = False
-            if q.kind in ("单选题", "多选题") and len(options) < 4 and last_bottom > height - 130:
+            if q.kind in ("单选题", "多选题") and len(options) < 4 and last_bottom > height - int(130*scale):
                 q.complete = False
         else:
             q.complete = False

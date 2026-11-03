@@ -12,7 +12,7 @@ import cv2
 import mss
 import numpy as np
 
-from .windows import WindowInfo
+from .windows import WindowInfo, physical_coordinates
 
 
 _overlay_windows: set[int] = set()
@@ -111,16 +111,18 @@ class ScreenCapture:
             "width": int(self.window.width),
             "height": int(self.window.height),
         }
-        with exclude_capture_overlays():
+        with physical_coordinates(), exclude_capture_overlays():
             shot = self._sct.grab(region)
         arr = np.asarray(shot, dtype=np.uint8)
         bgr = np.ascontiguousarray(arr[:, :, :3])
+        if bgr.shape[:2] != (region['height'], region['width']):
+            raise RuntimeError('截图尺寸与窗口物理尺寸不一致，已拒绝使用失配坐标')
         return Frame(bgr, self.window.left, self.window.top, time.time())
 
     def grab_screen(self, rect: tuple[int, int, int, int]) -> np.ndarray:
         self.open()
         left, top, width, height = rect
-        with exclude_capture_overlays():
+        with physical_coordinates(), exclude_capture_overlays():
             shot = self._sct.grab(
                 {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
             )

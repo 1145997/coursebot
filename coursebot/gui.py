@@ -32,6 +32,9 @@ from .windows import (
     focus_window,
     get_window_info,
     list_windows,
+    is_foreground,
+    window_dpi,
+    virtual_screen,
 )
 
 # 配色
@@ -61,6 +64,7 @@ STATE_COLORS = {
     "completed": ACCENT,
     "finished": ACCENT,
     "waiting_focus": WARN,
+    "waiting_input": WARN,
     "error": DANGER,
     "idle": MUTED,
 }
@@ -1084,6 +1088,10 @@ class CourseBotApp:
             self.queue.put({"type": "log", "level": level, "text": text})
 
         try:
+            win = get_window_info(win.hwnd)
+            if win is None:
+                raise RuntimeError('目标窗口已关闭或最小化，无法扫描预览')
+            log('info',f'显示适配：客户区 {win.width}×{win.height} @ ({win.left},{win.top})；DPI={window_dpi(win.hwnd)}；虚拟桌面={virtual_screen()}')
             reader = BrowserAccessibility(win)
             try:
                 inventory = reader.read()
@@ -1103,19 +1111,26 @@ class CourseBotApp:
                 self._preview_ocr.warmup()
             # 播放器控制栏会自动隐藏，先扫过视频区域再截图，确保时间可识别。
             try:
-                import ctypes
-
+                mover=Clicker()
                 for fx, fy in ((0.34, 0.56), (0.56, 0.62), (0.43, 0.58)):
-                    ctypes.windll.user32.SetCursorPos(
-                        win.left + int(win.width * fx), win.top + int(win.height * fy)
-                    )
+                    if not is_foreground(win.hwnd) or not mover.move(win.left+int(win.width*fx),win.top+int(win.height*fy)):
+                        break
                     time.sleep(0.12)
                 time.sleep(0.15)
             except Exception:
                 pass
+            if not is_foreground(win.hwnd):
+                raise RuntimeError('目标窗口不在前台，未保存其它窗口画面；请切回课程后重新扫描')
+            refreshed=get_window_info(win.hwnd)
+            if refreshed is None:
+                raise RuntimeError('目标窗口已关闭或最小化')
+            win=refreshed
             cap = ScreenCapture(win)
             frame = cap.grab()
             lines = self._preview_ocr.full(frame.image)
+            diag=dict(self._preview_ocr.last_diagnostics)
+            log('info',f"OCR 适配：原像素分块 {diag['tiles']}；增强补读 {diag['enhanced_tiles']} 块")
+            Image.fromarray(frame.image[:,:,::-1]).save(LOG_DIR/'preview_frame.png')
             view = analyze_page(
                 frame.image, lines, line_reader=self._preview_ocr.line, popup_reader=self._preview_ocr.full
             )
@@ -1124,6 +1139,7 @@ class CourseBotApp:
                 view,
                 f"PREVIEW  {view.time.raw if view.time else 'no time'}  sections={len(view.sections)}",
             )
+            (LOG_DIR/'preview_ocr.txt').write_text(ocr_debug_text(view),encoding='utf-8')
             data = preview_jpeg(annotated, 1100, 86)
             self.queue.put({"type": "preview", "jpeg": data})
             self.queue.put(

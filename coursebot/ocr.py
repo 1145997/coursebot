@@ -3,7 +3,9 @@ from __future__ import annotations
 import re
 import threading
 import unicodedata
+import math
 from dataclasses import dataclass
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -84,7 +86,7 @@ def similarity(a: str, b: str) -> float:
 class TextOCR:
     """RapidOCR 封装：全文检测 + 单行快速识别。"""
 
-    def __init__(self, max_width: int = 2400):
+    def __init__(self, max_width: int = 2400, check_stop: Callable[[], None] | None = None):
         if RapidOCR is None:  # pragma: no cover
             raise OcrError(
                 "未安装 OCR 依赖 rapidocr_onnxruntime，请先执行 pip install -r requirements.txt"
@@ -93,6 +95,8 @@ class TextOCR:
         self._lock = threading.RLock()
         self._full = None
         self._line = None
+        self.last_diagnostics: dict = {}
+        self.check_stop = check_stop
 
     def _ensure(self) -> None:
         if self._full is not None:
@@ -133,31 +137,114 @@ class TextOCR:
         ys = [p[1] for p in pts]
         return OcrLine(text, score, min(xs), min(ys), max(xs), max(ys), tuple(pts))
 
+    @staticmethod
+    def _starts(length: int, limit: int) -> list[int]:
+        if length <= limit:
+            return [0]
+        count = math.ceil((length - 256) / (limit - 256))
+        return sorted({round(i * (length - limit) / (count - 1)) for i in range(count)})
+
+    @staticmethod
+    def _enhance(image: np.ndarray) -> np.ndarray:
+        """仅作为低置信度备选，不覆盖原始截图或控件颜色。"""
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        border = np.concatenate((gray[0], gray[-1], gray[:, 0], gray[:, -1]))
+        if np.median(border) < 120:
+            gray = 255 - gray
+        gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        sharp = cv2.addWeighted(gray, 1.4, cv2.GaussianBlur(gray, (0, 0), .8), -.4, 0)
+        return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+
+    @staticmethod
+    def _merge_lines(lines: list[OcrLine]) -> list[OcrLine]:
+        # 重叠分块同一行只保留一次；不同位置的相同文字仍保留。
+        kept: list[OcrLine] = []
+        for line in sorted(lines, key=lambda l: (l.score, len(l.text)), reverse=True):
+            duplicate = False
+            for old in kept:
+                iw = max(0, min(line.x1, old.x1) - max(line.x0, old.x0))
+                ih = max(0, min(line.y1, old.y1) - max(line.y0, old.y0))
+                overlap = iw * ih / max(1, min(line.width * line.height, old.width * old.height))
+                if overlap > .65 and abs(line.cy-old.cy) < max(line.height, old.height) * .5:
+                    a, b = compact_text(line.text), compact_text(old.text)
+                    same_box = iw/min(line.width,old.width) > .85 and iw/max(line.width,old.width) > .85
+                    if same_box or (a and b and (a in b or b in a or similarity(a, b) > .8)):
+                        if len(line.text) > len(old.text) * 1.2 and line.score >= old.score - .08:
+                            kept.remove(old)
+                            break
+                        duplicate = True
+                        break
+            if not duplicate:
+                kept.append(line)
+        return sorted(kept, key=lambda l: (l.y0, l.x0))
+
+    @staticmethod
+    def _ink_height(image: np.ndarray, line: OcrLine) -> int:
+        # 检测框自带留白，不能把框高当成真实字高。
+        crop=image[max(0,line.y0):line.y1,max(0,line.x0):line.x1]
+        if crop.size == 0:
+            return line.height
+        gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+        if int(gray.max())-int(gray.min()) < 12:
+            return line.height
+        threshold,_=cv2.threshold(gray,0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
+        ink=gray<=threshold if np.median(gray)>128 else gray>threshold
+        rows=np.where(ink.sum(axis=1)>=2)[0]
+        return int(rows[-1]-rows[0]+1) if len(rows) else line.height
+
     def full(self, image: np.ndarray) -> list[OcrLine]:
-        """识别整张页面。返回按从上到下、从左到右排序的文本行。"""
+        """原像素重叠分块；坐标始终还原到原图，失败/小字时才增强补读。"""
         self._ensure()
         if image is None or image.size == 0:
             return []
         h, w = image.shape[:2]
-        scale = min(1.0, self.max_width / max(1, w))
-        if scale < 0.999:
-            resized = cv2.resize(
-                image, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA
-            )
-        else:
-            resized = image
-        try:
-            with self._lock:
-                result, _ = self._full(resized)  # type: ignore[misc]
-        except Exception as exc:
-            raise OcrError(f"OCR 识别失败：{exc}") from exc
+        xs = self._starts(w, self.max_width)
+        ys = self._starts(h, min(self.max_width, 1600))
+        self.last_diagnostics = dict(width=w, height=h, tiles=len(xs)*len(ys), enhanced_tiles=0, enhanced_lines=0)
         lines: list[OcrLine] = []
-        for item in result or []:
-            line = self._to_line(item, scale)
-            if line and line.score >= 0.35:
-                lines.append(line)
-        lines.sort(key=lambda x: (x.y0, x.x0))
-        return lines
+        for y in ys:
+            for x in xs:
+                if getattr(self,'check_stop',None):
+                    self.check_stop()
+                tile = image[y:y+min(self.max_width,1600), x:x+self.max_width]
+                local = None
+                try:
+                    with self._lock:
+                        result, _ = self._full(tile)
+                    local = [l for item in result or [] if (l := self._to_line(item, 1)) and l.score >= .5]
+                    small = local and float(np.median([self._ink_height(tile,l) for l in local[:24]])) < 16
+                    confidence = float(np.median([l.score for l in local])) if local else 0
+                    weak = local and confidence < .75
+                    needs_detail = small and (len(local) < 3 or confidence < .9)
+                    if (needs_detail or weak or not local) and int(tile.max())-int(tile.min()) > 16:
+                        factor = min(2.0, math.sqrt(5_000_000 / (tile.shape[0]*tile.shape[1])))
+                        factor = max(1.0, factor)
+                        enhanced = self._enhance(tile)
+                        enhanced = cv2.resize(enhanced, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
+                        with self._lock:
+                            extra, _ = self._full(enhanced)
+                        # 备选只补充，不用弱识别覆盖原图的可靠文字。
+                        for item in extra or []:
+                            line = self._to_line(item, factor)
+                            if not line or line.score < .65:
+                                continue
+                            strong = any(old.score >= .85 and
+                                max(0,min(line.x1,old.x1)-max(line.x0,old.x0)) *
+                                max(0,min(line.y1,old.y1)-max(line.y0,old.y0)) /
+                                max(1,min(line.width*line.height,old.width*old.height)) > .6 for old in local)
+                            if not strong:
+                                local.append(line)
+                        self.last_diagnostics['enhanced_tiles'] += 1
+                except Exception as exc:
+                    if local is None:
+                        raise OcrError(f"OCR 分块识别失败 ({x},{y})：{exc}") from exc
+                    self.last_diagnostics['enhancement_errors'] = self.last_diagnostics.get('enhancement_errors',0)+1
+                for line in local:
+                    line.x0 += x; line.x1 += x; line.y0 += y; line.y1 += y
+                    if line.poly:
+                        line.poly = tuple((px+x, py+y) for px, py in line.poly)
+                    lines.append(line)
+        return self._merge_lines(lines)
 
     def line(self, crop: np.ndarray) -> str:
         """识别一行文本（不跑检测模型，约 30-60ms）。"""
@@ -168,21 +255,28 @@ class TextOCR:
         if h < 36:
             factor = min(3.0, 48.0 / max(1, h))
             crop = cv2.resize(crop, (max(1, int(w * factor)), max(1, int(h * factor))), interpolation=cv2.INTER_CUBIC)
-        try:
-            with self._lock:
-                result, _ = self._line(crop)  # type: ignore[misc]
-        except Exception:
-            return ""
-        if not result:
-            return ""
-        texts = []
-        for item in result:
-            if len(item) < 3:
-                continue
-            text = normalize_text(str(item[1]))
-            score = float(item[2])
-            # 单个数字常因半角/全角候选分摊概率而低于 0.5；只放宽明确数字。
-            numeric = bool(re.fullmatch(r"[+−-]?\d+(?:[.,/]\d+)*(?:[%％])?", text))
-            if score >= .5 or (numeric and score >= .2):
-                texts.append(text)
-        return " ".join(t for t in texts if t).strip()
+        def read(candidate: np.ndarray) -> tuple[str, float]:
+            try:
+                with self._lock:
+                    result, _ = self._line(candidate)
+                accepted = []
+                for item in result or []:
+                    if len(item) < 3:
+                        continue
+                    text, score = normalize_text(str(item[1])), float(item[2])
+                    numeric = bool(re.fullmatch(r"[+−-]?\d+(?:[.,/]\d+)*(?:[%％])?", text))
+                    if score >= .5 or (numeric and score >= .2):
+                        accepted.append((text, score))
+                return " ".join(t for t,s in accepted), min((s for t,s in accepted), default=0)
+            except Exception:
+                return "", 0
+        best, score = read(crop)
+        if score >= .85 or float(crop.std()) < 4:
+            return best
+        enhanced = self._enhance(crop)
+        diag = getattr(self, 'last_diagnostics', {})
+        diag['enhanced_lines'] = diag.get('enhanced_lines', 0) + 1
+        candidate, confidence = read(enhanced)
+        if candidate and (not best or confidence > score + .08):
+            best, score = candidate, confidence
+        return best.strip()

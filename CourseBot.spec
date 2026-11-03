@@ -72,6 +72,7 @@ exe = EXE(
     entitlements_file=None,
     icon=["packaging/coursebot.ico"],
     version="packaging/version_info.txt",
+    manifest="packaging/coursebot.manifest",
 )
 
 coll = COLLECT(

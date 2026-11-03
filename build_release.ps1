@@ -44,6 +44,7 @@ Copy-Item "packaging\README_RELEASE.txt" $stage -Force
 
 New-Item -ItemType Directory -Path (Join-Path $stage "docs") | Out-Null
 Copy-Item -LiteralPath "docs\VALIDATION.md" -Destination (Join-Path $stage "docs")
+Copy-Item -LiteralPath "docs\COMPATIBILITY.md" -Destination (Join-Path $stage "docs")
 $commit = (& git rev-parse HEAD).Trim()
 $dirty = [bool](& git status --porcelain --untracked-files=no)
 @{ version=$Version; commit=$commit; local_changes=$dirty; remote_published=$false;
