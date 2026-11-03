@@ -158,6 +158,7 @@ class ExamPage:
     alert: str = ""
     review: bool = False
     retry_required: bool = False
+    retry_dialog: bool = False
     retry_cancel: OcrLine | None = None
     retry_confirm: OcrLine | None = None
     retry_button: OcrLine | None = None
@@ -1049,14 +1050,23 @@ def detect_exam_page(
     fail_lines=[line for line in lines if any(cue in compact_text(line.text) for cue in
         ('未达到及格线','未达及格线','未通过请重做','不及格请重做'))]
     exam.retry_required=bool(fail_lines)
-    if fail_lines:
-        notice=fail_lines[0]
+    for notice in fail_lines:
         def dialog_button(label):
             candidates=[l for l in lines if compact_text(l.text)==label and
                         notice.cy<l.cy<notice.cy+height*.25 and width*.2<l.cx<width*.75]
             return min(candidates,key=lambda l:abs(l.cy-notice.cy)) if candidates else None
-        exam.retry_cancel=dialog_button('取消')
-        exam.retry_confirm=dialog_button('确定')
+        retry_cancel=dialog_button('取消')
+        retry_confirm=dialog_button('确定')
+        paired = (retry_cancel is not None and retry_confirm is not None and
+                  abs(retry_cancel.cy-retry_confirm.cy) < max(retry_cancel.height,retry_confirm.height)*1.5)
+        title = any(compact_text(l.text)=='提示' and 0<notice.cy-l.cy<height*.2
+                    and abs(l.cx-notice.cx)<width*.2 for l in lines)
+        # 相同文案也出现在测验顶部的橙色状态条。只有弹窗结构才遮挡题面。
+        if paired or title:
+            exam.retry_dialog = True
+            exam.retry_cancel=retry_cancel
+            exam.retry_confirm=retry_confirm
+            break
     exam.retry_button=find_button(lines,['重新答题','重新作答','重做','再做一次'],exact=True)
     exam.retry_required |= exam.retry_button is not None
 
@@ -1612,7 +1622,7 @@ def ocr_debug_text(view: PageView) -> str:
         f"completion={'yes' if view.completion_line else 'no'}",
         f"task_point={'completed' if view.task_completed else 'pending' if view.task_completed is False else 'unknown'}",
         f"quiz={view.quiz.detected} kind={view.quiz.kind} options={len(view.quiz.options)}",
-        f"exam={view.exam.detected} questions={len(view.exam.questions)} confirm={view.exam.confirm} result={view.exam.result} total={view.exam.total} review={view.exam.review} retry_required={view.exam.retry_required}",
+        f"exam={view.exam.detected} questions={len(view.exam.questions)} confirm={view.exam.confirm} result={view.exam.result} total={view.exam.total} review={view.exam.review} retry_required={view.exam.retry_required} retry_dialog={view.exam.retry_dialog}",
         "exam_feedback=" + repr([(f.question.number, f.question.kind, f.answer, f.verdict, f.evidence) for f in view.exam.feedback]),
         f"quiz_tab={view.exam.quiz_tab.text if view.exam.quiz_tab else '-'}",
         f"next_button={view.next_button.text if view.next_button else '-'}",

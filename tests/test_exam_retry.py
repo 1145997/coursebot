@@ -139,7 +139,34 @@ class FeedbackVisionTests(unittest.TestCase):
                  line('确定', 800, 550, 70), line('我的答案:A', 100, 700), line('下一节', 600, 900)]
         exam = detect_exam_page(image, lines, 1400, 1000, False)
         self.assertTrue(exam.detected and exam.retry_required)
+        self.assertTrue(exam.retry_dialog)
         self.assertFalse(exam.result)
+        self.assertEqual(exam.retry_cancel.text, '取消')
+
+    def test_inline_failed_badge_is_not_an_obstructing_modal(self):
+        image = np.full((1000, 1400, 3), 255, np.uint8)
+        lines = [line('章节测验', 100, 210), line('未达到及格线，请重做', 760, 210),
+                 line('题量:3', 100, 300), line('1【单选题】普通题目', 100, 390),
+                 line('我的答案:A', 120, 700)]
+        exam = detect_exam_page(image, lines, 1400, 1000, False)
+        self.assertTrue(exam.retry_required and exam.review)
+        self.assertFalse(exam.retry_dialog or exam.result)
+        self.assertIsNone(exam.retry_cancel)
+        self.assertIsNone(exam.retry_confirm)
+
+    def test_modal_title_is_evidence_even_when_buttons_are_unreadable(self):
+        image = np.full((1000, 1400, 3), 255, np.uint8)
+        lines = [line('提示', 450, 350), line('未达到及格线，请重做', 450, 440)]
+        exam = detect_exam_page(image, lines, 1400, 1000, False)
+        self.assertTrue(exam.retry_dialog)
+
+    def test_modal_is_found_even_when_same_failed_badge_is_visible_above_it(self):
+        image = np.full((1000, 1400, 3), 255, np.uint8)
+        lines = [line('未达到及格线，请重做', 760, 150), line('提示', 450, 350),
+                 line('未达到及格线，请重做', 450, 440), line('取消', 650, 550, 70),
+                 line('确定', 800, 550, 70)]
+        exam = detect_exam_page(image, lines, 1400, 1000, False)
+        self.assertTrue(exam.retry_dialog)
         self.assertEqual(exam.retry_cancel.text, '取消')
 
     def test_red_annotation_rectangle_is_not_a_wrong_mark(self):
@@ -196,11 +223,70 @@ class RetryLLMTests(unittest.TestCase):
 
 
 class RetryFlowTests(unittest.TestCase):
+    def test_editable_failed_badge_can_be_retried_in_place_and_does_not_loop(self):
+        q = question(selected='A'); view = page([q], total=1)
+        view.exam.retry_required = True; view.exam.review = True
+        view.exam.feedback = [ExamFeedback(q, ['A'], 'wrong')]
+        w, frame = worker(view); w._click_line = Mock()
+        w._select_exam_options = Mock(side_effect=select_and_confirm)
+        progress = ExamProgress(initialized=True)
+        self.assertTrue(w._handle_exam(view, frame, _progress=progress))
+        w._click_line.assert_not_called()
+        w._select_exam_options.assert_called_once()
+        self.assertEqual(w._select_exam_options.call_args.args[1], ['B'])
+        self.assertEqual(progress.retry_attempts, 1)
+        w._submit_exam.assert_called_once()
+        self.assertEqual(w._submit_exam.call_args.kwargs['previous_feedback'], (('1', ('A',), 'wrong'),))
+
+    def test_dismissing_modal_to_persistent_badge_allows_in_place_retry(self):
+        q = question(selected='A'); badge = page([q], total=1)
+        badge.exam.retry_required = True; badge.exam.review = True
+        badge.exam.feedback = [ExamFeedback(q, ['A'], 'wrong')]
+        modal = page([]); modal.exam.retry_required = True; modal.exam.retry_dialog = True
+        modal.exam.retry_cancel = line('取消', 500, 500)
+        w, frame = worker(badge); w._click_line = Mock()
+        w._select_exam_options = Mock(side_effect=select_and_confirm)
+        self.assertTrue(w._handle_exam(modal, frame))
+        w._click_line.assert_called_once()
+        self.assertEqual(w._click_line.call_args.args[0].text, '取消')
+        self.assertEqual(w._select_exam_options.call_args.args[1], ['B'])
+
+    def test_new_modal_still_interrupts_an_active_retry(self):
+        view = page([]); view.exam.retry_required = True; view.exam.retry_dialog = True
+        self.assertTrue(AutomationWorker._exam_needs_retry(view, ExamProgress(in_retry=True)))
+
+    def test_modal_with_unreadable_cancel_never_clicks_behind_it(self):
+        view = page([]); view.exam.retry_required = True; view.exam.retry_dialog = True
+        w, frame = worker(view); w._click_line = Mock()
+        with self.assertRaisesRegex(NavigationFailed, '未找到取消按钮'):
+            w._handle_exam(view, frame)
+        w._click_line.assert_not_called()
+        w._select_exam_options = Mock()
+        w._submit_exam.assert_not_called()
+
+    def test_unchanged_badge_after_submit_is_not_a_new_failure(self):
+        q = question(); view = page([q], total=1)
+        view.exam.review = True; view.exam.retry_required = True
+        view.exam.feedback = [ExamFeedback(q, ['A'], 'wrong')]
+        w, frame = worker(view); w._click_line = Mock()
+        with self.assertRaisesRegex(NavigationFailed, '未确认新的批改'):
+            AutomationWorker._submit_exam(w, view, frame, previous_feedback=(('1', ('A',), 'wrong'),))
+        w._click_line.assert_called_once()
+
+    def test_changed_grading_with_failed_badge_is_a_new_failure(self):
+        q = question(); view = page([q], total=1)
+        view.exam.review = True; view.exam.retry_required = True
+        view.exam.feedback = [ExamFeedback(q, ['B'], 'wrong')]
+        w, frame = worker(view); w._click_line = Mock()
+        _, observed = AutomationWorker._submit_exam(w, view, frame, previous_feedback=(('1', ('A',), 'wrong'),))
+        self.assertTrue(observed.exam.retry_required)
+        w._click_line.assert_called_once()
+
     def test_failed_submit_collects_feedback_then_repairs_and_submits_once_per_attempt(self):
         q = question(selected='A'); form = page([q], total=1)
         review = page([q], total=1, result=True); review.exam.review = True
         review.exam.feedback = [ExamFeedback(q, ['A'], 'wrong')]
-        modal = page([]); modal.exam.retry_required = True
+        modal = page([]); modal.exam.retry_required = True; modal.exam.retry_dialog = True
         modal.exam.retry_cancel = line('取消', 500, 500)
         w, frame = worker(form); stage = [form]
         w._scan.side_effect = lambda _: stage[0]
@@ -312,13 +398,13 @@ class RetryFlowTests(unittest.TestCase):
         w._click_line.assert_called_once()
 
     def test_submit_returns_failed_modal_before_generic_result(self):
-        view = page([], result=True); view.exam.retry_required = True
+        view = page([], result=True); view.exam.retry_required = True; view.exam.retry_dialog = True
         w, frame = worker(view); w._click_line = Mock()
         _, result = AutomationWorker._submit_exam(w, view, frame, previous_feedback=())
         self.assertTrue(result.exam.retry_required)
 
     def test_modal_cancel_is_used_before_feedback_scan_and_confirm_is_never_clicked(self):
-        modal = page([]); modal.exam.retry_required = True
+        modal = page([]); modal.exam.retry_required = True; modal.exam.retry_dialog = True
         modal.exam.retry_cancel = line('取消', 500, 500)
         modal.exam.retry_confirm = line('确定', 700, 500)
         q = question(); review = page([q], total=1); review.exam.review = True

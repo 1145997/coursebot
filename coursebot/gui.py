@@ -1211,6 +1211,8 @@ class CourseBotApp:
                 )
                 if view.exam.retry_required:
                     log("warning", "检测到未及格/重做提示：运行时先盘点批改，单选/判断排除明确错项，多选不参与排除")
+                    log("warning", "未及格弹窗：先关闭遮罩保留批改" if view.exam.retry_dialog
+                        else "未及格为页内状态条：无需关闭，继续在原题面改选")
                 for feedback in view.exam.feedback:
                     log("warning", f"批改第 {feedback.question.number} 题【{feedback.question.kind}】："
                         f"我的答案 {','.join(feedback.answer) or '未读到'}，标记 {feedback.verdict}；"

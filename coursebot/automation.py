@@ -2391,6 +2391,12 @@ class AutomationWorker(threading.Thread):
         return tuple(sorted((f.question.number, tuple(f.answer), f.verdict)
                             for f in view.exam.feedback))
 
+    @staticmethod
+    def _exam_needs_retry(view: PageView, progress: ExamProgress) -> bool:
+        # 重做期间状态条会一直留在顶部；它不代表又有一轮提交失败。
+        return (view.exam.retry_dialog or progress.failure_pending or
+                (view.exam.retry_required and not progress.in_retry))
+
     def _retry_failed_exam(self, view: PageView, frame: Frame, progress: ExamProgress) -> bool:
         """先保留并盘点批改，再开始有上限的下一轮；整卷失败不是逐题判错。"""
         self._chapter_quiz_done = False
@@ -2398,16 +2404,18 @@ class AutomationWorker(threading.Thread):
         if self.verify_exam_only:
             raise NavigationFailed("测验未达到及格线；核验模式保留原选择，不自动重做")
         self._log("测验未达到及格线：先读取逐题批改；多选不排除选项", "warning")
-        if view.exam.retry_cancel:
+        if view.exam.retry_dialog and view.exam.retry_cancel:
             self._click_line(view.exam.retry_cancel, "关闭未及格提示并保留批改")
             self._sleep(.6)
             frame = self._grab()
             view = self._scan(frame)
-        elif view.exam.retry_confirm:
+        elif view.exam.retry_dialog:
             # 确定可能立即清空批改，不能在读取证据前点击。
             raise NavigationFailed("未及格提示未找到取消按钮，保留批改等待人工处理")
-        if view.exam.retry_required and not view.exam.retry_button:
+        if view.exam.retry_dialog:
             raise NavigationFailed("未及格提示仍遮挡批改，未开始重做")
+        if view.exam.retry_required:
+            self._log("未及格为页内状态条，题面可继续识别和改选，无需关闭弹窗")
 
         frame = self._scroll_exam_to_top()
         view = self._scan(frame)
@@ -2498,7 +2506,7 @@ class AutomationWorker(threading.Thread):
                 progress.memory.load(LOG_DIR / "exam_retry_history.json", progress.scope)
             progress.initialized = True
         try:
-            if view.exam.retry_required or progress.failure_pending:
+            if self._exam_needs_retry(view, progress):
                 return self._retry_failed_exam(view, frame, progress)
             if view.exam.result and not progress.in_retry:
                 score = self._exam_score(view)
@@ -2516,7 +2524,7 @@ class AutomationWorker(threading.Thread):
                     return self._restart_exam_after_incomplete(
                         view, frame, _rescan_depth, progress
                     )
-                if view.exam.retry_required:
+                if self._exam_needs_retry(view, progress):
                     return self._retry_failed_exam(view, self._grab(), progress)
                 if view.exam.result and not progress.in_retry:
                     self._log(f"章节测验已提交完成：{self._exam_score(view)}", "success")
@@ -2539,7 +2547,7 @@ class AutomationWorker(threading.Thread):
 
             for step in range(90):
                 self._check_stop()
-                if view.exam.retry_required:
+                if self._exam_needs_retry(view, progress):
                     return self._retry_failed_exam(view, frame, progress)
                 if view.exam.confirm:
                     view = self._confirm_exam(view)
@@ -2547,7 +2555,7 @@ class AutomationWorker(threading.Thread):
                         return self._restart_exam_after_incomplete(
                             view, frame, _rescan_depth, progress
                         )
-                    if view.exam.retry_required:
+                    if self._exam_needs_retry(view, progress):
                         return self._retry_failed_exam(view, self._grab(), progress)
                     if view.exam.result and not progress.in_retry:
                         score = self._exam_score(view)
@@ -2772,7 +2780,7 @@ class AutomationWorker(threading.Thread):
                     self._status("exam", "正在提交章节测验…")
                     frame, view = self._submit_exam(view, frame,
                         previous_feedback=tuple((number, *value) for number, value in progress.review_feedback.items())
-                        if progress.in_retry and view.exam.review else None)
+                        if progress.in_retry else None)
                     if self._exam_incomplete_rescan:
                         return self._restart_exam_after_incomplete(
                             view, frame, _rescan_depth, progress
@@ -2901,12 +2909,12 @@ class AutomationWorker(threading.Thread):
         self._sleep(0.8)
         frame = self._grab()
         view = self._scan(frame)
-        if view.exam.retry_required:
+        if view.exam.retry_dialog or (view.exam.retry_required and previous_feedback is None):
             return frame, view
         if view.exam.confirm:
             view = self._confirm_exam(view)
             frame = self._grab()
-            if self._exam_incomplete_rescan or view.exam.retry_required:
+            if self._exam_incomplete_rescan or view.exam.retry_dialog or (view.exam.retry_required and previous_feedback is None):
                 return frame, view
         elif not view.exam.result:
             self._sleep(0.8)
@@ -2915,13 +2923,13 @@ class AutomationWorker(threading.Thread):
         if previous_feedback is not None:
             previous = {number: (letters, verdict) for number, letters, verdict in previous_feedback}
             for _ in range(4):
-                if view.exam.retry_required or view.exam.alert:
+                if view.exam.retry_dialog or view.exam.alert:
                     return frame, view
                 # 比较同一题，屏幕滚动导致可见题目子集改变不能算新批改。
                 updated = any(number in previous and previous[number] != (letters, verdict)
                               and verdict in {"correct", "wrong", "partial"}
                               for number, letters, verdict in self._exam_feedback_signature(view))
-                if view.exam.result and updated:
+                if (view.exam.result or view.exam.retry_required) and updated:
                     return frame, view
                 self._sleep(.8)
                 frame = self._grab()
