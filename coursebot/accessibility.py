@@ -298,8 +298,11 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                 choices.append(dict(letter=letter,token=node.token,bounds=node.bounds,control_bounds=control,
                                     selected=node.selected,offscreen=node.offscreen,enabled=node.enabled))
             if number and kind:
+                stem = next((child.bounds for child in group.children if child.bounds and
+                    any(re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', part.label.strip())
+                        for part in child.walk())), None)
                 snapshot.quiz_question_controls.append(dict(number=number,kind=kind,key=group.automation_id,
-                                                            bounds=group.bounds,choices=choices))
+                                                            bounds=group.bounds,stem_bounds=stem,choices=choices))
         submits = [node for node in main_nodes if node.label.strip() in {'提交', '提交试卷', '交卷'}
                    and (node.kind == 'ButtonControl' or node.role == 'button') and node.token]
         snapshot.diagnostics['quiz_submit_candidates'] = len(submits)

@@ -780,15 +780,22 @@ def selected_exam_options(image: np.ndarray, q: ExamQuestion) -> set[str]:
         opt.control_center[0] if opt.control_center else None, opt.control_radius)}
 
 
-def _exam_control_rows(image: np.ndarray, q: ExamQuestion, next_y: int) -> list[tuple[int, int, int, int, int]]:
+def _exam_control_rows(image: np.ndarray, q: ExamQuestion, next_y: int,
+                       column: tuple[float,float] | None = None,
+                       min_y: int | None = None) -> list[tuple[int, int, int, int, int]]:
     """正文圆形选项提供行位置；短数字不再依赖连续深色像素行数。"""
     h, w = image.shape[:2]
     scale = _exam_scale(q)
     expected_x = q.start.x0 + 27 * scale
+    if column is not None:
+        expected_x, radius = column
+        scale = max(.45,min(3.0,radius/18))
     if q.kind == '多选题':
         # 多选为方框，Hough 圆检测容易只找到 A/B 或漏掉未选中的 C/D。
         sx0, sx1 = max(0, int(expected_x-45*scale)), min(w, int(expected_x+55*scale))
         sy0, sy1 = max(0, q.start.y1+int(12*scale)), min(h, next_y-int(5*scale))
+        if min_y is not None:
+            sy0 = max(sy0,min_y)
         if sx1 > sx0 and sy1 > sy0:
             gray = cv2.cvtColor(image[sy0:sy1, sx0:sx1], cv2.COLOR_BGR2GRAY)
             contours, _ = cv2.findContours((gray<248).astype(np.uint8)*255,
@@ -806,6 +813,8 @@ def _exam_control_rows(image: np.ndarray, q: ExamQuestion, next_y: int) -> list[
                 return sorted(squares, key=lambda row: row[3])
     x0, x1 = max(0, int(expected_x - 38 * scale)), min(w, int(expected_x + 38 * scale))
     y0, y1 = max(0, q.start.y1 + max(5,int(12*scale))), min(h, next_y - max(3,int(5*scale)))
+    if min_y is not None:
+        y0 = max(y0,min_y)
     if x1 <= x0 or y1 <= y0:
         return []
     gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
@@ -929,20 +938,42 @@ def _build_exam_questions(
 
 def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
                                left: int = 0, top: int = 0,
-                               line_reader: Callable[[np.ndarray], str] | None = None) -> None:
+                               line_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
     """原生控件只提供选项边界和状态；题干/选项文字仍读实际渲染图像。"""
     by_number = {group['number']: group for group in groups}
+    recovered = []
     for q in view.exam.questions:
         group = by_number.get(q.number)
         if group is None:
             continue
         choices = group.get('choices', [])
+        q.kind = group['kind']
+        fallback = False
+        stem, box = group.get('stem_bounds'), group.get('bounds')
+        if not choices and stem and box:
+            # 部分题目没有暴露 radio/checkbox 子树。只在已确认题干之后、
+            # 本题容器之内检测实际圆钮，列位置及大小由其它同型真控件校准。
+            samples = [(row['control_bounds'], other['bounds']) for other in groups
+                if other.get('kind')==q.kind and other.get('bounds') for row in other.get('choices', [])
+                if row.get('control_bounds')]
+            if len(samples)>=2:
+                offsets = [(a[0]+a[2])/2-b[0] for a,b in samples]
+                radii = [min(a[2]-a[0],a[3]-a[1])/2 for a,_ in samples]
+                radius = float(np.median(radii))
+                if max(offsets)-min(offsets)<=radius*.5:
+                    cx = box[0]-left+float(np.median(offsets))
+                    rows = _exam_control_rows(image,q,int(box[3]-top),
+                        column=(cx,radius),min_y=int(stem[3]-top+4))
+                    choices = [dict(letter=chr(65+i),bounds=(box[0],b0+top,box[2],b1+top),
+                        control_bounds=(x-r+left,y-r+top,x+r+left,y+r+top),selected=None,offscreen=False)
+                        for i,(b0,b1,x,y,r) in enumerate(rows)]
+                    fallback = len(choices)>=2
         letters = [row['letter'] for row in choices]
         if len(choices)<2 or letters != [chr(ord('A')+i) for i in range(len(choices))]:
             q.complete = False
             continue
         options = []
-        all_visible = True
+        all_visible = not fallback or (box is not None and 0<=box[1]-top<box[3]-top<=view.height)
         first_y = min(row['bounds'][1]-top for row in choices)
         paragraphs = [normalize_text(line.text) for line in view.lines
             if q.start.y1<=line.y0<first_y and q.start.x0-15<=line.x0 and line.x1<view.width*.72
@@ -976,9 +1007,11 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             options.append(QuizOption(row['letter'],text,
                 OcrLine(text,1.0,int(c-left+3),max(0,int(y0)),min(view.width,int(x1)),min(view.height,int(y1))),
                 selected=selected,control_center=(cx,cy),control_radius=radius))
-        q.kind = group['kind']
         q.options = options
         q.complete = all_visible and len(options)==len(choices) and all(option.text for option in options)
+        if fallback and q.complete:
+            recovered.append(q.number)
+    return recovered
 
 
 def _find_confirm_submit(lines: list[OcrLine], width: int | None = None) -> tuple[OcrLine | None, OcrLine | None, bool]:

@@ -57,6 +57,49 @@ class SubmitModalTests(unittest.TestCase):
 
 
 class NativeChoiceGeometryTests(unittest.TestCase):
+    def fallback_case(self, bottom=590, stem=True):
+        q=question('4');q.text='长题干';q.start=line('4【单选题】长题干',100,100)
+        v=page([q]);v.lines=[line('题干末行',180,170)]
+        image=np.full((1000,1400,3),255,np.uint8)
+        cv2.circle(image,(120,180),20,(220,220,220),2)
+        for i,y in enumerate([300,380,460,540]):
+            cv2.circle(image,(120,y),20,(220,220,220),2)
+            v.lines.append(line('真实选项'+str(i+1),180,y-12))
+        target=dict(number='4',kind='单选题',bounds=(100,100,900,bottom),choices=[])
+        if stem:target['stem_bounds']=(100,100,900,230)
+        reference=dict(number='9',kind='单选题',bounds=(100,650,900,900),choices=[
+            dict(control_bounds=(100,700,140,740)),dict(control_bounds=(100,780,140,820))])
+        return q,v,image,[target,reference]
+
+    def test_missing_native_choices_use_real_circles_after_full_stem_only(self):
+        q,v,image,groups=self.fallback_case()
+        recovered=apply_native_exam_controls(image,v,groups)
+        self.assertEqual(recovered,['4'])
+        self.assertEqual([(o.letter,o.text) for o in q.options],
+                         [(chr(65+i),'真实选项'+str(i+1)) for i in range(4)])
+        self.assertIn('题干末行',q.text)
+        self.assertTrue(q.complete)
+        self.assertTrue(all(o.control_center[1]>230 for o in q.options))
+
+    def test_missing_stem_boundary_keeps_unknown_choices_incomplete(self):
+        q,v,image,groups=self.fallback_case(stem=False)
+        self.assertEqual(apply_native_exam_controls(image,v,groups),[])
+        self.assertFalse(q.complete)
+
+    def test_clipped_question_container_cannot_claim_all_choices_seen(self):
+        q,v,image,groups=self.fallback_case(bottom=1200)
+        self.assertEqual(apply_native_exam_controls(image,v,groups),[])
+        self.assertFalse(q.complete)
+
+    def test_native_reader_keeps_multiline_stem_boundary_without_choice_subtree(self):
+        stem=Node(bounds=(100,100,900,230),children=[Node(name='【单选题】'),Node(name='多行正文')])
+        group=Node(automation_id='question124',bounds=(100,100,900,590),children=[Node(name='4'),stem])
+        tree=Node(kind='DocumentControl',value='https://mooc1.chaoxing.com/mycourse/studentstudy?courseId=c&chapterId=p',
+            children=[Node(automation_id='mainid',children=[Node(name='题量：1'),group])])
+        s=snapshot_from_tree(tree)
+        self.assertEqual(s.quiz_question_controls[0]['stem_bounds'],(100,100,900,230))
+        self.assertEqual(s.quiz_question_controls[0]['choices'],[])
+
     def test_paragraph_rows_are_removed_and_original_letters_restored(self):
         q=question('3');q.text='请选择组合';q.start=line('3【单选题】请选择组合',100,100)
         q.options=[QuizOption(chr(65+i),'假选项',line('假选项',160,140+i*40)) for i in range(6)]

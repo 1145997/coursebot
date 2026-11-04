@@ -1777,8 +1777,12 @@ class AutomationWorker(threading.Thread):
             view.exam.submit = None
             return view
         if snapshot.quiz_question_controls:
-            apply_native_exam_controls(frame.image, view, snapshot.quiz_question_controls,
+            recovered = apply_native_exam_controls(frame.image, view, snapshot.quiz_question_controls,
                                        frame.left, frame.top, self.ocr.line if self.ocr else None)
+            recovery_key = (snapshot.page_key.split('@')[0],tuple(recovered))
+            if recovered and recovery_key != getattr(self,'_last_exam_cv_recovery',None):
+                self._last_exam_cv_recovery = recovery_key
+                self._log('原生选项子树缺失，已在题干边界后按实际圆钮补读：第 '+','.join(recovered)+' 题')
             view.exam.feedback = read_exam_feedback(frame.image, view.lines, view.exam.questions, view.width)
         bounds = snapshot.quiz_submit_bounds
         if (not view.exam.confirm and not view.exam.retry_dialog and snapshot.quiz_submit_token and bounds
