@@ -118,10 +118,17 @@ class NativeChoiceGeometryTests(unittest.TestCase):
         self.assertEqual(apply_native_exam_controls(image,v,groups),[])
         self.assertFalse(q.complete)
 
-    def test_answer_anchor_does_not_enable_review_fallback_while_answering(self):
+    def test_initial_answering_without_any_native_choices_uses_bounded_actual_circles(self):
         q,v,image,groups=self.fallback_case(bottom=680)
         groups=groups[:1]
-        groups[0].update(type_bounds=(100,100,210,120),review_bounds=(100,630,210,655))
+        groups[0].update(type_bounds=(100,100,210,120))
+        self.assertEqual(apply_native_exam_controls(image,v,groups),['4'])
+        self.assertEqual([o.letter for o in q.options],list('ABCD'))
+        self.assertTrue(q.complete)
+
+    def test_initial_answering_needs_type_geometry_when_all_choices_are_missing(self):
+        q,v,image,groups=self.fallback_case(bottom=680)
+        groups=groups[:1]
         self.assertEqual(apply_native_exam_controls(image,v,groups),[])
         self.assertFalse(q.complete)
 

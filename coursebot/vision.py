@@ -968,18 +968,19 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                     column = (cx,radius)
             review = group.get('review_bounds')
             type_box = group.get('type_bounds')
-            review_only = column is None
-            if review_only and view.exam.review and review and type_box:
-                # 批改页可能隐藏全部 radio 子树。只在本题完整题干与“我的答案”
-                # 之间搜索实际控件，字号仅用于限定搜索范围，最终位置仍取图像圆钮。
+            visual_only = column is None
+            if visual_only and type_box and (not view.exam.review or review):
+                # 初始作答或批改都可能隐藏全部 radio 子树。只在本题完整题干
+                # 之后、题容器/批改卡之前搜索，字号仅限定范围，位置仍取实际圆钮。
                 font_height = type_box[3]-type_box[1]
-                if 8<=font_height<=60 and stem[3]<review[1]<=box[3]:
+                end = review[1] if review else box[3]
+                if 8<=font_height<=60 and stem[3]<end<=box[3]:
                     column = (box[0]-left+font_height,font_height)
             if column is not None:
                 end_y = min(box[3],review[1]) if review else box[3]
                 rows = _exam_control_rows(image,q,int(end_y-top),
                     column=column,min_y=int(stem[3]-top+4))
-                if review_only and rows:
+                if visual_only and rows:
                     xs = [row[2] for row in rows]
                     rs = [row[4] for row in rows]
                     # 不能从任意文字圈或零散图案推断选项个数。
