@@ -301,8 +301,13 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                 stem = next((child.bounds for child in group.children if child.bounds and
                     any(re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', part.label.strip())
                         for part in child.walk())), None)
+                type_bounds = next((node.bounds for node in nodes if node.bounds and
+                    re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', node.label.strip())), None)
+                review_bounds = next((node.bounds for node in nodes if node.bounds and
+                    re.fullmatch(r'我的答案\s*[:：]?', node.label.strip())), None)
                 snapshot.quiz_question_controls.append(dict(number=number,kind=kind,key=group.automation_id,
-                                                            bounds=group.bounds,stem_bounds=stem,choices=choices))
+                    bounds=group.bounds,stem_bounds=stem,type_bounds=type_bounds,
+                    review_bounds=review_bounds,choices=choices))
         submits = [node for node in main_nodes if node.label.strip() in {'提交', '提交试卷', '交卷'}
                    and (node.kind == 'ButtonControl' or node.role == 'button') and node.token]
         snapshot.diagnostics['quiz_submit_candidates'] = len(submits)

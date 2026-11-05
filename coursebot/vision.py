@@ -956,18 +956,39 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             samples = [(row['control_bounds'], other['bounds']) for other in groups
                 if other.get('kind')==q.kind and other.get('bounds') for row in other.get('choices', [])
                 if row.get('control_bounds')]
+            column = None
             if len(samples)>=2:
                 offsets = [(a[0]+a[2])/2-b[0] for a,b in samples]
                 radii = [min(a[2]-a[0],a[3]-a[1])/2 for a,_ in samples]
                 radius = float(np.median(radii))
                 if max(offsets)-min(offsets)<=radius*.5:
                     cx = box[0]-left+float(np.median(offsets))
-                    rows = _exam_control_rows(image,q,int(box[3]-top),
-                        column=(cx,radius),min_y=int(stem[3]-top+4))
-                    choices = [dict(letter=chr(65+i),bounds=(box[0],b0+top,box[2],b1+top),
-                        control_bounds=(x-r+left,y-r+top,x+r+left,y+r+top),selected=None,offscreen=False)
-                        for i,(b0,b1,x,y,r) in enumerate(rows)]
-                    fallback = len(choices)>=2
+                    column = (cx,radius)
+            review = group.get('review_bounds')
+            type_box = group.get('type_bounds')
+            review_only = column is None
+            if review_only and view.exam.review and review and type_box:
+                # 批改页可能隐藏全部 radio 子树。只在本题完整题干与“我的答案”
+                # 之间搜索实际控件，字号仅用于限定搜索范围，最终位置仍取图像圆钮。
+                font_height = type_box[3]-type_box[1]
+                if 8<=font_height<=60 and stem[3]<review[1]<=box[3]:
+                    column = (box[0]-left+font_height,font_height)
+            if column is not None:
+                end_y = min(box[3],review[1]) if review else box[3]
+                rows = _exam_control_rows(image,q,int(end_y-top),
+                    column=column,min_y=int(stem[3]-top+4))
+                if review_only and rows:
+                    xs = [row[2] for row in rows]
+                    rs = [row[4] for row in rows]
+                    # 不能从任意文字圈或零散图案推断选项个数。
+                    expected_count = 2 if q.kind=='判断题' else 4
+                    if (len(rows)!=expected_count or max(xs)-min(xs)>max(4,column[1]*.3)
+                            or max(rs)>min(rs)*1.4):
+                        rows = []
+                choices = [dict(letter=chr(65+i),bounds=(box[0],b0+top,box[2],b1+top),
+                    control_bounds=(x-r+left,y-r+top,x+r+left,y+r+top),selected=None,offscreen=False)
+                    for i,(b0,b1,x,y,r) in enumerate(rows)]
+                fallback = len(choices)>=2
         letters = [row['letter'] for row in choices]
         if len(choices)<2 or letters != [chr(ord('A')+i) for i in range(len(choices))]:
             q.complete = False
