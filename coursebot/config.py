@@ -60,6 +60,7 @@ class Settings:
     max_nav_attempts: int = 3
     quiz_retry: int = 1
     exam_retry: int = 3
+    exam_enumerate_wrong: bool = True
     max_quiz_questions: int = 20
 
     # ---- 行为 / 界面 ----

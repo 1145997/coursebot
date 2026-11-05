@@ -33,7 +33,7 @@ def page(questions, total=2, result=False):
 
 
 def worker(view):
-    w = AutomationWorker(Settings(save_debug_frames=False),
+    w = AutomationWorker(Settings(save_debug_frames=False, exam_enumerate_wrong=False),
         WindowInfo(1, "test", "test", 0, 0, 1400, 1000), queue.Queue(), threading.Event())
     frame = Frame(np.full((1000, 1400, 3), 255, np.uint8), 0, 0, 0)
     w._log = Mock(); w._status = Mock(); w._save_debug = Mock(); w._sleep = Mock()

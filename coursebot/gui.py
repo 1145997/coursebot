@@ -227,6 +227,7 @@ class CourseBotApp:
         self.var_full_scan = tk.StringVar(value=f"{s.full_scan_interval:g}")
         self.var_quiz_retry = tk.StringVar(value=str(s.quiz_retry))
         self.var_exam_retry = tk.StringVar(value=str(s.exam_retry))
+        self.var_exam_enumerate = tk.BooleanVar(value=s.exam_enumerate_wrong)
         self.var_llm_mode = tk.StringVar(value=s.llm_mode)
         self.var_api_url = tk.StringVar(value=s.api_url)
         self.var_api_key = tk.StringVar(value=s.api_key)
@@ -530,10 +531,10 @@ class CourseBotApp:
         self._field_row(f, 8, "最多连续学习", self.var_max_sections, "节")
         self._field_row(f, 9, "无进度判定", self.var_stall, "秒后尝试恢复")
         self._field_row(f, 10, "结束判定余量", self.var_margin, "秒")
-        self._field_row(f, 11, "测验重做上限", self.var_exam_retry, "轮")
+        self._field_row(f, 11, "其它测验重做上限", self.var_exam_retry, "轮")
         self.label(
             f,
-            "提示：首次使用建议勾选“试运行”，先观察预览与日志里的定位是否正确。",
+            "实验页可开关错题枚举。单选/判断错题逐题尝试，不受此轮数限制；多选仍由模型处理。",
             font=self.font_tiny,
             fg=MUTED,
             wraplength=self.px(330),
@@ -734,6 +735,11 @@ class CourseBotApp:
     def _build_experimental_tab(self) -> None:
         f=self.tab_experimental
         f.configure(padx=self.px(12),pady=self.px(12))
+        tk.Checkbutton(f,text='单选/判断错题持续枚举',variable=self.var_exam_enumerate,
+            font=self.font_body,bg=CARD,fg=TEXT,activebackground=CARD,activeforeground=TEXT,
+            selectcolor=INPUT_BG,highlightthickness=0,bd=0,anchor='w').pack(anchor='w')
+        self.label(f,'每轮所有错题各换一个未判错选项，正确题保持。识别不完整时保留进程等待恢复；F8 可停止。',
+            font=self.font_tiny,fg=MUTED,wraplength=self.px(330),justify='left').pack(anchor='w',pady=self.px(8))
         tk.Checkbutton(f,text='启用长正文页尾导航（实验）',variable=self.var_experimental_nav,
             font=self.font_body,bg=CARD,fg=TEXT,activebackground=CARD,activeforeground=TEXT,
             selectcolor=INPUT_BG,highlightthickness=0,bd=0,anchor='w').pack(anchor='w')
@@ -838,6 +844,7 @@ class CourseBotApp:
         self.var_full_scan.set(f"{s.full_scan_interval:g}")
         self.var_quiz_retry.set(str(s.quiz_retry))
         self.var_exam_retry.set(str(s.exam_retry))
+        self.var_exam_enumerate.set(s.exam_enumerate_wrong)
         self.var_llm_mode.set(getattr(s, "llm_mode", "cloud"))
         self.var_api_url.set(s.api_url)
         self.var_api_key.set(s.api_key)
@@ -878,6 +885,7 @@ class CourseBotApp:
         s.preview_enabled = bool(self.var_preview.get())
         s.save_debug_frames = bool(self.var_debug.get())
         s.experimental_navigation = bool(self.var_experimental_nav.get())
+        s.exam_enumerate_wrong = bool(self.var_exam_enumerate.get())
         s.max_sections = int(num(self.var_max_sections, "最多连续学习", s.max_sections, 1, 500, int))
         s.stall_seconds = num(self.var_stall, "无进度判定", s.stall_seconds, 4, 300)
         s.completion_margin = num(self.var_margin, "结束判定余量", s.completion_margin, 0.5, 60)

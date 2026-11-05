@@ -125,6 +125,7 @@ class ExamQuestion:
     options: list[QuizOption] = field(default_factory=list)
     complete: bool = True
     layout_scale: float | None = None
+    native_key: str = ''
 
     @property
     def key(self) -> str:
@@ -948,6 +949,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             continue
         choices = group.get('choices', [])
         q.kind = group['kind']
+        q.native_key = group.get('key', '')
         fallback = False
         stem, box = group.get('stem_bounds'), group.get('bounds')
         if not choices and stem and box:

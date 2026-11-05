@@ -21,7 +21,7 @@ from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
 from .config import LOG_DIR, Settings, masked_key
 from .llm import LLMClient, LLMError
-from .exam_retry import ExamRetryMemory, SINGLE_KINDS, question_identity
+from .exam_retry import ExamRetryMemory, SINGLE_KINDS, question_identity, text_identity
 from .ocr import OcrError, OcrLine, TextOCR
 from .vision import (
     ExamQuestion,
@@ -71,6 +71,10 @@ class ForegroundRecheck(BaseException):
     """前台、显示或输入状态改变后撤销旧动作；不得被普通失败重试吞掉。"""
 
 
+class ExamRecoveryWait(BaseException):
+    """测验暂时无法继续时保留进程，等待新画面；不会重复提交。"""
+
+
 @dataclass
 class ExamProgress:
     total: int | None = None
@@ -86,6 +90,11 @@ class ExamProgress:
     initialized: bool = False
     failure_pending: bool = False
     review_feedback: dict[str, tuple] = field(default_factory=dict)
+    review_items: dict[str, object] = field(default_factory=dict)
+    enumeration_plan: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    enumeration_targets: dict[str, str] = field(default_factory=dict)
+    submission_pending: bool = False
+    submission_baseline: tuple = ()
 
     def missing(self) -> list[str]:
         last = self.total or max((int(n) for n in self.seen if n.isdigit()), default=0)
@@ -310,6 +319,8 @@ class AutomationWorker(threading.Thread):
                 return
             try:
                 self._start()
+            except ExamRecoveryWait as exc:
+                self._wait_exam_recovery(exc)
             except ForegroundRecheck:
                 self._log("页面或输入状态变化，撤销旧动作并重新识别页面", "warning")
             self._main_loop()
@@ -975,8 +986,20 @@ class AutomationWorker(threading.Thread):
             try:
                 self._main_loop_run()
                 return
+            except ExamRecoveryWait as exc:
+                self._wait_exam_recovery(exc)
             except ForegroundRecheck:
                 self._log("页面或输入状态变化，撤销旧动作并重新识别页面", "warning")
+
+    def _wait_exam_recovery(self, error: ExamRecoveryWait) -> None:
+        message = str(error)
+        if message != getattr(self, '_last_exam_wait', None):
+            self._last_exam_wait = message
+            self._log(f'测验等待恢复：{message}；保留选择和批改，稍后重新核验', 'warning')
+        self._stop_reason = '用户停止'
+        self._status('waiting_exam', '测验等待恢复，保留当前进度；F8 可停止')
+        self._sleep(15)
+        self._reset_after_focus_wait()
 
     def _main_loop_run(self) -> None:
         while not self.stop_event.is_set():
@@ -2566,8 +2589,19 @@ class AutomationWorker(threading.Thread):
             self._log("未及格为页内状态条，题面可继续识别和改选，无需关闭弹窗")
 
         frame, view, saw_review = self._collect_exam_review(progress)
+        progress.enumeration_plan.clear()
+        progress.enumeration_targets.clear()
+        if self.settings.exam_enumerate_wrong:
+            try:
+                plan = progress.memory.wrong_answer_plan(progress.review_items.values())
+            except ValueError as exc:
+                raise NavigationFailed(str(exc)) from exc
+            if plan:
+                progress.enumeration_plan = plan.answers
+                progress.enumeration_targets = plan.targets
+                self._log(f"错题盘点：第 {','.join(plan.targets.values())} 题；各题独立排除错项，本轮同时尝试下一候选，正确题保持", 'warning')
         limit = max(0, min(5, int(self.settings.exam_retry)))
-        if progress.retry_attempts >= limit:
+        if not progress.enumeration_targets and progress.retry_attempts >= limit:
             raise NavigationFailed(f"测验未及格，已用完 {progress.retry_attempts}/{limit} 轮重做；保留批改和排除记录")
         if not saw_review:
             raise NavigationFailed("未读到逐题批改，未开始重做；保留当前页面")
@@ -2588,7 +2622,7 @@ class AutomationWorker(threading.Thread):
         progress.answered.clear()
         progress.plans.clear()
         progress.selection_failures.clear()
-        self._log(f"章节测验第 {progress.retry_attempts} 次重做：复用已判对答案，单选/判断排除已判错内容，多选重新判断")
+        self._log(f"章节测验第 {progress.retry_attempts} 次重做：复用已判对答案，单选/判断{'逐题独立枚举' if progress.enumeration_targets else '排除已判错内容'}，多选重新判断")
         self.exam_active = False
         try:
             frame = self._grab()
@@ -2597,6 +2631,9 @@ class AutomationWorker(threading.Thread):
             self.exam_active = True
 
     def _collect_exam_review(self, progress: ExamProgress, _pass: int = 0) -> tuple[Frame, PageView, bool]:
+        if _pass == 0:
+            progress.review_items.clear()
+            progress.review_feedback.clear()
         frame = self._scroll_exam_to_top()
         view = self._scan(frame)
         previous = None
@@ -2634,6 +2671,7 @@ class AutomationWorker(threading.Thread):
                     set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
                     feedback.verdict in {'correct','wrong','partial'}):
                     graded.add(feedback.question.number)
+                    progress.review_items[feedback.question.number] = feedback
                 if excluded:
                     self._log(f"第 {feedback.question.number} 题平台明确判错 {','.join(feedback.answer)}，本题重试排除", "warning")
                 elif feedback.question.kind == "多选题" and feedback.verdict in {"wrong", "partial"}:
@@ -2691,6 +2729,28 @@ class AutomationWorker(threading.Thread):
                 progress.memory.load(LOG_DIR / "exam_retry_history.json", progress.scope)
             progress.initialized = True
         try:
+            if progress.submission_pending:
+                # 上次提交结果未知时只能查结果，不能再进入改选或交卷流程。
+                if self._confirm_exam_result(view):
+                    progress.submission_pending = False
+                    self._chapter_quiz_done = True
+                    return True
+                if view.exam.retry_dialog:
+                    progress.submission_pending = False
+                elif view.exam.review and not view.exam.confirm:
+                    frame, view, _ = self._collect_exam_review(progress)
+                    current = tuple((n, *value) for n, value in progress.review_feedback.items())
+                    before = {str(n): (tuple(answer), verdict) for n, answer, verdict in progress.submission_baseline}
+                    fresh = any(str(n) not in before or before[str(n)] != (tuple(answer), verdict)
+                        for n, answer, verdict in current)
+                    if not fresh:
+                        raise NavigationFailed('上次提交仍无新的批改或完成证据，继续等待结果，未重复提交')
+                    progress.submission_pending = False
+                    if not view.exam.retry_required:
+                        frame = self._scroll_exam_to_top()
+                        view = self._scan(frame)
+                else:
+                    raise NavigationFailed('上次提交结果尚未确认，继续等待平台反馈，未重复提交')
             if self._exam_needs_retry(view, progress):
                 return self._retry_failed_exam(view, frame, progress)
             if view.exam.result and view.exam.review and not progress.in_retry and self._browser_reader is not None:
@@ -2805,11 +2865,18 @@ class AutomationWorker(threading.Thread):
                     if not q.text:
                         continue
                     existing = {opt.letter for opt in q.options if opt.selected}
+                    identity = question_identity(q)
+                    planned_texts = progress.enumeration_plan.get(identity)
+                    planned_letters = [o.letter for o in q.options if text_identity(o.text) in (planned_texts or ())]
+                    fixed_plan = planned_texts is not None and len(planned_letters) == len(planned_texts)
+                    if progress.enumeration_plan and q.kind in SINGLE_KINDS and not fixed_plan:
+                        raise NavigationFailed(f'第 {q.number} 题与已盘点题目不匹配，等待重新核验，未改选')
                     excluded = progress.memory.excluded(q) if not self.verify_exam_only else set()
                     confirmed = progress.memory.confirmed(q) if not self.verify_exam_only else []
                     needs_retry = (progress.in_retry and q.key not in answered and
                                    (not confirmed or existing != set(confirmed)))
-                    if existing and not existing.intersection(excluded) and not needs_retry and (q.kind == "多选题" or len(existing) == 1):
+                    if ((fixed_plan and existing == set(planned_letters)) or
+                        (existing and not fixed_plan and not existing.intersection(excluded) and not needs_retry and (q.kind == "多选题" or len(existing) == 1))):
                         if answered.get(q.key) != existing:
                             self._log(f"第 {q.number} 题已有选择 {','.join(sorted(existing))}，保留并核验，不重复作答")
                         answered[q.key] = existing
@@ -2833,7 +2900,10 @@ class AutomationWorker(threading.Thread):
                         allowed = set(options) - excluded
                         if not allowed:
                             raise LLMError("平台判错记录覆盖了本题全部选项，需检查批改识别")
-                        if confirmed:
+                        if fixed_plan:
+                            letters = planned_letters
+                            self._log(f"第 {q.number} 题{'独立尝试下一候选' if identity in progress.enumeration_targets else '保留正确答案'}：{','.join(letters)}")
+                        elif confirmed:
                             letters = confirmed
                         elif q.key in progress.plans:
                             letters = [x for x in progress.plans[q.key] if x in allowed]
@@ -2877,7 +2947,7 @@ class AutomationWorker(threading.Thread):
                         progress.counted.add(q.key)
                         self._emit("stats", sections=self.sections_finished, quizzes=self.quizzes_solved)
                     solved_here += 1
-                    explanation = getattr(answer, "reason", "沿用已确认的选择")
+                    explanation = getattr(answer, "reason", "按错题枚举计划核验选择" if fixed_plan else "沿用已确认的选择")
                     reason = f"；{explanation}" if explanation else ""
                     self._log(
                         f"第 {q.number} 题选择 {','.join(letters)}（{getattr(answer, 'latency', 0):.1f}s）{reason}",
@@ -2980,9 +3050,11 @@ class AutomationWorker(threading.Thread):
                             f"已到页面底部，共答 {len(answered)} 题，点击提交"
                         )
                     self._status("exam", "正在提交章节测验…")
+                    progress.submission_baseline = tuple((number, *value) for number, value in progress.review_feedback.items())
+                    progress.submission_pending = True
                     frame, view = self._submit_exam(view, frame,
-                        previous_feedback=tuple((number, *value) for number, value in progress.review_feedback.items())
-                        if progress.in_retry else None)
+                        previous_feedback=progress.submission_baseline if progress.in_retry else None)
+                    progress.submission_pending = False
                     if self._exam_incomplete_rescan:
                         return self._restart_exam_after_incomplete(
                             view, frame, _rescan_depth, progress
@@ -3020,6 +3092,12 @@ class AutomationWorker(threading.Thread):
             self._save_debug(frame, view, "exam_failed")
             self._stop_reason = "章节测验未能完成：未找到全部题目或提交按钮"
             raise NavigationFailed(self._stop_reason)
+        except NavigationFailed as exc:
+            if self.settings.exam_enumerate_wrong and not self.verify_exam_only and not self.inspect_review_only:
+                if progress.in_retry and progress.review_items and not progress.submission_pending:
+                    progress.failure_pending = True
+                raise ExamRecoveryWait(str(exc)) from exc
+            raise
         finally:
             self.exam_active = False
             if self._chapter_quiz_done:

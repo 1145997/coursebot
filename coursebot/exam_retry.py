@@ -23,7 +23,9 @@ def question_identity(question) -> str:
     texts=[text_identity(o.text) for o in question.options]
     if not all(texts) or len(set(texts))!=len(texts):
         return ''
-    raw=json.dumps([question.kind,text_identity(question.text),sorted(texts)],ensure_ascii=False)
+    native_key = getattr(question, 'native_key', '')
+    identity = ['native', native_key] if native_key else text_identity(question.text)
+    raw=json.dumps([question.kind,identity,sorted(texts)],ensure_ascii=False)
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
@@ -32,6 +34,12 @@ class RetryRecord:
     kind: str
     wrong: set[str] = field(default_factory=set)
     correct: tuple[str,...] = ()
+
+
+@dataclass
+class WrongAnswerRetryPlan:
+    targets: dict[str, str]
+    answers: dict[str, tuple[str, ...]]
 
 
 @dataclass
@@ -79,6 +87,29 @@ class ExamRetryMemory:
         if not record or not record.correct:
             return []
         return [o.letter for o in question.options if text_identity(o.text) in record.correct]
+
+    def wrong_answer_plan(self, feedback) -> WrongAnswerRetryPlan | None:
+        """各道错题独立排除自己的错误选项，同一轮同时推进；正确题固定。"""
+        answers = {}
+        targets = {}
+        for item in sorted(feedback, key=lambda f: int(f.question.number)):
+            q = item.question
+            key = question_identity(q)
+            options = {o.letter: text_identity(o.text) for o in q.options}
+            if not key or not item.answer or any(a not in options for a in item.answer):
+                raise ValueError('批改与完整题目未绑定，等待重新盘点')
+            if q.kind not in SINGLE_KINDS:
+                continue
+            if item.verdict not in {'correct', 'wrong'} or len(item.answer) != 1:
+                raise ValueError('单选/判断批改不明确，等待重新盘点')
+            answers[key] = tuple(options[a] for a in item.answer)
+            if item.verdict == 'wrong':
+                remaining = [o for o in q.options if o.letter not in self.excluded(q)]
+                if not remaining:
+                    raise ValueError(f'第 {q.number} 题全部选项均被判错，等待核验批改或题目变化')
+                targets[key] = q.number
+                answers[key] = (text_identity(remaining[0].text),)
+        return WrongAnswerRetryPlan(targets, answers) if targets else None
 
     def load(self, path: Path, scope: str) -> None:
         if not scope:
