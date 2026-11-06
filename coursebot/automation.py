@@ -75,6 +75,11 @@ class ExamRecoveryWait(BaseException):
     """测验暂时无法继续时保留进程，等待新画面；不会重复提交。"""
 
 
+class ExamRoundRestart(BaseException):
+    def __init__(self, view, frame, progress, depth=0):
+        self.view, self.frame, self.progress, self.depth = view, frame, progress, depth
+
+
 @dataclass
 class ExamProgress:
     total: int | None = None
@@ -95,6 +100,7 @@ class ExamProgress:
     enumeration_targets: dict[str, str] = field(default_factory=dict)
     submission_pending: bool = False
     submission_baseline: tuple = ()
+    confirmation_sent: bool = False
 
     def missing(self) -> list[str]:
         last = self.total or max((int(n) for n in self.seen if n.isdigit()), default=0)
@@ -1277,10 +1283,13 @@ class AutomationWorker(threading.Thread):
 
     def _activate_accessible(self, token: str, identity: str) -> bool:
         """失败后只重新观察，不在旧控件上重复切换播放或重复导航。"""
+        self._last_accessible_action_attempted = False
         self._require_input_foreground()
         try:
             self._browser_reader.activate(token, self._click_screen)
         except AccessibilityActionError as exc:
+            attempted = getattr(self._browser_reader, 'last_action_attempted', None)
+            self._last_accessible_action_attempted = attempted if isinstance(attempted, bool) else True
             count = self._action_failures.get(identity, 0) + 1
             self._action_failures[identity] = count
             if count >= 3:
@@ -1289,6 +1298,7 @@ class AutomationWorker(threading.Thread):
             self._status("scanning", "重新定位浏览器控件，等待下一次整页复核", duration=0)
             self._sleep(0.5)
             return False
+        self._last_accessible_action_attempted = True
         self._action_failures.pop(identity, None)
         self._log(f"控件操作：{self._browser_reader.last_action}")
         return True
@@ -2520,11 +2530,7 @@ class AutomationWorker(threading.Thread):
             f"重新扫描章节测验（第 {depth + 1} 次）：从顶部重新识别并补齐未做题",
             "warning",
         )
-        self.exam_active = False
-        try:
-            return self._handle_exam(view, frame, _rescan_depth=depth + 1, _progress=progress)
-        finally:
-            self.exam_active = True
+        raise ExamRoundRestart(view, frame, progress, depth + 1)
 
     @staticmethod
     def _exam_feedback_signature(view: PageView) -> tuple:
@@ -2623,12 +2629,8 @@ class AutomationWorker(threading.Thread):
         progress.plans.clear()
         progress.selection_failures.clear()
         self._log(f"章节测验第 {progress.retry_attempts} 次重做：复用已判对答案，单选/判断{'逐题独立枚举' if progress.enumeration_targets else '排除已判错内容'}，多选重新判断")
-        self.exam_active = False
-        try:
-            frame = self._grab()
-            return self._handle_exam(self._scan(frame), frame, _progress=progress)
-        finally:
-            self.exam_active = True
+        frame = self._grab()
+        raise ExamRoundRestart(self._scan(frame), frame, progress)
 
     def _collect_exam_review(self, progress: ExamProgress, _pass: int = 0) -> tuple[Frame, PageView, bool]:
         if _pass == 0:
@@ -2655,23 +2657,29 @@ class AutomationWorker(threading.Thread):
             diagnostics.append(diagnostic)
             self._save_debug(frame, view, f'exam_review_{progress.retry_attempts}_{step:02}')
             for feedback in view.exam.feedback:
-                if feedback.answer and feedback.verdict in {"wrong", "correct", "partial"}:
-                    progress.review_feedback[feedback.question.number] = (tuple(feedback.answer), feedback.verdict)
                 signature = (feedback.question.number, question_identity(feedback.question), tuple(feedback.answer), feedback.verdict)
                 if signature in observed:
                     continue
                 observed.add(signature)
                 self._log(f"批改第 {feedback.question.number} 题：提交 {','.join(feedback.answer) or '?'}；"
                     f"{feedback.verdict}；题面{'完整' if question_identity(feedback.question) else '不完整，暂不记忆'}")
+                eligible = (question_identity(feedback.question) and feedback.answer and
+                    set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
+                    (feedback.question.kind not in SINGLE_KINDS or len(feedback.answer) == 1) and
+                    feedback.verdict in {'correct','wrong','partial'})
+                if eligible:
+                    previous = progress.review_items.get(feedback.question.number)
+                    if previous and (question_identity(previous.question) != question_identity(feedback.question)
+                        or tuple(previous.answer) != tuple(feedback.answer) or previous.verdict != feedback.verdict):
+                        raise NavigationFailed(f'第 {feedback.question.number} 题同次盘点的批改发生变化，等待稳定后重新核验')
                 try:
                     excluded = progress.memory.observe(feedback)
                 except ValueError as exc:
                     raise NavigationFailed(str(exc)) from exc
-                if (question_identity(feedback.question) and feedback.answer and
-                    set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
-                    feedback.verdict in {'correct','wrong','partial'}):
+                if eligible:
                     graded.add(feedback.question.number)
                     progress.review_items[feedback.question.number] = feedback
+                    progress.review_feedback[feedback.question.number] = (tuple(feedback.answer), feedback.verdict)
                 if excluded:
                     self._log(f"第 {feedback.question.number} 题平台明确判错 {','.join(feedback.answer)}，本题重试排除", "warning")
                 elif feedback.question.kind == "多选题" and feedback.verdict in {"wrong", "partial"}:
@@ -2708,6 +2716,17 @@ class AutomationWorker(threading.Thread):
         self, view: PageView, frame: Frame, _rescan_depth: int = 0,
         _progress: ExamProgress | None = None,
     ) -> bool:
+        while True:
+            try:
+                return self._handle_exam_round(view, frame, _rescan_depth, _progress)
+            except ExamRoundRestart as restart:
+                view, frame = restart.view, restart.frame
+                _progress, _rescan_depth = restart.progress, restart.depth
+
+    def _handle_exam_round(
+        self, view: PageView, frame: Frame, _rescan_depth: int = 0,
+        _progress: ExamProgress | None = None,
+    ) -> bool:
         if self.exam_active:
             return True
         if self._confirm_exam_result(view):
@@ -2731,7 +2750,15 @@ class AutomationWorker(threading.Thread):
         try:
             if progress.submission_pending:
                 # 上次提交结果未知时只能查结果，不能再进入改选或交卷流程。
-                if self._confirm_exam_result(view):
+                if view.exam.confirm:
+                    if progress.confirmation_sent and not self._exam_confirmation_incomplete(view):
+                        raise NavigationFailed('已确认上次提交，等待确认框消失，未重复确认或提交')
+                    self._exam_incomplete_rescan = False
+                    view = self._confirm_exam(view, progress=progress)
+                    frame = self._grab()
+                    if self._exam_incomplete_rescan:
+                        return self._restart_exam_after_incomplete(view, frame, _rescan_depth, progress)
+                if self._exam_result_ready(view) or self._confirm_exam_result(view):
                     progress.submission_pending = False
                     self._chapter_quiz_done = True
                     return True
@@ -3051,9 +3078,10 @@ class AutomationWorker(threading.Thread):
                         )
                     self._status("exam", "正在提交章节测验…")
                     progress.submission_baseline = tuple((number, *value) for number, value in progress.review_feedback.items())
-                    progress.submission_pending = True
+                    progress.confirmation_sent = False
                     frame, view = self._submit_exam(view, frame,
-                        previous_feedback=progress.submission_baseline if progress.in_retry else None)
+                        previous_feedback=progress.submission_baseline if progress.in_retry else None,
+                        progress=progress)
                     progress.submission_pending = False
                     if self._exam_incomplete_rescan:
                         return self._restart_exam_after_incomplete(
@@ -3147,13 +3175,27 @@ class AutomationWorker(threading.Thread):
             y = self.window.top + opt.line.cy
         self._click_screen(x, y, f"章节测验第 {q.number} 题选项 {opt.letter}")
 
-    def _confirm_exam(self, view: PageView) -> PageView:
+    @staticmethod
+    def _exam_confirmation_incomplete(view: PageView) -> bool:
         dialog_text = " ".join(line.text for line in view.lines)
-        incomplete = any(
+        return any(
             key in dialog_text
             for key in ("未做完", "未作答", "还有题目", "还有未", "请完成所有题目")
         )
-        if incomplete:
+
+    def _click_exam_submission(self, line, description, progress=None, *, confirmation=False):
+        try:
+            self._click_line(line, description)
+        finally:
+            if progress is not None:
+                attempted = getattr(self, '_last_click_attempted', True)
+                if confirmation:
+                    progress.confirmation_sent |= attempted
+                else:
+                    progress.submission_pending = attempted
+
+    def _confirm_exam(self, view: PageView, *, progress: ExamProgress | None = None) -> PageView:
+        if self._exam_confirmation_incomplete(view):
             cancel = view.exam.cancel or find_button(
                 view.lines, ["取消"], exact=True
             )
@@ -3165,6 +3207,8 @@ class AutomationWorker(threading.Thread):
                 "warning",
             )
             self._click_line(cancel, "取消提交-还有未做题")
+            if progress is not None:
+                progress.submission_pending = progress.confirmation_sent = False
             self._exam_incomplete_rescan = True
             self._status("exam", "发现漏题：取消提交，重新扫描")
             self._sleep(0.6)
@@ -3175,13 +3219,14 @@ class AutomationWorker(threading.Thread):
         if not submit:
             self._stop_reason = "章节测验确认弹窗中未找到提交按钮"
             raise NavigationFailed(self._stop_reason)
-        self._click_line(submit, "确认提交章节测验")
+        self._click_exam_submission(submit, "确认提交章节测验", progress, confirmation=True)
         self._status("exam", "已确认提交，等待结果…")
         self._sleep(1.2)
         frame = self._grab()
         return self._scan(frame)
 
-    def _submit_exam(self, view: PageView, frame: Frame, *, previous_feedback: tuple | None = None) -> tuple[Frame, PageView]:
+    def _submit_exam(self, view: PageView, frame: Frame, *, previous_feedback: tuple | None = None,
+                     progress: ExamProgress | None = None) -> tuple[Frame, PageView]:
         submit = view.exam.submit
         if not submit:
             return frame, view
@@ -3206,15 +3251,20 @@ class AutomationWorker(threading.Thread):
             if native.quiz_submit_token:
                 if native.quiz_submit_enabled is False:
                     raise NavigationFailed('当前测验提交按钮不可用，未提交')
-                if not self._activate_accessible(native.quiz_submit_token, '提交当前章节测验'):
-                    return frame, view
+                try:
+                    activated = self._activate_accessible(native.quiz_submit_token, '提交当前章节测验')
+                finally:
+                    if progress is not None:
+                        progress.submission_pending = getattr(self, '_last_accessible_action_attempted', True)
+                if not activated:
+                    raise NavigationFailed('提交控件未确认操作，重新核验当前状态；未重复提交')
                 self._log('已触发当前正文原生提交入口，等待平台确认')
             elif native.diagnostics.get('quiz_submit_candidates', 0) > 1:
                 raise NavigationFailed('测验正文存在多个提交按钮，未猜测提交目标')
             else:
-                self._click_line(submit, "提交章节测验")
+                self._click_exam_submission(submit, "提交章节测验", progress)
         else:
-            self._click_line(submit, "提交章节测验")
+            self._click_exam_submission(submit, "提交章节测验", progress)
         self._sleep(0.8)
         frame = self._grab()
         view = self._scan(frame)
@@ -3222,7 +3272,7 @@ class AutomationWorker(threading.Thread):
         if view.exam.retry_dialog or (view.exam.retry_required and previous_feedback is None):
             return frame, view
         if view.exam.confirm:
-            view = self._confirm_exam(view)
+            view = self._confirm_exam(view, progress=progress)
             confirmed_once = True
             frame = self._grab()
             if self._exam_incomplete_rescan or view.exam.retry_dialog or (view.exam.retry_required and previous_feedback is None):
@@ -3263,7 +3313,7 @@ class AutomationWorker(threading.Thread):
         for _ in range(3):
             if view.exam.confirm:
                 if not confirmed_once:
-                    view = self._confirm_exam(view)
+                    view = self._confirm_exam(view, progress=progress)
                     confirmed_once = True
                     frame = self._grab()
                     if getattr(self, '_exam_incomplete_rescan', False):
@@ -4395,6 +4445,7 @@ class AutomationWorker(threading.Thread):
         self._click_screen(x, y, desc)
 
     def _click_screen(self, x: int, y: int, desc: str) -> None:
+        self._last_click_attempted = False
         self._check_stop()
         if not self.window.contains(x, y):
             self._log(f"点击坐标超出目标窗口，已忽略：{desc} ({x},{y})", "warning")
@@ -4404,6 +4455,7 @@ class AutomationWorker(threading.Thread):
             return
         self._require_input_foreground()
         try:
+            self._last_click_attempted = True
             self.clicker.click(x, y)
         except MouseInputError as exc:
             self._recover_pointer(exc)

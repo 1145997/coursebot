@@ -90,7 +90,10 @@ class EnumerationTests(unittest.TestCase):
 
     def test_unknown_submission_is_only_checked_again_never_resubmitted(self):
         view=page([four(1)],total=1);w,frame=worker(view);w.settings.exam_enumerate_wrong=True
-        w._submit_exam.side_effect=NavigationFailed('提交结果未知')
+        def dispatched(*args,**kwargs):
+            kwargs['progress'].submission_pending=True
+            raise NavigationFailed('提交结果未知')
+        w._submit_exam.side_effect=dispatched
         with self.assertRaises(ExamRecoveryWait):w._handle_exam(view,frame)
         self.assertTrue(w._exam_progress.submission_pending)
         with self.assertRaises(ExamRecoveryWait):w._handle_exam(view,frame)

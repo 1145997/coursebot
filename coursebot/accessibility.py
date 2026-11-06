@@ -607,6 +607,7 @@ class BrowserAccessibility:
 
     def activate(self, token: str, click) -> None:
         """原生语义操作不依赖屏幕坐标；只有坐标回退才要求滚到可见。"""
+        self.last_action_attempted = False
         control = self._controls.get(token)
         if control is None or not token.startswith(f"{self._generation}:"):
             raise AccessibilityActionError("操作目标已过期，需要重新扫描")
@@ -623,6 +624,7 @@ class BrowserAccessibility:
         auto = self._auto
         invoke = control.GetPattern(auto.PatternId.InvokePattern)
         if invoke:
+            self.last_action_attempted = True
             if not invoke.Invoke(waitTime=0.1):
                 raise AccessibilityActionError("浏览器未确认按钮操作，先复核当前播放状态")
             self.last_action = "UIA Invoke" + ("（屏幕外控件）" if self._offscreen.get(token) else "")
@@ -630,6 +632,7 @@ class BrowserAccessibility:
         legacy_id = getattr(auto.PatternId, "LegacyIAccessiblePattern", None)
         legacy = control.GetPattern(legacy_id) if legacy_id is not None else None
         if legacy and legacy.DefaultAction:
+            self.last_action_attempted = True
             if not legacy.DoDefaultAction(waitTime=0.1):
                 raise AccessibilityActionError("浏览器未确认默认动作，先重新读取页面")
             self.last_action = "UIA 默认动作"
@@ -650,5 +653,6 @@ class BrowserAccessibility:
         x, y = int((rect.left + rect.right) / 2), int((rect.top + rect.bottom) / 2)
         if rect.right <= rect.left or rect.bottom <= rect.top or not self.window.contains(x, y):
             raise AccessibilityActionError("按钮未处于目标窗口可见区域")
+        self.last_action_attempted = True
         click(x, y, "整页任务清单定位的控件")
         self.last_action = "重新定位后点击"
