@@ -172,9 +172,25 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             for child in node.children:
                 collect(child)
     collect(main)
+    # 同一正文可同时包含任务视频和普通教学视频。只在 pageDiv 的独立
+    # 附件子块内确认归属，不能把前一个附件的任务标记传给后面的播放器。
+    attachment_scopes: dict[int, AccessibleNode] = {}
+    cards = [node for node in content_nodes if node.automation_id == 'pageDiv']
+    if len(cards) == 1:
+        for attachment in cards[0].children:
+            nodes = list(attachment.walk())
+            owned = [player for player in players if any(player is node for node in nodes)]
+            if (len(owned) == 1 and attachment.bounds and owned[0].bounds
+                and any(node.kind == 'DocumentControl' for node in nodes)
+                and any(node.label == '知识点' and node.role == 'heading' for node in nodes)):
+                x0,y0,x1,y1 = attachment.bounds
+                px0,py0,px1,py1 = owned[0].bounds
+                if x0 <= px0 < px1 <= x1 and y0 <= py0 < py1 <= y1:
+                    attachment_scopes[id(owned[0])] = attachment
     last_task: bool | None = None
     previous_task_node = ""
     associated_tasks: set[str] = set()
+    task_scopes = []
     player_ids = {id(node) for node in players}
     for index, node in enumerate(content_nodes):
         status = task_status(node)
@@ -196,10 +212,19 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
         play = next((item for item in buttons if item.label in {"播放视频", "播放", "Play", "重新播放", "重播", "Replay"}), None)
         replay = bool(play and play.label in {"重新播放", "重播", "Replay"})
         state = last_task
+        task_required = False if marker_free else True if previous_task_node else None
+        attachment = attachment_scopes.get(id(node))
         local_markers = [item for item in inside if is_task_marker(item)]
-        if local_markers:
+        if attachment is not None:
+            local_markers = [item for item in attachment.walk() if is_task_marker(item)]
+            local_states = {task_status(item) for item in local_markers}
+            state = next(iter(local_states)) if len(local_states) == 1 else None
+            task_required = True if local_markers else False if snapshot.complete else None
+            associated_tasks.update(item.token for item in local_markers if item.token)
+        elif local_markers:
             local_states = {task_status(item) for item in local_markers if task_status(item) is not None}
             state = next(iter(local_states)) if len(local_states) == 1 else None
+            task_required = True
             associated_tasks.update(item.token for item in local_markers if item.token)
         elif previous_task_node in associated_tasks:
             # 缺失一个任务标记时不能借用上一段的状态。
@@ -213,11 +238,14 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             paused=False if pause else True if play else None,
             play_token=(pause or play).token if (pause or play) else "",
             error_text=next((cue for cue in ("下载中途失败", "尝试其他线路", "视频加载失败") if cue in raw), ""),
-            task_required=False if marker_free else True if (previous_task_node or local_markers) else None,
+            task_required=task_required,
             playback_finished=bool(not pause and (replay or (parsed and parsed[1] > 0 and parsed[0] >= parsed[1]-.5 and play))),
         ))
+        if attachment is not None:
+            task_scopes.append(dict(order=order,attachment=attachment.token,markers=len(local_markers),
+                                    task_required=task_required))
     snapshot.diagnostics['video_tasks'] = dict(markers=len(markers), marker_free=marker_free,
-        unmarked_players=sum(v.task_required is False for v in snapshot.videos))
+        unmarked_players=sum(v.task_required is False for v in snapshot.videos),attachment_scopes=task_scopes)
     for node in ordered:
         if node.automation_id.startswith("cur"):
             children = list(node.walk())[1:]
@@ -618,12 +646,15 @@ class BrowserAccessibility:
         """导出最近缓存中的正文节点，不访问其它标签或再次跨进程读取。"""
         nodes = []
         if self.last_tree:
-            for node in self.last_tree.walk():
+            def visit(node, parent='', depth=0):
                 def clean(value):
                     return value.split('?',1)[0][:1200] if '://' in value else value[:1200]
                 nodes.append(dict(token=node.token,label=clean(node.label),id=node.automation_id,
                     role=node.role,kind=node.kind,value=clean(node.value),bounds=node.bounds,
-                    selected=node.selected,offscreen=node.offscreen,enabled=node.enabled))
+                    selected=node.selected,offscreen=node.offscreen,enabled=node.enabled,parent=parent,depth=depth))
+                for child in node.children:
+                    visit(child,node.token,depth+1)
+            visit(self.last_tree)
         return dict(nodes=nodes,node_count=len(nodes),
             question_headers=sum(bool(re.match(r'^\d{1,3}\s*[.、．]?\s*[【\[(（]\s*(?:单选题|多选题|判断题|填空题|简答题)',n['label'])) for n in nodes),
             choice_controls=sum(n['kind'] in {'RadioButtonControl','CheckBoxControl'} for n in nodes),
