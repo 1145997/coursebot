@@ -155,6 +155,8 @@ class AutomationWorker(threading.Thread):
         self.exam_active = False
         self._exam_progress: ExamProgress | None = None
         self._chapter_quiz_done = False
+        self._validation_started: set[str] = set()
+        self._validation_completed: list[dict] = []
         self._backfill_done = False
         self._backfill_active = False
         self.video_playing_unknown_time = False
@@ -1176,6 +1178,7 @@ class AutomationWorker(threading.Thread):
             self._reset_video_tracking()
             self._video_retry_count = 0
             self._last_video_retry = 0
+        self._observe_validation_section(snapshot)
         decision = self._course_controller.decide(snapshot, time.monotonic(), self.settings.auto_resume)
         inventory = f"{snapshot.page_key} {snapshot.inventory_text()}"
         if snapshot.videos and inventory != self._last_inventory_text:
@@ -1327,10 +1330,56 @@ class AutomationWorker(threading.Thread):
             return True
         raise NavigationFailed("已确认非视频页面，但未识别到相应操作入口；未执行播放点击")
 
+    def _observe_validation_section(self, snapshot: CourseSnapshot) -> None:
+        if self.settings.validation_section_limit <= 0 or not snapshot.complete or not snapshot.page_key:
+            return
+        key = snapshot.page_key.split('@')[0]
+        task_page = bool(snapshot.videos or snapshot.page_kind == 'quiz' or snapshot.quiz_tab_token)
+        chapter = key.split(':')[-1]
+        unfinished = (any(not video.finished for video in snapshot.videos) or snapshot.quiz_completed is False
+            or any(row.key == f'cur{chapter}' for row in snapshot.pending))
+        if task_page and unfinished:
+            self._validation_started.add(key)
+
+    def _record_validation_completion(self, snapshot: CourseSnapshot) -> None:
+        limit = self.settings.validation_section_limit
+        if limit <= 0 or self.verify_exam_only or self.inspect_review_only or self.inspect_footer_only:
+            return
+        key = snapshot.page_key.split('@')[0]
+        positive_completion = (bool(snapshot.videos) and all(v.finished for v in snapshot.videos)
+            or snapshot.quiz_completed is True or self._chapter_quiz_done)
+        if (key not in self._validation_started or not snapshot.complete
+                or not positive_completion or snapshot.navigation_block(self._chapter_quiz_done)):
+            return
+        if not any(item['page_key'] == key for item in self._validation_completed):
+            evidence = dict(page_key=key,title=snapshot.diagnostics.get('page_title',''),
+                completed_at=time.strftime('%Y-%m-%dT%H:%M:%S'),
+                quiz_completed=snapshot.quiz_completed is True or self._chapter_quiz_done,
+                videos=[dict(order=v.order,task_completed=v.completed,playback_finished=v.playback_finished)
+                        for v in snapshot.videos])
+            self._validation_completed.append(evidence)
+            count = len(self._validation_completed)
+            self._log(f'连续验证完成 {count}/{limit} 个任务小节：{key} {evidence["title"]}', 'success')
+            if self.settings.save_debug_frames:
+                try:
+                    LOG_DIR.mkdir(parents=True,exist_ok=True)
+                    data=dict(target=limit,completed=self._validation_completed,
+                        unfinished_observed=sorted(self._validation_started),
+                        run_log=self.log_file.name if self.log_file else None)
+                    temporary=LOG_DIR/'continuous_validation.tmp'
+                    temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+                    temporary.replace(LOG_DIR/'continuous_validation.json')
+                except OSError as exc:
+                    self._log(f'连续验证凭证写入失败，完成证据仍保留日志：{type(exc).__name__}', 'warning')
+        if len(self._validation_completed) >= limit:
+            self._stop_reason = f'连续验证已完成 {limit} 个任务小节，未进入下一节'
+            raise StopAutomation()
+
     def _open_accessible_pending(self, snapshot: CourseSnapshot) -> bool:
         if not snapshot.complete or not snapshot.page_key:
             self._status("scanning", "等待完整目录后再选择待办", duration=0)
             return True
+        self._record_validation_completion(snapshot)
         if not self.settings.auto_next:
             self._stop_reason = "本节任务已完成（自动切换已关闭）"
             raise StopAutomation()
@@ -1469,6 +1518,7 @@ class AutomationWorker(threading.Thread):
         return line if paired or blue>.2 else None
 
     def _navigate_footer(self, snapshot: CourseSnapshot) -> bool:
+        self._record_validation_completion(snapshot)
         if not self.settings.auto_next or self.sections_finished >= self.settings.max_sections:
             self._stop_reason = '自动下一节已关闭或已达到连续学习上限'
             raise StopAutomation()

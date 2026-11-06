@@ -248,6 +248,12 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
         snapshot.quiz_tab_token = quiz_tab.token
     main = next((node for node in ordered if node.automation_id == "mainid"), root)
     main_nodes = list(main.walk())
+    if main is not root and main.children:
+        header = main.children[0]
+        if header.automation_id not in {'pageDiv','qqqq','selector','prev_tab'}:
+            title = next((node.label.strip() for node in header.walk() if node.label.strip()), '')
+            if title:
+                snapshot.diagnostics['page_title'] = title[:200]
     snapshot.body_token = main.token if main is not root else root.token
     navigation = footer_candidates(root)
     snapshot.diagnostics["footer_candidates"] = [dict(label=n.label,token=n.token,bounds=n.bounds,
@@ -266,6 +272,25 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
     elif ("题量" in text or any(node.label in {"开始答题", "重新答题"} for node in main_nodes)
           or (any(label in text for label in ("章节测验","学习测验")) and any(cue in text for cue in ("得分", "成绩", "已提交")))):
         snapshot.page_kind = "quiz"
+    elif (snapshot.complete and main is not root and snapshot.next_token and snapshot.next_enabled is not False
+          and not markers and not snapshot.video_tab_token and not snapshot.quiz_tab_token
+          and snapshot.diagnostics.get('page_title')):
+        # 图片导览不会暴露“本章学习目标”等正文。只认可正文 pageDiv 内
+        # 已显示的大图，并保留同章节任务、页尾和完整性门槛；目录图标不参与。
+        card = next((node for node in main_nodes if node.automation_id == 'pageDiv'), None)
+        if card is not None and card.bounds and card.offscreen is not True:
+            card_nodes = list(card.walk())
+            images = [node for node in card_nodes if (node.role == 'img' or node.kind == 'ImageControl')
+                and node.label.strip() and node.bounds and node.offscreen is not True
+                and node.bounds[2]-node.bounds[0] >= 200 and node.bounds[3]-node.bounds[1] >= 120
+                and card.bounds[0] <= node.bounds[0] < node.bounds[2] <= card.bounds[2]
+                and card.bounds[1] <= node.bounds[1] < node.bounds[3] <= card.bounds[3]]
+            interactive = any(node.role in {'button','radio','checkbox'} or
+                node.kind in {'ButtonControl','RadioButtonControl','CheckBoxControl'} or
+                node.automation_id.startswith('question') for node in card_nodes)
+            if images and not interactive:
+                snapshot.page_kind = 'intro'
+                snapshot.diagnostics['static_content'] = dict(kind='rendered-image-intro',images=len(images))
     if snapshot.page_kind == 'quiz' and markers:
         statuses = [task_status(marker) for marker in markers]
         if all(status is True for status in statuses):

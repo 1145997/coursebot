@@ -74,6 +74,7 @@ class Settings:
     show_ocr_boxes: bool = True
 
     # ---- 内部 ----
+    validation_section_limit: int = 0  # 受控实测：仅计实际未完成转为完成的任务小节，0 关闭。
     ocr_max_width: int = 2400
 
     @classmethod
