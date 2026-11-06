@@ -98,6 +98,24 @@ class ContinuousValidationTests(unittest.TestCase):
         self.assertIn('未进入下一节',w._stop_reason)
         w._seek_footer.assert_not_called();w._activate_accessible.assert_not_called()
 
+    def test_ordinary_video_on_precompleted_chapter_cannot_fill_task_count(self):
+        w=self.setup_worker()
+        snapshot=CourseSnapshot('c:p1@0',page_kind='video',videos=[
+            CourseVideo('required',1,True,task_required=True),
+            CourseVideo('ordinary',2,None,task_required=False)])
+        w._observe_validation_section(snapshot)
+        snapshot.videos[1]=CourseVideo('ordinary',2,None,task_required=False,playback_finished=True)
+        w._record_validation_completion(snapshot)
+        self.assertEqual(w._validation_completed,[])
+
+    def test_pending_chapter_with_unmarked_video_can_still_enter_trial(self):
+        w=self.setup_worker()
+        snapshot=CourseSnapshot('c:p1@0',page_kind='video',videos=[
+            CourseVideo('ordinary',1,None,task_required=False)],
+            pending=[PendingChapter('curp1','本节','row')])
+        w._observe_validation_section(snapshot)
+        self.assertIn('c:p1',w._validation_started)
+
     def test_quiz_or_pending_directory_still_blocks_counting_finished_video(self):
         for changes in [dict(quiz_tab_token='quiz',quiz_completed=False),
                         dict(pending=[PendingChapter('curp1','本节','row')])]:

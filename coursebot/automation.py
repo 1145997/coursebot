@@ -1336,7 +1336,8 @@ class AutomationWorker(threading.Thread):
         key = snapshot.page_key.split('@')[0]
         task_page = bool(snapshot.videos or snapshot.page_kind == 'quiz' or snapshot.quiz_tab_token)
         chapter = key.split(':')[-1]
-        unfinished = (any(not video.finished for video in snapshot.videos) or snapshot.quiz_completed is False
+        unfinished = (any(video.completed is False and video.task_required is not False for video in snapshot.videos)
+            or snapshot.quiz_completed is False
             or any(row.key == f'cur{chapter}' for row in snapshot.pending))
         if task_page and unfinished:
             self._validation_started.add(key)
