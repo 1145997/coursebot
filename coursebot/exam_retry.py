@@ -203,7 +203,7 @@ class ExamRetryMemory:
                     correct = item.get('correct', [])
                     if (not isinstance(feedback,list) or len(feedback)>255
                             or not isinstance(correct,list) or len(correct)>8
-                            or not all(isinstance(t,str) and t.strip() for t in correct)
+                            or not all(isinstance(t,str) and text_identity(t) for t in correct)
                             or len({text_identity(t) for t in correct}) != len(correct)
                             or (not feedback and not correct)):
                         continue
@@ -213,7 +213,7 @@ class ExamRetryMemory:
                             break
                         answer, verdict = entry.get('answer'), entry.get('verdict')
                         if (not isinstance(answer,list) or not 1 <= len(answer) <= 8
-                                or not all(isinstance(t,str) and t.strip() for t in answer)
+                                or not all(isinstance(t,str) and text_identity(t) for t in answer)
                                 or len({text_identity(t) for t in answer}) != len(answer)
                                 or verdict not in {'wrong','partial'}):
                             break

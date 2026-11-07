@@ -264,7 +264,7 @@ class MultiselectPersistenceTests(unittest.TestCase):
 
     def test_invalid_or_conflicting_correct_record_is_rejected_atomically(self):
         q = multi(count=3)
-        variants = [None, '测试选项0', [''], ['测试选项0', '测试选项0'],
+        variants = [None, '测试选项0', [''], ['\u200b'], ['测试选项0', '测试选项0'],
                     [f'测试选项{i}' for i in range(9)], ['测试选项0']]
         for correct in variants:
             with self.subTest(correct=correct):
