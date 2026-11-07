@@ -806,12 +806,14 @@ def _exam_control_rows(image: np.ndarray, q: ExamQuestion, next_y: int,
                 bx, by, bw, bh = cv2.boundingRect(contour)
                 cx, cy = sx0+bx+bw//2, sy0+by+bh//2
                 if (12*scale <= min(bw,bh) <= 62*scale and .8 < bw/max(1,bh) < 1.25
-                    and abs(cx-expected_x) <= 28*scale and cv2.contourArea(contour)/(bw*bh) > .65):
+                    and abs(cx-expected_x) <= 28*scale and cv2.contourArea(contour)/(bw*bh) > .82):
                     radius = round((bw+bh)/4)
                     half = max(8, int(18*scale))
                     squares.append((max(sy0,cy-half), min(sy1,cy+half), cx, cy, radius))
             if squares:
                 return sorted(squares, key=lambda row: row[3])
+        if column is not None:
+            return []
     x0, x1 = max(0, int(expected_x - 38 * scale)), min(w, int(expected_x + 38 * scale))
     y0, y1 = max(0, q.start.y1 + max(5,int(12*scale))), min(h, next_y - max(3,int(5*scale)))
     if min_y is not None:
@@ -984,8 +986,18 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                     xs = [row[2] for row in rows]
                     rs = [row[4] for row in rows]
                     # 不能从任意文字圈或零散图案推断选项个数。
-                    expected_count = 2 if q.kind=='判断题' else 4
-                    if (len(rows)!=expected_count or max(xs)-min(xs)>max(4,column[1]*.3)
+                    count_ok = (2 <= len(rows) <= 8) if q.kind=='多选题' else len(rows)==(2 if q.kind=='判断题' else 4)
+                    coverage_ok = True
+                    if q.kind=='多选题' and len(rows)>=2:
+                        # 多选没有固定选项数。完整题容器还须覆盖首尾方框，
+                        # 行距出现缺口时不将后面的 C/D 重新编号为 B/C。
+                        ys = [row[3] for row in rows]
+                        gaps = np.diff(ys)
+                        pitch = float(np.median(gaps))
+                        coverage_ok = (max(gaps) <= min(gaps)*1.5
+                            and ys[0]-(stem[3]-top) <= max(max(rs)*4,pitch*1.2)
+                            and end_y-top-ys[-1] <= max(max(rs)*3,pitch*.9))
+                    if (not count_ok or not coverage_ok or max(xs)-min(xs)>max(4,column[1]*.3)
                             or max(rs)>min(rs)*1.4):
                         rows = []
                 choices = [dict(letter=chr(65+i),bounds=(box[0],b0+top,box[2],b1+top),

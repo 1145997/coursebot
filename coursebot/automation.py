@@ -88,6 +88,7 @@ class ExamProgress:
     counted: set[str] = field(default_factory=set)
     seen: set[str] = field(default_factory=set)
     selection_failures: dict[str, int] = field(default_factory=dict)
+    incomplete_bottom_adjustments: dict[str, int] = field(default_factory=dict)
     memory: ExamRetryMemory = field(default_factory=ExamRetryMemory)
     retry_attempts: int = 0
     in_retry: bool = False
@@ -3046,6 +3047,7 @@ class AutomationWorker(threading.Thread):
                     stable_scrolls = 0
                     continue
                 if solved_here:
+                    progress.incomplete_bottom_adjustments.clear()
                     # 选项选中会改变画面；重新取一帧作为“滚动前基准”，
                     # 避免把选中状态误判成页面仍在滚动。
                     frame = self._grab()
@@ -3085,6 +3087,12 @@ class AutomationWorker(threading.Thread):
                         return self._restart_exam_after_incomplete(view, frame, _rescan_depth, progress)
                     raise NavigationFailed('测验底部提交入口仍未确认，回顶补扫后停止空滚；已保留已有选择')
                 if incomplete_visible and stable_scrolls >= 2:
+                    incomplete_key = ','.join(sorted(q.number for q in incomplete_visible))
+                    adjustments = progress.incomplete_bottom_adjustments.get(incomplete_key,0)
+                    if adjustments >= 2:
+                        self._save_debug(frame,view,'exam_bottom_incomplete')
+                        raise NavigationFailed('同一底部缺题位置已微调两次仍不完整，保留已有选择等待重读；未提交或持续空滚')
+                    progress.incomplete_bottom_adjustments[incomplete_key] = adjustments+1
                     self._log(
                         "页面底部仍有题目未完整显示，向上微调后继续识别："
                         + ", ".join(q.number for q in incomplete_visible[:6]),
