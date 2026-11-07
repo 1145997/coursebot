@@ -1038,7 +1038,11 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                                        line_reader,view.lines,left_edge=int(c-left+3))
             text = _clean_option_text(text)
             selected = row.get('selected')
-            if selected is not True and selected is not False:
+            if q.kind == '多选题' and selected is not True:
+                # 已显示的实心蓝方框是选中的正面证据，不能被不支持的原生
+                # SelectionItem 默认 False 覆盖，避免重扫后反复取消/勾选。
+                selected = _option_selected(image,q,cy,cx,radius)
+            elif selected is not True and selected is not False:
                 selected = _option_selected(image,q,cy,cx,radius)
             options.append(QuizOption(row['letter'],text,
                 OcrLine(text,1.0,int(c-left+3),max(0,int(y0)),min(view.width,int(x1)),min(view.height,int(y1))),

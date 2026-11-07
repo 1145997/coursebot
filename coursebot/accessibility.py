@@ -19,6 +19,16 @@ class AccessibilityActionError(RuntimeError):
     """控件移动或失效后必须重新读取，再按当前状态决定操作。"""
 
 
+def native_selection_state(kind: str, role: str, selected, toggle=None, toggle_available=False) -> bool | None:
+    """CheckBox uses ToggleState; SelectionItem's unsupported default is not Off."""
+    if kind == 'CheckBoxControl' or role == 'checkbox':
+        if toggle_available is True or toggle_available == 1:
+            if isinstance(toggle,(bool,int)) and toggle in (0,1):
+                return bool(toggle)
+        return None
+    return bool(selected) if isinstance(selected,(bool,int)) else None
+
+
 @dataclass
 class AccessibleNode:
     name: str = ""
@@ -426,6 +436,7 @@ class BrowserAccessibility:
             "name": 30005, "type": 30003, "id": 30011, "help": 30013,
             "role": 30101, "value": 30045, "legacy_value": 30093, "selected": 30079, "offscreen": 30022,
             "bounds": 30001, "enabled": 30010,
+            "toggle": 30086, "toggle_available": 30041,
         }
         for prop in props.values():
             request.AddProperty(prop)
@@ -460,9 +471,8 @@ class BrowserAccessibility:
                 automation_id=string(element, "id"), role=string(element, "role"),
                 kind=kind, value=url, token=token,
             )
-            selected = value(element, "selected")
-            if isinstance(selected, (bool, int)):
-                node.selected = bool(selected)
+            node.selected = native_selection_state(kind,node.role,value(element,'selected'),
+                value(element,'toggle'),value(element,'toggle_available'))
             node.bounds = cached_bounds(value(element,"bounds"))
             for key in ("offscreen","enabled"):
                 raw = value(element,key)
@@ -570,7 +580,12 @@ class BrowserAccessibility:
                     node.offscreen = bool(control.IsOffscreen)
                     enabled = getattr(control,'IsEnabled',None)
                     node.enabled = enabled if isinstance(enabled,bool) else None
-                    if role in {"option", "tab"}:
+                    if kind == 'CheckBoxControl' or role == 'checkbox':
+                        toggle = control.GetPattern(self._auto.PatternId.TogglePattern)
+                        if toggle:
+                            node.selected = native_selection_state(kind,role,None,
+                                control.GetPropertyValue(self._auto.PropertyId.ToggleToggleStateProperty),True)
+                    elif role in {"option", "tab", "radio"} or kind == 'RadioButtonControl':
                         selection = control.GetPattern(self._auto.PatternId.SelectionItemPattern)
                         if selection:
                             node.selected = bool(control.GetPropertyValue(self._auto.PropertyId.SelectionItemIsSelectedProperty))
