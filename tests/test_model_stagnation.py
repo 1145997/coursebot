@@ -210,7 +210,7 @@ class ModelStagnationAutomationTests(unittest.TestCase):
             solve(w.llm)
         self.assertEqual(value._chat.call_count, 4)
 
-    def test_stalled_model_stops_worker_without_selection_or_submission(self):
+    def test_stalled_model_stops_worker_when_enumeration_is_disabled(self):
         q = question('1')
         q.kind = '多选题'
         q.native_key = 'offline-native-question'
@@ -229,6 +229,7 @@ class ModelStagnationAutomationTests(unittest.TestCase):
         with self.assertRaises(ExamRecoveryWait):
             w._handle_exam(view, frame, _progress=progress)
         self.assertEqual(value._chat.call_count, 2)
+        w.settings.exam_enumerate_wrong = False  # 关闭新枚举后仍保留有限停止。
         w.window.left += 40
         w._reset_after_focus_wait()
         with self.assertRaises(StopAutomation):

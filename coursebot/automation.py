@@ -23,7 +23,7 @@ from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
 from .config import LOG_DIR, Settings, masked_key
 from .llm import LLMClient, LLMError, LLMStalledError
-from .exam_retry import ExamRetryMemory, SINGLE_KINDS, question_identity, text_identity
+from .exam_retry import ExamRetryMemory, MultiAnswersExhausted, SINGLE_KINDS, question_identity, text_identity
 from .ocr import OcrError, OcrLine, TextOCR
 from .vision import (
     ExamQuestion,
@@ -109,6 +109,7 @@ class ExamProgress:
     review_items: dict[str, object] = field(default_factory=dict)
     enumeration_plan: dict[str, tuple[str, ...]] = field(default_factory=dict)
     enumeration_targets: dict[str, str] = field(default_factory=dict)
+    force_multi_enumeration: set[str] = field(default_factory=set)
     submission_pending: bool = False
     submission_baseline: tuple = ()
     confirmation_sent: bool = False
@@ -2734,13 +2735,18 @@ class AutomationWorker(threading.Thread):
         progress.enumeration_targets.clear()
         if self.settings.exam_enumerate_wrong:
             try:
-                plan = progress.memory.wrong_answer_plan(progress.review_items.values())
+                plan = progress.memory.wrong_answer_plan(progress.review_items.values(),
+                    enable_multi=True, multi_after=2, force_multi=progress.force_multi_enumeration)
+            except MultiAnswersExhausted as exc:
+                self._stop_reason = str(exc)
+                self._log(self._stop_reason, 'warning')
+                raise StopAutomation() from exc
             except ValueError as exc:
                 raise NavigationFailed(str(exc)) from exc
             if plan:
                 progress.enumeration_plan = plan.answers
                 progress.enumeration_targets = plan.targets
-                self._log(f"错题盘点：第 {','.join(plan.targets.values())} 题；各题独立排除错项，本轮同时尝试下一候选，正确题保持", 'warning')
+                self._log(f"错题盘点：第 {','.join(plan.targets.values())} 题；本轮各自尝试下一候选，正确题保持；多选只跳过已失败整组", 'warning')
         limit = max(0, min(5, int(self.settings.exam_retry)))
         if not progress.enumeration_targets and progress.retry_attempts >= limit:
             raise NavigationFailed(f"测验未及格，已用完 {progress.retry_attempts}/{limit} 轮重做；保留批改和排除记录")
@@ -2763,7 +2769,7 @@ class AutomationWorker(threading.Thread):
         progress.answered.clear()
         progress.plans.clear()
         progress.selection_failures.clear()
-        self._log(f"章节测验第 {progress.retry_attempts} 次重做：复用已判对答案，单选/判断{'逐题独立枚举' if progress.enumeration_targets else '排除已判错内容'}，多选重新判断")
+        self._log(f"章节测验第 {progress.retry_attempts} 次重做：正确题固定；单选/判断独立排除，多选正常两轮后独立枚举整组")
         frame = self._grab()
         raise ExamRoundRestart(self._scan(frame), frame, progress)
 
@@ -3042,6 +3048,10 @@ class AutomationWorker(threading.Thread):
                     planned_texts = progress.enumeration_plan.get(identity)
                     planned_letters = [o.letter for o in q.options if text_identity(o.text) in (planned_texts or ())]
                     fixed_plan = planned_texts is not None and len(planned_letters) == len(planned_texts)
+                    prior_item = progress.review_items.get(q.number)
+                    prior_identity = question_identity(prior_item.question) if prior_item else ''
+                    if (prior_identity in progress.enumeration_plan and identity != prior_identity):
+                        raise NavigationFailed(f'第 {q.number} 题与已盘点枚举题身份不匹配，未采用旧组合')
                     if progress.enumeration_plan and q.kind in SINGLE_KINDS and not fixed_plan:
                         raise NavigationFailed(f'第 {q.number} 题与已盘点题目不匹配，等待重新核验，未改选')
                     excluded = progress.memory.excluded(q) if not self.verify_exam_only else set()
@@ -3076,7 +3086,8 @@ class AutomationWorker(threading.Thread):
                             raise LLMError("平台判错记录覆盖了本题全部选项，需检查批改识别")
                         if fixed_plan:
                             letters = planned_letters
-                            self._log(f"第 {q.number} 题{'独立尝试下一候选' if identity in progress.enumeration_targets else '保留正确答案'}：{','.join(letters)}")
+                            mode = ('多选独立枚举下一未失败整组' if q.kind == '多选题' else '独立尝试下一候选')
+                            self._log(f"第 {q.number} 题{mode if identity in progress.enumeration_targets else '保留正确答案'}：{','.join(letters)}")
                         elif confirmed:
                             letters = confirmed
                         elif q.key in progress.plans:
@@ -3112,6 +3123,30 @@ class AutomationWorker(threading.Thread):
                             (q.kind in SINGLE_KINDS and len(letters) != 1)):
                             raise LLMError("答案包含已排除选项或不符合单选题型，未点击")
                     except LLMStalledError as exc:
+                        if self.settings.exam_enumerate_wrong and q.kind == '多选题' and identity:
+                            # 两轮有效模型复核仍重复旧组，切换策略；不伪造一轮平台批改。
+                            try:
+                                if (not progress.total or set(progress.review_items) !=
+                                        {str(n) for n in range(1, progress.total + 1)}):
+                                    raise ValueError('整卷批改不完整，不能切换多选枚举')
+                                plan = progress.memory.wrong_answer_plan(progress.review_items.values(),
+                                    enable_multi=True, force_multi=progress.force_multi_enumeration | {identity})
+                                if not plan or identity not in plan.targets:
+                                    raise ValueError('当前题未匹配完整失败批改，不能切换多选枚举')
+                            except ValueError as problem:
+                                self._stop_reason = str(problem)
+                                self._log(self._stop_reason, 'warning')
+                                raise StopAutomation() from problem
+                            progress.force_multi_enumeration.add(identity)
+                            progress.enumeration_plan = plan.answers
+                            progress.enumeration_targets = plan.targets
+                            progress.answered.clear()
+                            progress.plans.pop(q.key, None)
+                            progress.model_resume_identity = ''
+                            progress.model_resume_context = None
+                            progress.resume_full_audit = False
+                            self._log(f'第 {q.number} 题正常模型复核两轮未修正，切换独立多选整组枚举；回顶核验全卷，未新增平台重做', 'warning')
+                            raise ExamRoundRestart(view, frame, progress) from exc
                         self._stop_reason = f'第 {q.number} 题模型无法修正：{exc}；自动作答已停止，未提交'
                         self._log(self._stop_reason, 'warning')
                         self._save_debug(frame, view, f'exam_model_stalled_{q.number}')

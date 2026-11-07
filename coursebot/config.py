@@ -60,7 +60,7 @@ class Settings:
     max_nav_attempts: int = 3
     quiz_retry: int = 1
     exam_retry: int = 3
-    exam_enumerate_wrong: bool = True
+    exam_enumerate_wrong: bool = True  # 各错题独立推进；多选正常两轮后枚举未失败整组。
     max_quiz_questions: int = 20
 
     # ---- 行为 / 界面 ----

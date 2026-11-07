@@ -372,6 +372,15 @@ class LLMClient:
             if not content:
                 raise LLMError("LLM 返回内容为空，可能输出被 max_tokens 截断")
             answer = parse_llm_answer(content, {p[0] for p in pairs})
+            if rejected:
+                # 禁止将越界或残缺回复裁成一个已失败组，再误计为两轮有效复核。
+                obj = _find_json_object(content)
+                raw = obj.get('answer', obj.get('answers', obj.get('选项'))) if obj else None
+                valid = {letter for letter, _ in pairs}
+                if (not isinstance(raw, list) or not raw
+                        or any(not isinstance(letter, str) or letter.strip().upper() not in valid for letter in raw)
+                        or len({letter.strip().upper() for letter in raw}) != len(raw)):
+                    raise LLMError('多选回复不是完整合法的当前选项数组，未采用或触发枚举')
             if frozenset(answer.letters) not in rejected:
                 break
             if attempt:

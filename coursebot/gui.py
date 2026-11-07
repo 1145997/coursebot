@@ -534,7 +534,7 @@ class CourseBotApp:
         self._field_row(f, 11, "其它测验重做上限", self.var_exam_retry, "轮")
         self.label(
             f,
-            "实验页可开关错题枚举。单选/判断错题逐题尝试，不受此轮数限制；多选仍由模型处理。",
+            "实验页可开关错题枚举。多选正常答两轮后逐题枚举未失败组合；正确题固定。",
             font=self.font_tiny,
             fg=MUTED,
             wraplength=self.px(330),
@@ -735,7 +735,7 @@ class CourseBotApp:
     def _build_experimental_tab(self) -> None:
         f=self.tab_experimental
         f.configure(padx=self.px(12),pady=self.px(12))
-        tk.Checkbutton(f,text='单选/判断错题持续枚举',variable=self.var_exam_enumerate,
+        tk.Checkbutton(f,text='错题独立枚举（多选正常两轮后启用）',variable=self.var_exam_enumerate,
             font=self.font_body,bg=CARD,fg=TEXT,activebackground=CARD,activeforeground=TEXT,
             selectcolor=INPUT_BG,highlightthickness=0,bd=0,anchor='w').pack(anchor='w')
         self.label(f,'每轮所有错题各换一个未判错选项，正确题保持。识别不完整时保留进程等待恢复；F8 可停止。',
@@ -1236,13 +1236,13 @@ class CourseBotApp:
                     f"{'可见' if view.exam.submit else '未可见'}",
                 )
                 if view.exam.retry_required:
-                    log("warning", "检测到未及格/重做提示：运行时先盘点批改，单选/判断排除明确错项，多选不参与排除")
+                    log("warning", "检测到未及格/重做提示：运行时先盘点批改，单选/判断排除明确错项，多选失败两轮后枚举整组")
                     log("warning", "未及格弹窗：先关闭遮罩保留批改" if view.exam.retry_dialog
                         else "未及格为页内状态条：无需关闭，继续在原题面改选")
                 for feedback in view.exam.feedback:
                     log("warning", f"批改第 {feedback.question.number} 题【{feedback.question.kind}】："
                         f"我的答案 {','.join(feedback.answer) or '未读到'}，标记 {feedback.verdict}；"
-                        + ("多选不排除" if feedback.question.kind == "多选题" else "仅明确红叉会记录排除"))
+                        + ("多选仅记录整组批改" if feedback.question.kind == "多选题" else "仅明确红叉会记录排除"))
             if not view.sections:
                 log("warning", "未识别到右侧目录，请确认窗口选择正确且页面已加载")
         except Exception as exc:
