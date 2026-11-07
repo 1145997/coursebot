@@ -954,6 +954,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
         q.native_key = group.get('key', '')
         fallback = False
         stem, box = group.get('stem_bounds'), group.get('bounds')
+        option_area = group.get('option_bounds')
         if not choices and stem and box:
             # 部分题目没有暴露 radio/checkbox 子树。只在已确认题干之后、
             # 本题容器之内检测实际圆钮，列位置及大小由其它同型真控件校准。
@@ -975,11 +976,11 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                 # 初始作答或批改都可能隐藏全部 radio 子树。只在本题完整题干
                 # 之后、题容器/批改卡之前搜索，字号仅限定范围，位置仍取实际圆钮。
                 font_height = type_box[3]-type_box[1]
-                end = review[1] if review else box[3]
+                end = option_area[3] if option_area else review[1] if review else box[3]
                 if 8<=font_height<=60 and stem[3]<end<=box[3]:
                     column = (box[0]-left+font_height,font_height)
             if column is not None:
-                end_y = min(box[3],review[1]) if review else box[3]
+                end_y = option_area[3] if option_area else min(box[3],review[1]) if review else box[3]
                 rows = _exam_control_rows(image,q,int(end_y-top),
                     column=column,min_y=int(stem[3]-top+4))
                 if visual_only and rows:
@@ -1009,7 +1010,9 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             q.complete = False
             continue
         options = []
-        all_visible = not fallback or (box is not None and 0<=box[1]-top<box[3]-top<=view.height)
+        visible_end = option_area[3] if option_area and q.kind=='多选题' else box[3] if box else None
+        all_visible = not fallback or (box is not None and visible_end is not None
+            and 0<=box[1]-top<visible_end-top<=view.height)
         first_y = min(row['bounds'][1]-top for row in choices)
         paragraphs = [normalize_text(line.text) for line in view.lines
             if q.start.y1<=line.y0<first_y and q.start.x0-15<=line.x0 and line.x1<view.width*.72

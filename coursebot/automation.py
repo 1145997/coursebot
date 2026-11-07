@@ -2994,7 +2994,16 @@ class AutomationWorker(threading.Thread):
                                 answer = self.llm.solve(q.text, options, kind=q.kind, excluded_letters=excluded,
                                     feedback="只排除平台逐题明确判错的单选/判断选项；没有显示正确答案。")
                             else:
-                                answer = self.llm.solve(q.text, options, kind=q.kind)
+                                prior = progress.review_items.get(q.number)
+                                if (q.kind == '多选题' and prior and prior.verdict in {'wrong','partial'}
+                                        and question_identity(prior.question) == question_identity(q)):
+                                    verdict = '部分正确' if prior.verdict=='partial' else '错误'
+                                    feedback = (f'平台将上一轮整组答案 {",".join(prior.answer)} 判为{verdict}。'
+                                        '这只表示整组未答全对，不能据此排除任何单个选项。'
+                                        '请重新判断全部选项，结合该反馈修正答案；不要原样重复已未通过的整组答案。')
+                                    answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback)
+                                else:
+                                    answer = self.llm.solve(q.text, options, kind=q.kind)
                             letters = list(answer.letters)
                         if (set(letters) - allowed or
                             (q.kind in SINGLE_KINDS and len(letters) != 1)):
