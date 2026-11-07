@@ -46,6 +46,7 @@ class WrongAnswerRetryPlan:
 class ExamRetryMemory:
     records: dict[str,RetryRecord] = field(default_factory=dict)
     redo_multi: set[str] = field(default_factory=set)
+    multi_feedback: dict[str, dict[tuple[str, ...], str]] = field(default_factory=dict)
 
     def observe(self, feedback) -> bool:
         q=feedback.question
@@ -55,19 +56,26 @@ class ExamRetryMemory:
             return False
         if feedback.verdict not in {'wrong','correct','partial'}:
             return False
+        chosen={options[a] for a in feedback.answer}
         if q.kind not in SINGLE_KINDS and feedback.verdict!='correct':
-            if q.kind=='多选题': self.redo_multi.add(key)
+            if q.kind=='多选题':
+                record = self.records.get(key)
+                if record and set(record.correct) == chosen:
+                    raise ValueError('同一多选整组的正确和未通过反馈冲突，等待核验')
+                self.redo_multi.add(key)
+                self.multi_feedback.setdefault(key, {})[tuple(sorted(chosen))] = feedback.verdict
             return False
         if q.kind in SINGLE_KINDS and len(feedback.answer)!=1:
             return False
         record=self.records.setdefault(key,RetryRecord(q.kind))
-        chosen={options[a] for a in feedback.answer}
         if feedback.verdict=='wrong' and q.kind in SINGLE_KINDS:
             if chosen.intersection(record.correct):
                 raise ValueError('同一选项的正确和错误反馈冲突，停止排除')
             record.wrong.update(chosen)
             return True
         if feedback.verdict=='correct':
+            if q.kind=='多选题' and tuple(sorted(chosen)) in self.multi_feedback.get(key, {}):
+                raise ValueError('同一多选整组的未通过和正确反馈冲突，等待核验')
             if chosen.intersection(record.wrong):
                 raise ValueError('同一选项的错误和正确反馈冲突，停止排除')
             if record.correct and set(record.correct) != chosen:
@@ -87,6 +95,15 @@ class ExamRetryMemory:
         if not record or not record.correct:
             return []
         return [o.letter for o in question.options if text_identity(o.text) in record.correct]
+
+    def failed_multi_groups(self, question) -> list[tuple[list[str], str]]:
+        """只重映射实际批改过的整组；不生成候选、不推断或排除成员。"""
+        if question.kind != '多选题':
+            return []
+        groups = self.multi_feedback.get(question_identity(question), {})
+        options = {text_identity(o.text): o.letter for o in question.options}
+        return sorted([(sorted(options[text] for text in texts), verdict)
+                       for texts, verdict in groups.items() if set(texts).issubset(options)], key=lambda item: item[0])
 
     def wrong_answer_plan(self, feedback) -> WrongAnswerRetryPlan | None:
         """各道错题独立排除自己的错误选项，同一轮同时推进；正确题固定。"""
@@ -117,6 +134,25 @@ class ExamRetryMemory:
         try:
             stored=json.loads(path.read_text(encoding='utf-8')).get(scope,{})
             for key,item in stored.items():
+                if (isinstance(key,str) and len(key)==64 and isinstance(item,dict)
+                        and item.get('kind')=='多选题'):
+                    feedback = item.get('whole_feedback')
+                    if not isinstance(feedback,list) or not feedback or len(feedback)>255:
+                        continue
+                    parsed = {}
+                    for entry in feedback:
+                        if not isinstance(entry,dict):
+                            break
+                        answer, verdict = entry.get('answer'), entry.get('verdict')
+                        if (not isinstance(answer,list) or not 1 <= len(answer) <= 8
+                                or not all(isinstance(t,str) and t.strip() for t in answer)
+                                or len(set(answer)) != len(answer) or verdict not in {'wrong','partial'}):
+                            break
+                        parsed[tuple(sorted(answer))] = verdict
+                    else:
+                        self.multi_feedback[key] = parsed
+                        self.redo_multi.add(key)
+                    continue
                 if not isinstance(item,dict) or item.get('kind') not in SINGLE_KINDS:
                     continue
                 wrong,correct=item.get('wrong',[]),item.get('correct',[])
@@ -137,6 +173,8 @@ class ExamRetryMemory:
             if not isinstance(data,dict): data={}
             data[scope]={k:dict(kind=r.kind,wrong=sorted(r.wrong),correct=list(r.correct))
                          for k,r in self.records.items() if r.kind in SINGLE_KINDS}
+            data[scope].update({key:dict(kind='多选题',whole_feedback=[dict(answer=list(answer),verdict=verdict)
+                for answer,verdict in sorted(groups.items())]) for key,groups in self.multi_feedback.items() if groups})
             path.parent.mkdir(parents=True,exist_ok=True)
             temporary=path.with_suffix('.tmp')
             temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')

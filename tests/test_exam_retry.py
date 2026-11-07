@@ -103,7 +103,7 @@ class RetryMemoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '冲突'):
             memory.observe(ExamFeedback(q, ['A'], 'correct'))
 
-    def test_history_is_scoped_and_multiselect_is_not_persisted(self):
+    def test_history_is_scoped_and_multiselect_members_are_not_excluded_after_reload(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'history.json'
             q = question(); memory = ExamRetryMemory()
@@ -115,7 +115,9 @@ class RetryMemoryTests(unittest.TestCase):
             self.assertEqual(loaded.excluded(q), {'A'})
             other = ExamRetryMemory(); other.load(path, 'other:chapter')
             self.assertEqual(other.records, {})
-            self.assertNotIn('多选题', path.read_text(encoding='utf-8'))
+            self.assertEqual(loaded.failed_multi_groups(multi), [(['A', 'B'], 'partial')])
+            self.assertEqual(loaded.excluded(multi), set())
+            self.assertEqual(other.multi_feedback, {})
 
     def test_corrupt_history_is_ignored(self):
         with tempfile.TemporaryDirectory() as folder:

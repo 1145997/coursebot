@@ -2999,15 +2999,20 @@ class AutomationWorker(threading.Thread):
                                     feedback="只排除平台逐题明确判错的单选/判断选项；没有显示正确答案。")
                             else:
                                 prior = progress.review_items.get(q.number)
+                                history = progress.memory.failed_multi_groups(q)
                                 if (q.kind == '多选题' and prior and prior.verdict in {'wrong','partial'}
                                         and question_identity(prior.question) == question_identity(q)):
-                                    verdict = '部分正确' if prior.verdict=='partial' else '错误'
-                                    feedback = (f'平台将上一轮整组答案 {",".join(prior.answer)} 判为{verdict}。'
+                                    if not any(set(answer)==set(prior.answer) for answer,_ in history):
+                                        history.append((list(prior.answer),prior.verdict))
+                                if history:
+                                    summary = '；'.join(f'{",".join(answer)}：{"部分正确" if verdict=="partial" else "错误"}'
+                                        for answer,verdict in history)
+                                    feedback = (f'平台对本题历次整组答案的批改为：{summary}。'
                                         '这只表示整组未答全对，不能据此排除任何单个选项。'
                                         '请重新判断全部选项，结合该反馈修正答案；不要原样重复已未通过的整组答案。')
-                                    self._log(f'第 {q.number} 题匹配本题整组{verdict}反馈，交原模型复核；不排除单个选项')
+                                    self._log(f'第 {q.number} 题匹配本题历次 {len(history)} 组未通过反馈，交原模型复核；不排除单个选项')
                                     answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback,
-                                        rejected_answers=[list(prior.answer)])
+                                        rejected_answers=[answer for answer,_ in history])
                                 else:
                                     answer = self.llm.solve(q.text, options, kind=q.kind)
                             letters = list(answer.letters)
