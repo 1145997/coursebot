@@ -67,6 +67,10 @@ class NavigationFailed(Exception):
     pass
 
 
+class ExamModelResponseWait(NavigationFailed):
+    """模型尚未给出有效修正，不把它当作一次新的平台批改失败。"""
+
+
 class ForegroundRecheck(BaseException):
     """前台、显示或输入状态改变后撤销旧动作；不得被普通失败重试吞掉。"""
 
@@ -3001,7 +3005,9 @@ class AutomationWorker(threading.Thread):
                                     feedback = (f'平台将上一轮整组答案 {",".join(prior.answer)} 判为{verdict}。'
                                         '这只表示整组未答全对，不能据此排除任何单个选项。'
                                         '请重新判断全部选项，结合该反馈修正答案；不要原样重复已未通过的整组答案。')
-                                    answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback)
+                                    self._log(f'第 {q.number} 题匹配本题整组{verdict}反馈，交原模型复核；不排除单个选项')
+                                    answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback,
+                                        rejected_answers=[list(prior.answer)])
                                 else:
                                     answer = self.llm.solve(q.text, options, kind=q.kind)
                             letters = list(answer.letters)
@@ -3012,7 +3018,7 @@ class AutomationWorker(threading.Thread):
                         self._log(f"LLM 答题失败：{exc}", "error")
                         self._save_debug(frame, view, f"exam_llm_error_{q.number}")
                         self._stop_reason = f"章节测验 LLM 答题失败：{exc}"
-                        raise NavigationFailed(self._stop_reason) from exc
+                        raise ExamModelResponseWait(self._stop_reason) from exc
                     if not letters:
                         self._log(f"答案不在选项 {list(options)} 中", "error")
                         self._stop_reason = "章节测验 LLM 答案与选项不匹配"
@@ -3190,7 +3196,8 @@ class AutomationWorker(threading.Thread):
             raise NavigationFailed(self._stop_reason)
         except NavigationFailed as exc:
             if self.settings.exam_enumerate_wrong and not self.verify_exam_only and not self.inspect_review_only:
-                if progress.in_retry and progress.review_items and not progress.submission_pending:
+                if (progress.in_retry and progress.review_items and not progress.submission_pending
+                        and not isinstance(exc, ExamModelResponseWait)):
                     progress.failure_pending = True
                 raise ExamRecoveryWait(str(exc)) from exc
             raise

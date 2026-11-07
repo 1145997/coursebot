@@ -300,6 +300,7 @@ class LLMClient:
         feedback: str = "",
         previous_letters: list[str] | None = None,
         excluded_letters: set[str] | None = None,
+        rejected_answers: list[list[str]] | None = None,
     ) -> LLMAnswer:
         if isinstance(options, dict):
             pairs = list(options.items())
@@ -319,15 +320,42 @@ class LLMClient:
             user += f"\n上一轮选择：{', '.join(previous_letters)}"
         if excluded:
             user += f"\n平台已明确判错，禁止再次选择：{', '.join(sorted(excluded))}。只从上列保留原字母的选项中选择。"
+        # 多选只能约束平台明确未通过的整组答案，不能从中排除任何成员。
+        rejected = set()
+        if kind == '多选题':
+            valid = {letter for letter, _ in pairs}
+            for group in rejected_answers or ():
+                if not group or set(group) - valid:
+                    raise LLMError('多选整组批改与当前选项不匹配，未请求模型')
+                rejected.add(frozenset(group))
+        if rejected:
+            groups = '；'.join(','.join(sorted(group)) for group in sorted(rejected, key=lambda g: sorted(g)))
+            user += (f'\n平台已确认这些整组答案未通过：{groups}。'
+                     '每个选项仍是合法候选，请逐项重新判断是否符合题意；不能原样返回这些整组答案，'
+                     '也不能把其中任何单个选项当作已判错。')
         user += "\n\n请严格按系统要求输出 JSON。"
         start = time.time()
-        content, reasoning, _ = self._chat(SYSTEM_PROMPT, user, json_mode=True)
+        for attempt in range(2 if rejected else 1):
+            system = SYSTEM_PROMPT
+            if rejected:
+                system += ('\n6. 页面逐题批改优先于你上一轮的判断。多选的整组未通过反馈不判定单个成员；'
+                           '重新检查所有选项，修正整组答案，不得重复已知未通过的整组。'
+                           '\n7. 按题干本身的条件、否定与范围逐项判断；不要把题干未提及的常见程度、'
+                           '直接或间接等附加条件当作筛选标准。可以同时选择多个符合条件的选项。')
+            content, reasoning, _ = self._chat(system, user, json_mode=True)
+            if not content and reasoning:
+                content = reasoning
+            if not content:
+                raise LLMError("LLM 返回内容为空，可能输出被 max_tokens 截断")
+            answer = parse_llm_answer(content, {p[0] for p in pairs})
+            if frozenset(answer.letters) not in rejected:
+                break
+            if attempt:
+                raise LLMError('模型再次返回平台未通过的多选整组，未改选或提交；等待模型修正')
+            user += (f'\n\n刚才返回的整组 {",".join(answer.letters)} 与平台未通过的答案完全相同，未采用。'
+                     '请复核每一个选项，尤其检查是否遗漏符合题意的选项，再给出修正后的完整答案；'
+                     '不要只解释旧答案，也不要随机替换字母。')
         latency = time.time() - start
-        if not content and reasoning:
-            content = reasoning
-        if not content:
-            raise LLMError("LLM 返回内容为空，可能输出被 max_tokens 截断")
-        answer = parse_llm_answer(content, {p[0] for p in pairs})
         # 使用完整字母集合再读一遍，防止解析器过滤掉无效字母后掩盖违规输出。
         if excluded and set(parse_llm_answer(content, {"A", "B", "C", "D", "E", "F", "G", "H"}).letters) & excluded:
             raise LLMError("模型仍返回平台已判错的选项，未点击")

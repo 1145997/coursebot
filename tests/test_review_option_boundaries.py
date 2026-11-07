@@ -62,6 +62,7 @@ class MultiselectFeedbackTests(unittest.TestCase):
         args=w.llm.solve.call_args
         self.assertEqual(set(args.args[1]),{'A','B'})
         self.assertIn('部分正确',args.kwargs['feedback'])
+        self.assertEqual(args.kwargs['rejected_answers'], [['A']])
         self.assertNotIn('excluded_letters',args.kwargs)
         w.llm.solve.assert_called_once()
 
