@@ -22,7 +22,7 @@ from .capture import Frame, ScreenCapture
 from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
 from .config import LOG_DIR, Settings, masked_key
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, LLMStalledError
 from .exam_retry import ExamRetryMemory, SINGLE_KINDS, question_identity, text_identity
 from .ocr import OcrError, OcrLine, TextOCR
 from .vision import (
@@ -3103,13 +3103,19 @@ class AutomationWorker(threading.Thread):
                                         '请重新判断全部选项，结合该反馈修正答案；不要原样重复已未通过的整组答案。')
                                     self._log(f'第 {q.number} 题匹配本题历次 {len(history)} 组未通过反馈，交原模型复核；不排除单个选项')
                                     answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback,
-                                        rejected_answers=[answer for answer,_ in history])
+                                        rejected_answers=[answer for answer,_ in history],
+                                        retry_scope=f'{self._course_controller.page_key.split("@")[0]}:{identity}')
                                 else:
                                     answer = self.llm.solve(q.text, options, kind=q.kind)
                             letters = list(answer.letters)
                         if (set(letters) - allowed or
                             (q.kind in SINGLE_KINDS and len(letters) != 1)):
                             raise LLMError("答案包含已排除选项或不符合单选题型，未点击")
+                    except LLMStalledError as exc:
+                        self._stop_reason = f'第 {q.number} 题模型无法修正：{exc}；自动作答已停止，未提交'
+                        self._log(self._stop_reason, 'warning')
+                        self._save_debug(frame, view, f'exam_model_stalled_{q.number}')
+                        raise StopAutomation() from exc
                     except LLMError as exc:
                         self._log(f"LLM 答题失败：{exc}", "error")
                         self._save_debug(frame, view, f"exam_llm_error_{q.number}")

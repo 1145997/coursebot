@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +15,14 @@ from .config import Settings
 
 class LLMError(RuntimeError):
     pass
+
+
+class RepeatedRejectedAnswer(LLMError):
+    """同次有限复核后，模型仍重复平台已拒绝的整组。"""
+
+
+class LLMStalledError(LLMError):
+    """相同证据的语义复核预算已耗尽；时间或切窗不能重置。"""
 
 
 @dataclass
@@ -55,6 +65,7 @@ class LLMClient:
         self.max_tokens = int(settings.max_tokens)
         self.enable_thinking = bool(getattr(settings, "enable_thinking", False))
         self.session = requests.Session()
+        self._rejected_group_failures: dict[str, int] = {}
 
     @property
     def label(self) -> str:
@@ -301,6 +312,7 @@ class LLMClient:
         previous_letters: list[str] | None = None,
         excluded_letters: set[str] | None = None,
         rejected_answers: list[list[str]] | None = None,
+        retry_scope: str = "",
     ) -> LLMAnswer:
         if isinstance(options, dict):
             pairs = list(options.items())
@@ -334,6 +346,18 @@ class LLMClient:
                      '每个选项仍是合法候选，请逐项重新判断是否符合题意；不能原样返回这些整组答案，'
                      '也不能把其中任何单个选项当作已判错。')
         user += "\n\n请严格按系统要求输出 JSON。"
+        request_key = ''
+        if rejected:
+            # 只缓存语义失败次数，不存答案或动作。完整题面/反馈/配置变化才有新预算。
+            # 不采用滚动位置、截图、前台代次或等待次数作为请求身份。
+            normalized = ''.join(unicodedata.normalize('NFKC', user).casefold().split())
+            payload = [retry_scope, normalized,
+                ''.join(unicodedata.normalize('NFKC', feedback).casefold().split()),
+                SYSTEM_PROMPT, 'whole-group-review-v1',
+                self.mode, self.url, self.model, self.temperature, self.max_tokens, self.enable_thinking]
+            request_key = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode('utf-8')).hexdigest()
+            if self._rejected_group_failures.get(request_key, 0) >= 2:
+                raise LLMStalledError('同一题目、批改和模型已累计两轮无法修正，停止重复请求；保留选择，检查模型后再明确重试')
         start = time.time()
         for attempt in range(2 if rejected else 1):
             system = SYSTEM_PROMPT
@@ -351,7 +375,11 @@ class LLMClient:
             if frozenset(answer.letters) not in rejected:
                 break
             if attempt:
-                raise LLMError('模型再次返回平台未通过的多选整组，未改选或提交；等待模型修正')
+                failures = self._rejected_group_failures.get(request_key, 0) + 1
+                self._rejected_group_failures[request_key] = failures
+                if failures >= 2:
+                    raise LLMStalledError('同一题目、批改和模型已累计两轮无法修正，停止重复请求；保留选择，检查模型后再明确重试')
+                raise RepeatedRejectedAnswer('模型再次返回平台未通过的多选整组，未改选或提交；仅剩一轮复核')
             user += (f'\n\n刚才返回的整组 {",".join(answer.letters)} 与平台未通过的答案完全相同，未采用。'
                      '请复核每一个选项，尤其检查是否遗漏符合题意的选项，再给出修正后的完整答案；'
                      '不要只解释旧答案，也不要随机替换字母。')
