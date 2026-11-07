@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import json
 import queue
 import re
@@ -10,6 +11,7 @@ import traceback
 import uuid
 from datetime import datetime
 from dataclasses import asdict, dataclass, field, replace
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +80,10 @@ class ForegroundRecheck(BaseException):
 class ExamRecoveryWait(BaseException):
     """测验暂时无法继续时保留进程，等待新画面；不会重复提交。"""
 
+    def __init__(self, message, *, model_retry=False):
+        super().__init__(message)
+        self.model_retry = model_retry
+
 
 class ExamRoundRestart(BaseException):
     def __init__(self, view, frame, progress, depth=0):
@@ -106,6 +112,10 @@ class ExamProgress:
     submission_pending: bool = False
     submission_baseline: tuple = ()
     confirmation_sent: bool = False
+    model_resume_identity: str = ''
+    model_resume_context: tuple | None = None
+    model_wait_count: int = 0
+    resume_full_audit: bool = False
 
     def missing(self) -> list[str]:
         last = self.total or max((int(n) for n in self.seen if n.isdigit()), default=0)
@@ -199,6 +209,7 @@ class AutomationWorker(threading.Thread):
         self._last_popup_probe_at = 0.0
         self._popup_unreadable_since = None
         self._focus_generation = 0
+        self._exam_scan_context = None
         self._visual_task_evidence: tuple[str, bool] | None = None
 
     # ------------------------------------------------------------------ 基础
@@ -1011,6 +1022,12 @@ class AutomationWorker(threading.Thread):
             self._log(f'测验等待恢复：{message}；保留选择和批改，稍后重新核验', 'warning')
         self._stop_reason = '用户停止'
         self._status('waiting_exam', '测验等待恢复，保留当前进度；F8 可停止')
+        progress = getattr(self, '_exam_progress', None)
+        if error.model_retry and progress and progress.model_resume_identity and progress.model_resume_context:
+            # 只重试模型；没有输入、没有待确认提交。变化由下一张图与完整清单核验。
+            self._sleep(min(15, 3 * 2 ** min(3, max(0, progress.model_wait_count - 1))))
+            self._force_full = True
+            return
         self._sleep(15)
         self._reset_after_focus_wait()
 
@@ -1847,9 +1864,55 @@ class AutomationWorker(threading.Thread):
         return TimeReading(current, duration, line, text)
 
     # ------------------------------------------------------------------ 扫描 / 暂停
+    def _exam_context_signature(self, snapshot: CourseSnapshot, frame: Frame) -> tuple | None:
+        if (not snapshot.complete or not snapshot.page_key or snapshot.page_kind != 'quiz'
+                or snapshot.videos or snapshot.popup_quiz or snapshot.quiz_completed is True
+                or not snapshot.quiz_question_controls):
+            return None
+        def geometry(value):
+            if value is None:
+                return None
+            if (not isinstance(value, (tuple, list)) or len(value) != 4
+                    or any(not isinstance(n, (int, float)) or not math.isfinite(n) for n in value)):
+                raise ValueError('invalid native geometry')
+            return tuple(value)
+        groups = []
+        try:
+            for group in snapshot.quiz_question_controls:
+                key, bounds = group.get('key'), geometry(group.get('bounds'))
+                if not key or not bounds:
+                    return None
+                choices = tuple(sorted((str(c.get('letter')), c.get('selected'),
+                    geometry(c.get('bounds')), geometry(c.get('control_bounds')),
+                    c.get('offscreen'), c.get('enabled')) for c in group.get('choices', [])))
+                groups.append((str(key), str(group.get('number')), str(group.get('kind')), bounds,
+                    tuple(geometry(group.get(k)) for k in
+                          ('stem_bounds', 'type_bounds', 'option_bounds', 'review_bounds')), choices))
+            submit_bounds = geometry(snapshot.quiz_submit_bounds)
+        except (TypeError, ValueError):
+            return None
+        if len({group[0] for group in groups}) != len(groups):
+            return None
+        return (snapshot.page_key, self._focus_generation, getattr(self, '_window_dpi', None),
+                frame.left, frame.top, frame.width, frame.height, snapshot.quiz_completed,
+                submit_bounds, snapshot.quiz_submit_offscreen, snapshot.quiz_submit_enabled,
+                tuple(sorted(groups)))
+
+    def _can_resume_model_question(self, progress: ExamProgress, view: PageView) -> bool:
+        if (not progress.model_resume_identity or not progress.model_resume_context
+                or progress.model_resume_context != self._exam_scan_context
+                or progress.submission_pending or progress.failure_pending
+                or view.exam.confirm or view.exam.retry_dialog or view.exam.alert or view.exam.passed):
+            return False
+        for q in view.exam.questions:
+            if q.complete and question_identity(q) == progress.model_resume_identity and q.number.isdigit():
+                return all(str(n) in progress.answered for n in range(1, int(q.number)))
+        return False
+
     def _restore_native_exam_context(self, frame: Frame, view: PageView,
                                      expected: CourseSnapshot | None = None) -> PageView:
         """整页已确认测验时，视口不必同时显示题量、标签或提交文字。"""
+        self._exam_scan_context = None
         if self._browser_reader is None:
             return view
         snapshot = self._browser_reader.read()
@@ -1859,6 +1922,7 @@ class AutomationWorker(threading.Thread):
         origin = expected.page_key if expected is not None else self._course_controller.page_key
         if origin and snapshot.page_key.split('@')[0] != origin.split('@')[0]:
             raise NavigationFailed('恢复测验识别时章节已变化，未接受旧题面或按钮')
+        self._exam_scan_context = self._exam_context_signature(snapshot, frame)
         restored = not view.exam.detected
         view.exam.detected = True
         view.quiz.detected = False
@@ -1891,21 +1955,32 @@ class AutomationWorker(threading.Thread):
         return view
 
     def _scan(self, frame: Frame, *, track_time: bool = True) -> PageView:
+        scope = self.ocr.line_cache_scope() if isinstance(self.ocr, TextOCR) else nullcontext()
+        with scope:
+            return self._scan_frame(frame, track_time=track_time)
+
+    def _scan_frame(self, frame: Frame, *, track_time: bool = True) -> PageView:
         if not self.ocr:
             raise RuntimeError("OCR 未初始化")
+        started = time.perf_counter()
         try:
             lines = self.ocr.full(frame.image)
         except OcrError as exc:
             raise RuntimeError(str(exc)) from exc
         raw_diag = getattr(self.ocr, 'last_diagnostics', {})
         diag = dict(raw_diag) if isinstance(raw_diag, dict) else {}
+        ocr_done = time.perf_counter()
         view = analyze_page(
             frame.image, lines, self.current_key, line_reader=self.ocr.line,
             preferred_time=self.time_box if track_time else None,
             popup_reader=self.ocr.full,
         )
+        analyzed = time.perf_counter()
         if self.exam_active:
             view = self._restore_native_exam_context(frame, view)
+        native_done = time.perf_counter()
+        self.logger.info('性能扫描 total=%.3fs ocr=%.3fs vision=%.3fs native=%.3fs tiles=%s',
+            native_done-started, ocr_done-started, analyzed-ocr_done, native_done-analyzed, diag.get('tiles','?'))
         self.view = view
         if diag:
             profile = (diag.get('width'), diag.get('height'), diag.get('tiles'))
@@ -2633,6 +2708,10 @@ class AutomationWorker(threading.Thread):
     def _retry_failed_exam(self, view: PageView, frame: Frame, progress: ExamProgress) -> bool:
         """先保留并盘点批改，再开始有上限的下一轮；整卷失败不是逐题判错。"""
         self._chapter_quiz_done = False
+        progress.model_resume_identity = ''
+        progress.model_resume_context = None
+        progress.resume_full_audit = False
+        progress.model_wait_count = 0
         progress.failure_pending = True
         if self.verify_exam_only:
             raise NavigationFailed("测验未达到及格线；核验模式保留原选择，不自动重做")
@@ -2851,6 +2930,13 @@ class AutomationWorker(threading.Thread):
                 self._status("exam", "章节测验已完成" if self.verify_exam_only else "章节测验已完成，准备下一节")
                 return True
             self._status("exam", "准备章节测验…")
+            resume_current = False
+            if progress.model_resume_identity:
+                view = self._restore_native_exam_context(frame, view)
+                resume_current = self._can_resume_model_question(progress, view)
+                if not resume_current:
+                    progress.model_resume_identity = ''
+                    progress.model_resume_context = None
             self._save_debug(frame, view, "exam_start")
             self._exam_incomplete_rescan = False
             if view.exam.confirm:
@@ -2868,8 +2954,12 @@ class AutomationWorker(threading.Thread):
 
             # 回到测验顶部，拿到题量/标题，并确保从第 1 题开始顺序作答。
             # 不能只固定上滚 24 格：很长的测验可能滚不到顶，会漏掉上半部分题目。
-            frame = self._scroll_exam_to_top()
-            view = self._scan(frame)
+            if resume_current:
+                progress.resume_full_audit = True
+                self._log('测验提速：当前题断点恢复，提交前仍将整卷复核')
+            else:
+                frame = self._scroll_exam_to_top()
+                view = self._scan(frame)
             total = view.exam.total or progress.total
             progress.total = total
             answered = progress.answered
@@ -3024,12 +3114,21 @@ class AutomationWorker(threading.Thread):
                         self._log(f"LLM 答题失败：{exc}", "error")
                         self._save_debug(frame, view, f"exam_llm_error_{q.number}")
                         self._stop_reason = f"章节测验 LLM 答题失败：{exc}"
+                        if progress.model_resume_identity != identity:
+                            progress.model_wait_count = 0
+                        progress.model_wait_count += 1
+                        progress.model_resume_identity = identity
+                        progress.model_resume_context = self._exam_scan_context
                         raise ExamModelResponseWait(self._stop_reason) from exc
                     if not letters:
                         self._log(f"答案不在选项 {list(options)} 中", "error")
                         self._stop_reason = "章节测验 LLM 答案与选项不匹配"
                         raise NavigationFailed(self._stop_reason)
                     progress.plans[q.key] = list(letters)
+                    if identity == progress.model_resume_identity:
+                        progress.model_resume_identity = ''
+                        progress.model_resume_context = None
+                        progress.model_wait_count = 0
                     if not self._select_exam_options(q, letters):
                         failures = progress.selection_failures.get(q.key, 0) + 1
                         progress.selection_failures[q.key] = failures
@@ -3130,6 +3229,14 @@ class AutomationWorker(threading.Thread):
 
                 submit = view.exam.submit
                 if submit and stable_scrolls >= 2:
+                    if progress.resume_full_audit:
+                        # 快速等待期间不回扫已答题；真正交卷前完整复核，不能假定屏幕外选择没变。
+                        progress.resume_full_audit = False
+                        progress.model_resume_identity = ''
+                        progress.model_resume_context = None
+                        progress.answered.clear()
+                        self._log('测验提速：模型已给出修正，提交前整卷复核已有计划和正确答案')
+                        raise ExamRoundRestart(view, frame, progress)
                     missing_numbers = progress.missing()
                     if missing_numbers:
                         self._log(
@@ -3205,7 +3312,11 @@ class AutomationWorker(threading.Thread):
                 if (progress.in_retry and progress.review_items and not progress.submission_pending
                         and not isinstance(exc, ExamModelResponseWait)):
                     progress.failure_pending = True
-                raise ExamRecoveryWait(str(exc)) from exc
+                model_retry = isinstance(exc, ExamModelResponseWait)
+                if not model_retry:
+                    progress.model_resume_identity = ''
+                    progress.model_resume_context = None
+                raise ExamRecoveryWait(str(exc), model_retry=model_retry) from exc
             raise
         finally:
             self.exam_active = False
@@ -4585,6 +4696,12 @@ class AutomationWorker(threading.Thread):
 
     def _reset_after_focus_wait(self) -> None:
         self._focus_generation += 1
+        self._exam_scan_context = None
+        progress = getattr(self, '_exam_progress', None)
+        if progress:
+            progress.model_resume_identity = ''
+            progress.model_resume_context = None
+            progress.model_wait_count = 0
         self._force_full = True
         self.time_box = None
         self.time_reading = None

@@ -4,8 +4,9 @@ import re
 import threading
 import unicodedata
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 import cv2
 import numpy as np
@@ -93,10 +94,28 @@ class TextOCR:
             ) from _IMPORT_ERROR
         self.max_width = max(800, int(max_width))
         self._lock = threading.RLock()
+        self._line_cache_state = threading.local()
         self._full = None
         self._line = None
         self.last_diagnostics: dict = {}
         self.check_stop = check_stop
+
+    @contextmanager
+    def line_cache_scope(self) -> Iterator[None]:
+        """同次截图分析内复用完全相同的单行像素，退出后不保留识别结果。"""
+        # 单例被其它线程使用时，不能共享截图分析的缓存生命周期。
+        with self._lock:
+            state = getattr(self, '_line_cache_state', None)
+            if state is None:
+                state = self._line_cache_state = threading.local()
+        if getattr(state, 'cache', None) is not None:
+            yield
+            return
+        state.cache = {}
+        try:
+            yield
+        finally:
+            del state.cache
 
     def _ensure(self) -> None:
         if self._full is not None:
@@ -192,21 +211,30 @@ class TextOCR:
         rows=np.where(ink.sum(axis=1)>=2)[0]
         return int(rows[-1]-rows[0]+1) if len(rows) else line.height
 
-    def full(self, image: np.ndarray) -> list[OcrLine]:
+    def full(self, image: np.ndarray, *, _force_tiles: bool = False) -> list[OcrLine]:
         """原像素重叠分块；坐标始终还原到原图，失败/小字时才增强补读。"""
         self._ensure()
         if image is None or image.size == 0:
             return []
         h, w = image.shape[:2]
-        xs = self._starts(w, self.max_width)
-        ys = self._starts(h, min(self.max_width, 1600))
+        tile_width = self.max_width
+        tile_height = min(self.max_width, 1600)
+        # 2560×1528 等常见窗口只比 2400 宽少量；旧逻辑的两块重叠
+        # 2240px，几乎把整屏识别两遍。短边仍为原图高度，保持检测缩放；
+        # 大图、竖向分块和低矮长条继续走原有重叠分块。
+        if (not _force_tiles and self.max_width < w <= self.max_width + 256
+                and h <= tile_height and w <= h * 4):
+            tile_width = w
+        accelerated = tile_width > self.max_width
+        xs = self._starts(w, tile_width)
+        ys = self._starts(h, tile_height)
         self.last_diagnostics = dict(width=w, height=h, tiles=len(xs)*len(ys), enhanced_tiles=0, enhanced_lines=0)
         lines: list[OcrLine] = []
         for y in ys:
             for x in xs:
                 if getattr(self,'check_stop',None):
                     self.check_stop()
-                tile = image[y:y+min(self.max_width,1600), x:x+self.max_width]
+                tile = image[y:y+tile_height, x:x+tile_width]
                 local = None
                 try:
                     with self._lock:
@@ -237,6 +265,10 @@ class TextOCR:
                         self.last_diagnostics['enhanced_tiles'] += 1
                 except Exception as exc:
                     if local is None:
+                        if accelerated:
+                            fallback = self.full(image, _force_tiles=True)
+                            self.last_diagnostics['single_tile_fallback'] = 'error'
+                            return fallback
                         raise OcrError(f"OCR 分块识别失败 ({x},{y})：{exc}") from exc
                     self.last_diagnostics['enhancement_errors'] = self.last_diagnostics.get('enhancement_errors',0)+1
                 for line in local:
@@ -244,10 +276,16 @@ class TextOCR:
                     if line.poly:
                         line.poly = tuple((px+x, py+y) for px, py in line.poly)
                     lines.append(line)
+        if accelerated and not lines and int(image.max())-int(image.min()) > 16:
+            fallback = self.full(image, _force_tiles=True)
+            self.last_diagnostics['single_tile_fallback'] = 'empty'
+            return fallback
         return self._merge_lines(lines)
 
     def line(self, crop: np.ndarray) -> str:
         """识别一行文本（不跑检测模型，约 30-60ms）。"""
+        if getattr(self, 'check_stop', None):
+            self.check_stop()
         self._ensure()
         if crop is None or crop.size == 0 or crop.shape[0] < 6 or crop.shape[1] < 6:
             return ""
@@ -255,7 +293,24 @@ class TextOCR:
         if h < 36:
             factor = min(3.0, 48.0 / max(1, h))
             crop = cv2.resize(crop, (max(1, int(w * factor)), max(1, int(h * factor))), interpolation=cv2.INTER_CUBIC)
+        cache = getattr(getattr(self, '_line_cache_state', None), 'cache', None)
+        key = (crop.shape, crop.dtype.str, crop.tobytes()) if cache is not None else None
+        if cache is not None and key in cache:
+            diag = getattr(self, 'last_diagnostics', {})
+            diag['line_cache_hits'] = diag.get('line_cache_hits', 0) + 1
+            return cache[key]
+
+        def remember(text: str) -> str:
+            if cache is not None and text:
+                cache[key] = text
+                # 不保留大图或无限累积选项像素；缓存只影响重复推理成本。
+                while len(cache) > 128 or sum(len(k[2]) for k in cache) > 8 * 1024 * 1024:
+                    del cache[next(iter(cache))]
+            return text
+
         def read(candidate: np.ndarray) -> tuple[str, float]:
+            if getattr(self, 'check_stop', None):
+                self.check_stop()
             try:
                 with self._lock:
                     result, _ = self._line(candidate)
@@ -272,11 +327,11 @@ class TextOCR:
                 return "", 0
         best, score = read(crop)
         if score >= .85 or float(crop.std()) < 4:
-            return best
+            return remember(best)
         enhanced = self._enhance(crop)
         diag = getattr(self, 'last_diagnostics', {})
         diag['enhanced_lines'] = diag.get('enhanced_lines', 0) + 1
         candidate, confidence = read(enhanced)
         if candidate and (not best or confidence > score + .08):
             best, score = candidate, confidence
-        return best.strip()
+        return remember(best.strip())
