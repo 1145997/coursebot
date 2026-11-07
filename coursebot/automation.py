@@ -2956,8 +2956,9 @@ class AutomationWorker(threading.Thread):
                         raise NavigationFailed(f'第 {q.number} 题与已盘点题目不匹配，等待重新核验，未改选')
                     excluded = progress.memory.excluded(q) if not self.verify_exam_only else set()
                     confirmed = progress.memory.confirmed(q) if not self.verify_exam_only else []
-                    needs_retry = (progress.in_retry and q.key not in answered and
-                                   (not confirmed or existing != set(confirmed)))
+                    # 长时间等待后当前选择可能变化；旧 answered 不能覆盖本题已判对答案。
+                    needs_retry = ((bool(confirmed) and existing != set(confirmed)) or
+                                   (progress.in_retry and q.key not in answered and not confirmed))
                     if ((fixed_plan and existing == set(planned_letters)) or
                         (existing and not fixed_plan and not existing.intersection(excluded) and not needs_retry and (q.kind == "多选题" or len(existing) == 1))):
                         if answered.get(q.key) != existing:
