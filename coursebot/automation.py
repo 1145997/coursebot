@@ -1202,6 +1202,19 @@ class AutomationWorker(threading.Thread):
             self._video_retry_count = 0
             self._last_video_retry = 0
         self._observe_validation_section(snapshot)
+        progress = self._exam_progress
+        if (snapshot.page_kind == 'unknown' and not snapshot.videos and snapshot.quiz_tab_token
+                and progress and progress.submission_pending
+                and (not progress.scope or progress.scope == snapshot.page_key.split('@')[0])):
+            # 提交后短暂缺失正文不能触发切标签；先查迟到确认/结果，保留原事务。
+            frame = self._grab()
+            view = self._scan(frame, track_time=False)
+            if view.exam.detected:
+                self._handle_exam(view, frame, _progress=progress)
+            else:
+                self._status('waiting_exam', '上次提交结果尚未确认，保留页面等待新结果')
+                self._sleep(0.5)
+            return True
         decision = self._course_controller.decide(snapshot, time.monotonic(), self.settings.auto_resume)
         inventory = f"{snapshot.page_key} {snapshot.inventory_text()}"
         if snapshot.videos and inventory != self._last_inventory_text:
@@ -1227,10 +1240,15 @@ class AutomationWorker(threading.Thread):
             self._log(f"[试运行] {snapshot.inventory_text()}；将执行：{decision.reason}", "dry")
             self._stop_reason = "整页盘点试运行完成（未执行输入）"
             raise StopAutomation()
-        if decision.action in {Action.PLAY, Action.OPEN_VIDEO_TAB, Action.PAUSE_COMPLETED}:
-            if not self._activate_accessible(decision.token, decision.video_key or decision.reason):
+        if decision.action in {Action.PLAY, Action.OPEN_VIDEO_TAB, Action.OPEN_QUIZ_TAB, Action.PAUSE_COMPLETED}:
+            success = self._activate_accessible(decision.token, decision.video_key or decision.reason)
+            if (decision.action is Action.OPEN_QUIZ_TAB
+                    and (success or self._last_accessible_action_attempted)):
+                self._course_controller.acted(decision, time.monotonic())
+            if not success:
                 return True
-            self._course_controller.acted(decision, time.monotonic())
+            if decision.action is not Action.OPEN_QUIZ_TAB:
+                self._course_controller.acted(decision, time.monotonic())
             self._log(decision.reason)
             return True
         if decision.action is Action.LOAD_ERROR:

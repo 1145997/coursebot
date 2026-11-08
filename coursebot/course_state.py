@@ -87,6 +87,7 @@ class Action(Enum):
     WAIT = "wait"
     PLAY = "play"
     OPEN_VIDEO_TAB = "open_video_tab"
+    OPEN_QUIZ_TAB = "open_quiz_tab"
     PAGE_DONE = "page_done"
     LEGACY_PAGE = "legacy_page"
     STOP = "stop"
@@ -149,6 +150,13 @@ class CourseController:
                 return Decision(Action.OPEN_VIDEO_TAB, "进入视频标签后重新盘点", snapshot.video_tab_token)
             if snapshot.page_kind in {"quiz", "intro", "empty", "other"}:
                 return Decision(Action.LEGACY_PAGE, "已确认非视频内容，交给测验/导读流程")
+            if snapshot.quiz_tab_token and not snapshot.popup_quiz:
+                # 案件文字页可有测验标签而无播放器；先核验本节测验，不能猜测正文已完成。
+                if self.tab_clicked_at is not None and now - self.tab_clicked_at < 10:
+                    return Decision(Action.WAIT, "等待本节测验标签加载")
+                if self.tab_attempts >= 2:
+                    return Decision(Action.STOP, "两次操作后测验标签仍未加载，停止重复点击")
+                return Decision(Action.OPEN_QUIZ_TAB, "正文无播放器，先进入本节测验标签核验", snapshot.quiz_tab_token)
             if now - self.page_seen_at > 20:
                 return Decision(Action.STOP, "页面正文未完整加载，未确认任务类型，停止输入")
             return Decision(Action.WAIT, "等待章节正文和播放器加载完整")
@@ -219,7 +227,7 @@ class CourseController:
             p = self.progress[decision.video_key]
             p.clicked_at = now
             p.attempts += 1
-        elif decision.action is Action.OPEN_VIDEO_TAB:
+        elif decision.action in {Action.OPEN_VIDEO_TAB, Action.OPEN_QUIZ_TAB}:
             self.tab_clicked_at = now
             self.tab_attempts += 1
         elif decision.action is Action.PAUSE_COMPLETED:

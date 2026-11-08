@@ -1,4 +1,4 @@
-CourseBot v2.0.0-exp.28  Windows 本地实验版
+CourseBot v2.0.0-exp.29  Windows 本地实验版
 =================================
 
 一、怎么启动
