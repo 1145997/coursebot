@@ -1,5 +1,13 @@
 # 本轮验证记录
 
+## 2026-11-08：exp.29 独立新包完成，桌面工具阻断实页复测
+
+代码5b9cfc307ecb9c2fb318a02a85201dfd1eb33a36；487项回归、compileall和diff检查通过。正文测验标签交接另补提交pending优先核验，以及已发出但结果未知的标签操作同样计入十秒冷却/两次上限，五个worker测试覆盖事务与输入边界。
+
+独立Windows和源码ZIP均通过CRC；Windows包1100项、三OCR模型，AMD64 PE2.0.0.38，BUILD_INFO.local_changes=false，无私人配置或日志。Windows SHA256 37211443E0545D695E4D53F64B23B497DCA256BF1764D224CC8BB6C21C6C4771；源码AA82CB4C195E8FB4278E4BE9D4C7AB8FAAA3BD9129B27CF2FF6CE2AF0B60F35C。封包后才向本地运行目录原样保留exp.28-r2个人配置和真实批改历史，不复制旧完成凭证。
+
+重新枚举确认旧客户端已关闭；只读核对Edge时，Computer Use以无法可靠识别当前浏览器URL为由结束本轮桌面操作，此后未发送任何桌面输入，也未使用其他UI技术绕过。exp.29尚未GUI启动、无新run、五实际任务0/5；当前正文未能重新确认，上一版1/5仅保留历史。最新本地凭证和five_section_trial.json记为blocked_computer_use_url；定时监控保持不存在，不push/tag/公开发布。
+
 ## 2026-11-07 22:15：exp.28多选枚举通过，exp.29修复案件正文交接
 
 exp.28首次构建期间检测到两个文件变化，BUILD_INFO.local_changes=true，归档保留但未启动。核对补充的零宽文本校验并提交5a30a31后，独立r2干净构建通过：ZIP1100项/三OCR模型/CRC、AMD64 PE2.0.0.37与无私人配置日志。Windows SHA256 B5ACE6FAF55D272AE8F8AF4B878D8D6AEBE5B3E85548D0BC13DCC5BDDB1062C0，源码E555836BD1652CEB803DB6329B12D225018E5E3FD55EDA609FD08708EAE3C41D。
