@@ -117,6 +117,9 @@ class ExamProgress:
     model_resume_context: tuple | None = None
     model_wait_count: int = 0
     resume_full_audit: bool = False
+    recovery_answered: set[str] = field(default_factory=set)
+    recovery_feedback: set[tuple] = field(default_factory=set)
+    recovery_attempts: int = 0
 
     def missing(self) -> list[str]:
         last = self.total or max((int(n) for n in self.seen if n.isdigit()), default=0)
@@ -1950,7 +1953,8 @@ class AutomationWorker(threading.Thread):
             return view
         if snapshot.quiz_question_controls:
             recovered = apply_native_exam_controls(frame.image, view, snapshot.quiz_question_controls,
-                                       frame.left, frame.top, self.ocr.line if self.ocr else None)
+                                       frame.left, frame.top, self.ocr.line if self.ocr else None,
+                                       short_label_reader=getattr(self.ocr, 'short_label', None))
             recovery_key = (snapshot.page_key.split('@')[0],tuple(recovered))
             if recovered and recovery_key != getattr(self,'_last_exam_cv_recovery',None):
                 self._last_exam_cv_recovery = recovery_key
@@ -3375,6 +3379,24 @@ class AutomationWorker(threading.Thread):
                 if not model_retry:
                     progress.model_resume_identity = ''
                     progress.model_resume_context = None
+                    if not progress.submission_pending:
+                        # 外层恢复会重新进入本函数，局部补扫深度不是跨调用的退出条件。
+                        # 只有新增已答/真实批改才算推进；换警告文字、前台重置或滚屏不续命。
+                        answered_evidence = set(progress.answered)
+                        feedback_evidence = {(n, tuple(sorted(a)), verdict)
+                            for n, (a, verdict) in progress.review_feedback.items()}
+                        if (answered_evidence - progress.recovery_answered
+                                or feedback_evidence - progress.recovery_feedback):
+                            progress.recovery_attempts = 0
+                        progress.recovery_answered.update(answered_evidence)
+                        progress.recovery_feedback.update(feedback_evidence)
+                        progress.recovery_attempts += 1
+                        self._log(f'测验无进展恢复 {progress.recovery_attempts}/2：{exc}', 'warning')
+                        if progress.recovery_attempts >= 2:
+                            self._save_debug(frame, view, 'exam_recovery_stalled')
+                            self._stop_reason = ('同一测验进度连续两次恢复失败，'
+                                f'已停止自动滚动并保留选择；原因：{exc}')
+                            raise NavigationFailed(self._stop_reason) from exc
                 raise ExamRecoveryWait(str(exc), model_retry=model_retry) from exc
             raise
         finally:

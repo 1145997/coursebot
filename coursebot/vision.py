@@ -941,7 +941,8 @@ def _build_exam_questions(
 
 def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
                                left: int = 0, top: int = 0,
-                               line_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
+                               line_reader: Callable[[np.ndarray], str] | None = None,
+                               short_label_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
     """原生控件只提供选项边界和状态；题干/选项文字仍读实际渲染图像。"""
     by_number = {group['number']: group for group in groups}
     recovered = []
@@ -1010,6 +1011,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             q.complete = False
             continue
         options = []
+        used_short_label = False
         visible_end = option_area[3] if option_area and q.kind=='多选题' else box[3] if box else None
         all_visible = not fallback or (box is not None and visible_end is not None
             and 0<=box[1]-top<visible_end-top<=view.height)
@@ -1039,6 +1041,12 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             if not text:
                 text = _read_band_text(image,q,max(0,int(cy-radius)),min(view.height,int(cy+radius)),
                                        line_reader,view.lines,left_edge=int(c-left+3))
+            if not text and q.kind == '判断题' and short_label_reader is not None:
+                label_left = max(0, int(c-left+3))
+                label_right = min(view.width, int(x1), int(view.width*.72))
+                if label_left < label_right:
+                    text = short_label_reader(image[int(y0):int(y1), label_left:label_right])
+                    used_short_label |= bool(text)
             text = _clean_option_text(text)
             selected = row.get('selected')
             if q.kind == '多选题' and selected is not True:
@@ -1052,6 +1060,8 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                 selected=selected,control_center=(cx,cy),control_radius=radius))
         q.options = options
         q.complete = all_visible and len(options)==len(choices) and all(option.text for option in options)
+        if used_short_label and (len(options) != 2 or len({option.text for option in options}) != 2):
+            q.complete = False
         if fallback and q.complete:
             recovered.append(q.number)
     return recovered

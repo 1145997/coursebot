@@ -282,6 +282,58 @@ class TextOCR:
             return fallback
         return self._merge_lines(lines)
 
+    def short_label(self, crop: np.ndarray) -> str:
+        """仅补读完整原生选项 ROI 内的单字；不按选项字母推断标签。"""
+        if getattr(self, 'check_stop', None):
+            self.check_stop()
+        if (crop is None or crop.size == 0 or crop.dtype != np.uint8
+                or crop.ndim not in (2, 3) or min(crop.shape[:2]) < 12):
+            return ''
+        if crop.ndim == 3 and crop.shape[2] != 3:
+            return ''
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        border = np.concatenate((gray[0], gray[-1], gray[:, 0], gray[:, -1]))
+        background = float(np.median(border))
+        ink = gray < min(200, background - 25) if background >= 128 else gray > max(55, background + 25)
+        ys, xs = np.where(ink)
+        if not len(xs):
+            return ''
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        # 缺笔、越界、两字以上或其它控件污染的 ROI 不降低门槛补读。
+        if (x0 < 2 or y0 < 2 or x1 >= gray.shape[1] - 2 or y1 >= gray.shape[0] - 2
+                or min(x1 - x0 + 1, y1 - y0 + 1) < 8
+                or not .4 <= (x1 - x0 + 1) / (y1 - y0 + 1) <= 1.7
+                or not .08 <= float(ink[y0:y1+1, x0:x1+1].mean()) <= .8):
+            return ''
+        patch = crop[max(0, y0-5):y1+6, max(0, x0-8):x1+9]
+        if patch.ndim == 2:
+            patch = cv2.cvtColor(patch, cv2.COLOR_GRAY2BGR)
+        if patch.shape[0] < 36:
+            factor = min(3.0, 48.0 / patch.shape[0])
+            patch = cv2.resize(patch, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
+        self._ensure()
+
+        def read(candidate: np.ndarray) -> str:
+            if getattr(self, 'check_stop', None):
+                self.check_stop()
+            try:
+                with self._lock:
+                    result, _ = self._line(candidate)
+                if not result or len(result) != 1 or len(result[0]) < 3:
+                    return ''
+                text, score = normalize_text(str(result[0][1])), float(result[0][2])
+                # 当前 RapidOCR 解码以 mean(conf_list + [0]) 计分，单字上限
+                # 约为 .5；.45 对应逐字约 .9，且仍须原图/增强双读一致。
+                return text if text in {'对', '错'} and .45 <= score <= 1 else ''
+            except Exception:
+                return ''
+
+        original = read(patch)
+        if not original:
+            return ''
+        enhanced = read(self._enhance(patch))
+        return original if original == enhanced else ''
+
     def line(self, crop: np.ndarray) -> str:
         """识别一行文本（不跑检测模型，约 30-60ms）。"""
         if getattr(self, 'check_stop', None):
