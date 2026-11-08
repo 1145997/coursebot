@@ -2816,7 +2816,7 @@ class AutomationWorker(threading.Thread):
             diagnostic = dict(step=step, questions=[dict(number=q.number, kind=q.kind, complete=q.complete,
                 text=q.text, options=[(o.letter, o.text) for o in q.options]) for q in view.exam.questions],
                 feedback=[dict(number=f.question.number, answer=f.answer, verdict=f.verdict,
-                    eligible=bool(question_identity(f.question)), evidence=f.evidence) for f in view.exam.feedback])
+                    eligible=self._exam_feedback_eligible(f), evidence=f.evidence) for f in view.exam.feedback])
             diagnostics.append(diagnostic)
             self._save_debug(frame, view, f'exam_review_{progress.retry_attempts}_{step:02}')
             for feedback in view.exam.feedback:
@@ -2826,14 +2826,11 @@ class AutomationWorker(threading.Thread):
                 observed.add(signature)
                 self._log(f"批改第 {feedback.question.number} 题：提交 {','.join(feedback.answer) or '?'}；"
                     f"{feedback.verdict}；题面{'完整' if question_identity(feedback.question) else '不完整，暂不记忆'}")
-                eligible = (question_identity(feedback.question) and feedback.answer and
-                    set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
-                    (feedback.question.kind not in SINGLE_KINDS or len(feedback.answer) == 1) and
-                    feedback.verdict in {'correct','wrong','partial'})
+                eligible = self._exam_feedback_eligible(feedback)
                 if eligible:
-                    previous = progress.review_items.get(feedback.question.number)
-                    if previous and (question_identity(previous.question) != question_identity(feedback.question)
-                        or tuple(previous.answer) != tuple(feedback.answer) or previous.verdict != feedback.verdict):
+                    prior_feedback = progress.review_items.get(feedback.question.number)
+                    if prior_feedback and (question_identity(prior_feedback.question) != question_identity(feedback.question)
+                        or tuple(prior_feedback.answer) != tuple(feedback.answer) or prior_feedback.verdict != feedback.verdict):
                         raise NavigationFailed(f'第 {feedback.question.number} 题同次盘点的批改发生变化，等待稳定后重新核验')
                 try:
                     excluded = progress.memory.observe(feedback)
@@ -2874,6 +2871,13 @@ class AutomationWorker(threading.Thread):
             raise NavigationFailed(f"批改仍未读齐（缺第 {','.join(missing) or '?'} 题），保留已读记录；未开始下一轮作答")
         self._log(f"整页批改已核验 {len(graded)}/{last} 题，已保存本轮排除与正确选择")
         return frame, view, saw_review
+
+    @staticmethod
+    def _exam_feedback_eligible(feedback) -> bool:
+        return bool(question_identity(feedback.question) and feedback.answer and
+            set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
+            (feedback.question.kind not in SINGLE_KINDS or len(feedback.answer) == 1) and
+            feedback.verdict in {'correct', 'wrong', 'partial'})
 
     def _handle_exam(
         self, view: PageView, frame: Frame, _rescan_depth: int = 0,

@@ -1150,6 +1150,78 @@ def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int) -
     return 'unknown',''
 
 
+def _judgment_label(text: str) -> str | None:
+    """仅完整、明确的判断标签可同义归一；不从句子中截取“对/错”。"""
+    text = normalize_text(text).casefold().replace('\ufe0f', '').strip()
+    pairs = {'(': ')', '[': ']', '【': '】', '“': '”', '"': '"', "'": "'"}
+    while len(text) >= 2 and text[0] in pairs and text[-1] == pairs[text[0]]:
+        text = text[1:-1].strip()
+    if text in {'对', '正确', '是', '真', 'true', '√', '✓', '✔', '✅'}:
+        return 'true'
+    if text in {'错', '错误', '否', '假', 'false', '×', '✕', '✖', '✗', '✘', '❌'}:
+        return 'false'
+    return None
+
+
+def _judgment_submitted_letters(question: ExamQuestion, value: str) -> list[str]:
+    """显示值须唯一对应本题实际选项；字母与标签同时出现时必须一致。"""
+    if not question.complete or len(question.options) != 2:
+        return []
+    value = normalize_text(value)
+    letters = {option.letter for option in question.options}
+    if (len(letters) != 2 or any(not re.fullmatch(r'[A-H]', option.letter)
+            or not normalize_text(option.text) for option in question.options)):
+        return []
+    # 纯字母本身是明确的已提交值，兼容无需真假标签语义的既有批改格式。
+    if re.fullmatch(r'[A-H]', value, re.I):
+        return [value.upper()] if value.upper() in letters else []
+    labels = {}
+    for option in question.options:
+        label = _judgment_label(option.text)
+        if label is None or label in labels:
+            return []
+        labels[label] = option.letter
+    if set(labels) != {'true', 'false'}:
+        return []
+    candidates = set()
+    label = _judgment_label(value)
+    if label is not None:
+        candidates.add(labels[label])
+    explicit = re.fullmatch(r'([A-H])\s*(?:[.．、:：]\s*)?(.+)', value, re.I)
+    if explicit and explicit.group(1).upper() in letters:
+        label = _judgment_label(explicit.group(2))
+        if label is None or labels[label] != explicit.group(1).upper():
+            return []
+        candidates.add(labels[label])
+    return sorted(candidates) if len(candidates) == 1 else []
+
+
+def _judgment_review_value(anchor: OcrLine, lines: list[OcrLine], width: int) -> str:
+    match = re.search(r'我的答案\s*[:：]?\s*(.*)', normalize_text(anchor.text))
+    if not match:
+        return ''
+    next_field = r'(?:正确答案|参考答案|答案解析|批改结果|得分|解析)\s*[:：]?'
+    parts = re.split(next_field, match.group(1), maxsplit=1)
+    value = parts[0]
+    if len(parts) > 1:
+        return value.strip()
+    # 只拼紧邻答案字段的同基线小块；远处批改勾叉不能充当已提交标签。
+    cursor = anchor.x1
+    following = sorted((line for line in lines if line is not anchor
+        and line.x0 >= anchor.x1 - 2 and line.x1 < width * .6
+        and abs(line.cy-anchor.cy) < max(12, anchor.height*.6)), key=lambda line: line.x0)
+    for line in following:
+        if line.x0-cursor > max(32, anchor.height*2) or line.x1-anchor.x1 > max(96, anchor.height*6):
+            break
+        text = normalize_text(line.text)
+        parts = re.split(next_field, text, maxsplit=1)
+        value += ' ' + parts[0]
+        if len(parts) > 1:
+            break
+        cursor = line.x1
+    return value.strip()
+
+
 def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[ExamQuestion], width: int) -> list[ExamFeedback]:
     feedback=[]
     for anchor in lines:
@@ -1158,6 +1230,11 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
             continue
         question=next((q for q in reversed(questions) if q.start.y0<anchor.y0),None)
         if question is None:
+            continue
+        if question.kind == '判断题':
+            letters = _judgment_submitted_letters(question, _judgment_review_value(anchor, lines, width))
+            verdict,evidence=_answer_feedback_mark(image,anchor,int(width*.72))
+            feedback.append(ExamFeedback(question,letters,verdict,evidence))
             continue
         match=re.search(r'我的答案\s*[:：]?\s*([A-H](?:[\s,，、]*[A-H])*)',text,re.I)
         if not match:
