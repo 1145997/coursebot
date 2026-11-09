@@ -1609,6 +1609,30 @@ def _popup_marker(lines: list[OcrLine], width: int, submit: OcrLine | None) -> O
     return max(markers, key=lambda line: line.y0) if markers else None
 
 
+def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> OcrLine | None:
+    """结果短按钮须邻近正文中的明确判对/错，不从讲义参考答案推断弹层。"""
+    def in_body(line):
+        return 0 <= line.x0 < line.x1 <= width*.72 and height*.08 <= line.y0 < line.y1 <= height*.97
+
+    if any(in_body(line) and compact_text(line.text) in
+            {'提交答案', '提交试卷', '确认提交', '保存并提交', '提交', '交卷'} for line in lines):
+        return None
+    feedback = [line for line in lines if in_body(line) and len(compact_text(line.text)) <= 32
+        and re.fullmatch(r'(?:恭喜[你您]?[,，!！]?)?(?:回答正确|答案正确|答对了|回答错误|答案错误|答错了|不正确)[!！。.,，:：√✓×]*',
+                         compact_text(line.text))]
+    buttons = [line for line in lines if in_body(line) and compact_text(line.text) in
+        {'下一题', '继续答题', '继续', '关闭', '完成', '确定'}]
+    matched = []
+    for button in buttons:
+        for result in feedback:
+            gap = max(result.x0-button.x1, button.x0-result.x1, 0)
+            if (result.cy-max(result.height, button.height)*.6 <= button.cy
+                    and button.cy-result.cy <= height*.28 and gap <= width*.18):
+                matched.append(button)
+                break
+    return matched[0] if len(matched) == 1 else None
+
+
 def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
     compact_all = "\n".join(compact_text(l.text) for l in lines)
     has_marker = any(
@@ -1644,7 +1668,7 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
 
     # 结果弹窗：提交后出现对错提示和“下一题/关闭”
     if feedback_lines and not submit:
-        nb = find_button(lines, ["下一题", "继续答题", "继续", "关闭", "完成", "确定"], exact=False)
+        nb = find_popup_result_button(lines, width, height)
         if nb:
             return QuizView(
                 detected=True,
@@ -1819,8 +1843,11 @@ def analyze_page(
             compact_text(option.text) not in {"对", "错", "正确", "错误", "是", "否"} or
             (view.quiz.submit and option.line.height > view.quiz.submit.height * 1.8)
             for option in view.quiz.options)
+        letters = {option.letter for option in view.quiz.options}
+        choice_gap = (view.quiz.kind != "判断题" and len(letters) >= 2 and
+                      letters != {chr(65+i) for i in range(len(letters))})
         if (popup_reader and marker and view.quiz.submit and
-                (len(view.quiz.options) < 2 or suspect_judgment or (view.quiz.kind == "判断题" and
+                (len(view.quiz.options) < 2 or choice_gap or suspect_judgment or (view.quiz.kind == "判断题" and
                  {option.letter for option in view.quiz.options} != {"A", "B"}))):
             # 全屏 OCR 可能把 A 与讲义背景合并；窄列重扫保留窗口坐标。
             x0 = max(0, marker.x0 - max(18, marker.height))
@@ -1828,6 +1855,14 @@ def analyze_page(
             y0, y1 = marker.y1, view.quiz.submit.y0 - 5
             if y1 > y0 and x1 > x0:
                 focused = popup_reader(image[y0:y1, x0:x1])
+                if choice_gap:
+                    # 补缺项须在局部实际读到完整的字母+正文。窄列边缘的
+                    # 截断文本和单独字母不能借用相邻项，也不覆盖原有全文。
+                    focused = [line for line in focused
+                        if 1 < line.x0 < line.x1 < x1-x0-1 and 1 < line.y0 < line.y1 < y1-y0-1
+                        and (match := (OPTION_RE.match(normalize_text(line.text)) or
+                                       OPTION_SPACE_RE.match(normalize_text(line.text))))
+                        and match.group(1).upper() not in letters]
                 rebased = [OcrLine(line.text, line.score, line.x0 + x0, line.y0 + y0,
                                   line.x1 + x0, line.y1 + y0) for line in focused if
                            (OPTION_RE.match(normalize_text(line.text)) or

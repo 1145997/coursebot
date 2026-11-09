@@ -54,7 +54,7 @@ class Settings:
     auto_resume: bool = True
     auto_quiz: bool = True
     auto_next: bool = True
-    max_sections: int = 50
+    max_sections: int = 50  # 0 不设小节数上限，仍须核验真实任务完成再切节。
     start_countdown: int = 3
     nav_wait_seconds: float = 1.5
     max_nav_attempts: int = 3

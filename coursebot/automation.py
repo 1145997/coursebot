@@ -37,6 +37,7 @@ from .vision import (
     compact_text,
     find_button,
     find_next_button,
+    find_popup_result_button,
     find_quiz_tab,
     ocr_debug_text,
     parse_time_text,
@@ -1552,6 +1553,12 @@ class AutomationWorker(threading.Thread):
                     data=dict(target=limit,completed=self._validation_completed,
                         unfinished_observed=sorted(self._validation_started),
                         run_log=self.log_file.name if self.log_file else None)
+                    # 先保留本run原始凭证，后续run更新latest不得覆盖这轮结果。
+                    if self.log_file:
+                        archive = LOG_DIR / f'continuous_validation_{self.log_file.stem}.json'
+                        archived_temporary = archive.with_suffix('.tmp')
+                        archived_temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+                        archived_temporary.replace(archive)
                     temporary=LOG_DIR/'continuous_validation.tmp'
                     temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
                     temporary.replace(LOG_DIR/'continuous_validation.json')
@@ -1573,7 +1580,7 @@ class AutomationWorker(threading.Thread):
         if self.settings.dry_run:
             self._stop_reason = "试运行不切换橙色目录"
             raise StopAutomation()
-        if self.sections_finished >= self.settings.max_sections:
+        if self.settings.max_sections > 0 and self.sections_finished >= self.settings.max_sections:
             self._stop_reason = "已达到最多连续学习章节数"
             raise StopAutomation()
         chapter_id = snapshot.page_key.split(":")[-1].split("@")[0]
@@ -1707,7 +1714,8 @@ class AutomationWorker(threading.Thread):
     def _navigate_footer(self, snapshot: CourseSnapshot) -> bool:
         snapshot = self._verified_document_snapshot(snapshot)
         self._record_validation_completion(snapshot)
-        if not self.settings.auto_next or self.sections_finished >= self.settings.max_sections:
+        if not self.settings.auto_next or (self.settings.max_sections > 0 and
+                self.sections_finished >= self.settings.max_sections):
             self._stop_reason = '自动下一节已关闭或已达到连续学习上限'
             raise StopAutomation()
         block = snapshot.navigation_block(self._chapter_quiz_done)
@@ -3939,11 +3947,7 @@ class AutomationWorker(threading.Thread):
                 return None
             if quiz.options and quiz.signature != old_signature:
                 return quiz
-            button = quiz.next_button or find_button(
-                view.lines,
-                ["下一题", "继续答题", "继续", "关闭", "完成", "确定"],
-                exact=False,
-            )
+            button = find_popup_result_button(view.lines, view.width, view.height)
             if button:
                 self._click_line(button, f"弹题继续（{button.text}）")
                 self._sleep(1.2)
@@ -4532,13 +4536,9 @@ class AutomationWorker(threading.Thread):
     def _click_quiz_continue(self, quiz: QuizView | None) -> None:
         if not quiz:
             return
-        line = quiz.next_button
-        if not line:
-            line = find_button(
-                self.view.lines if self.view else [],
-                ["下一题", "继续答题", "继续", "关闭", "完成", "确定"],
-                exact=False,
-            )
+        if self.view is None:
+            return
+        line = find_popup_result_button(self.view.lines, self.view.width, self.view.height)
         if line:
             self._click_line(line, f"继续（{line.text}）")
 
