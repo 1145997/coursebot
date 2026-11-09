@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
 import math
 
-from .course_state import CourseSnapshot, CourseVideo, PendingChapter
+from .course_state import CourseSnapshot, CourseVideo, CourseDocument, DocumentPage, PendingChapter
 from .vision import parse_time_text
 
 
@@ -137,7 +137,8 @@ def footer_candidates(root: AccessibleNode) -> list[AccessibleNode]:
         parsed = urlparse(node.value or node.name) if node.kind == 'DocumentControl' else None
         blocked = (blocked or is_player(node) or node.automation_id.startswith("cur") or
                    node.automation_id in {"coursetree","chapterList","prev_tab"} or
-                   bool(parsed and any(part in parsed.path for part in ('/work/','/quiz/','/exam/'))))
+                   bool(parsed and any(part in parsed.path for part in
+                        ('/work/','/quiz/','/exam/','/ananas/modules/pdf/'))))
         if blocked:
             return
         label = re.sub(r"\s+", "", node.label)
@@ -151,6 +152,81 @@ def footer_candidates(root: AccessibleNode) -> list[AccessibleNode]:
     visit(root)
     # 多个不同入口时不能猜；由诊断报告候选，正文滚动后再复核。
     return result
+
+
+def _document_bounds(value) -> tuple[float, float, float, float] | None:
+    if (not isinstance(value, (tuple, list)) or len(value) != 4
+            or any(not isinstance(n, (int, float)) or isinstance(n, bool) or not math.isfinite(n) for n in value)):
+        return None
+    result = tuple(float(n) for n in value)
+    return result if result[2] > result[0] and result[3] > result[1] else None
+
+
+def _document_path(node: AccessibleNode) -> str:
+    return urlparse(node.value or node.name).path if node.kind == 'DocumentControl' else ''
+
+
+def _document_inventory(main: AccessibleNode, page_key: str, complete: bool) -> list[CourseDocument]:
+    """只接受正文附件中的 PDF 阅读器；异常结构保留文档身份，禁止退回图片导览。"""
+    if main.automation_id != 'mainid':
+        return []
+    documents = []
+    seen = set()
+    for card in (node for node in main.walk() if node.automation_id == 'pageDiv'):
+        modules = [node for node in card.walk() if _document_path(node).startswith('/ananas/modules/pdf/')]
+        for module in modules:
+            if id(module) in seen:
+                continue
+            seen.add(id(module))
+            problems = []
+            containers = [node for node in module.walk() if node.automation_id == 'docContainer']
+            pans = [node for node in containers[0].walk() if node.automation_id == 'panView'] if len(containers) == 1 else []
+            readers = [node for node in pans[0].walk() if node is not pans[0]
+                       and _document_path(node) and not _document_path(node).startswith('/ananas/modules/pdf/')] if len(pans) == 1 else []
+            reader = readers[0] if len(readers) == 1 else None
+            viewport = _document_bounds(reader.bounds) if reader else None
+            if reader is None or viewport is None or not reader.token:
+                problems.append('文档内层阅读视口未完整确认')
+            page_nodes = [node for node in reader.walk() if node.automation_id.startswith('anchor')] if reader else []
+            pages = []
+            for node in page_nodes:
+                match = re.fullmatch(r'anchor([1-9]\d*)', node.automation_id)
+                bounds = _document_bounds(node.bounds)
+                if match is None or bounds is None:
+                    problems.append('文档页号或页面边界无效')
+                    continue
+                has_image = any((child.role == 'img' or child.kind == 'ImageControl')
+                    and _document_bounds(child.bounds) is not None for child in node.walk() if child is not node)
+                pages.append(DocumentPage(int(match.group(1)), bounds, has_image))
+            pages.sort(key=lambda page: page.number)
+            if not pages or [page.number for page in pages] != list(range(1, len(pages)+1)):
+                problems.append('文档页面尚未形成从1开始的连续页号')
+            if not complete:
+                problems.append('文档所在整页清单不完整')
+            # 只读取唯一资源附件外壳上的任务标记，不读取 PDF 正文同名文字。
+            attachment = next((child for child in card.children if any(node is module for node in child.walk())), card)
+            owned_modules = [node for node in attachment.walk()
+                             if _document_path(node).startswith('/ananas/modules/') or is_player(node)]
+            statuses = []
+            if len(owned_modules) == 1:
+                def collect_markers(node):
+                    if node is module:
+                        return
+                    if is_task_marker(node):
+                        statuses.append(task_status(node))
+                    for child in node.children:
+                        collect_markers(child)
+                collect_markers(attachment)
+            status = statuses[0] if statuses and len(set(statuses)) == 1 else None
+            if True in statuses and False in statuses:
+                problems.append('文档附件任务状态缺失或冲突')
+            resource_path = _document_path(reader) if reader else _document_path(module)
+            order = len(documents) + 1
+            documents.append(CourseDocument(key=f'{page_key}:document:{order}:{resource_path}', order=order,
+                viewport_token=reader.token if reader else '', viewport_bounds=viewport,
+                viewport_offscreen=reader.offscreen if reader else None, pages=tuple(pages),
+                completed=status if complete else None, problem='；'.join(dict.fromkeys(problems))))
+    return documents
 
 
 def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str = "") -> CourseSnapshot:
@@ -293,6 +369,7 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             if title:
                 snapshot.diagnostics['page_title'] = title[:200]
     snapshot.body_token = main.token if main is not root else root.token
+    snapshot.documents = _document_inventory(main, snapshot.page_key, snapshot.complete)
     navigation = footer_candidates(root)
     snapshot.diagnostics["footer_candidates"] = [dict(label=n.label,token=n.token,bounds=n.bounds,
             offscreen=n.offscreen,enabled=n.enabled) for n in navigation]
@@ -303,6 +380,8 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
     text = " ".join(node.label for node in main_nodes)
     if snapshot.videos:
         snapshot.page_kind = "video"
+    elif snapshot.documents:
+        snapshot.page_kind = 'document'
     elif any(cue in text for cue in ("暂无内容", "暂无课程内容", "暂无学习内容", "暂无资源")):
         snapshot.page_kind = "empty"
     elif any(cue in text for cue in ("本章学习目标", "通过本章", "你需要掌握")):
@@ -400,6 +479,7 @@ class BrowserAccessibility:
         self._native = None
         self._ancestors = {}
         self._offscreen = {}
+        self._document_tokens: set[str] = set()
         self.last_action = ""
         self.last_tree: AccessibleNode | None = None
 
@@ -407,6 +487,7 @@ class BrowserAccessibility:
         self._controls.clear()
         self._ancestors.clear()
         self._offscreen.clear()
+        self._document_tokens.clear()
         self._native = None
         if self._initializer:
             self._initializer.Uninitialize()
@@ -431,6 +512,7 @@ class BrowserAccessibility:
         self._controls.clear()
         self._ancestors.clear()
         self._offscreen.clear()
+        self._document_tokens.clear()
         self.last_tree = None
         client = self._native
         request = client.CreateCacheRequest()
@@ -513,6 +595,8 @@ class BrowserAccessibility:
                                     "浏览器文档树读取被截断" if truncated else "")
         diagnostics.update(result.diagnostics)
         result.diagnostics = diagnostics
+        self._document_tokens = {document.viewport_token for document in result.documents
+            if result.complete and document.viewport_token and document.viewport_bounds and not document.problem}
         tab_candidates = []
         def inspect_tabs(node, parents=()):
             if re.fullmatch(r"\d*\s*(?:视频|学习视频|章节测验|学习测验)", node.label):
@@ -539,6 +623,7 @@ class BrowserAccessibility:
             self._controls.clear()
             self._ancestors.clear()
             self._offscreen.clear()
+            self._document_tokens.clear()
             self.last_tree = None
             started = time.monotonic()
             count = 0
@@ -608,6 +693,8 @@ class BrowserAccessibility:
             self.last_tree = tree
             result = snapshot_from_tree(tree, not truncated,
                                         "浏览器可访问性树读取不完整，请重试扫描" if truncated else "")
+            self._document_tokens = {document.viewport_token for document in result.documents
+                if result.complete and document.viewport_token and document.viewport_bounds and not document.problem}
             if not result.complete or not result.page_key:
                 self._controls.clear()
             return result
@@ -635,6 +722,31 @@ class BrowserAccessibility:
             raise AccessibilityActionError('滚动页尾目标时控件变化，需重新读取') from exc
         finally:
             self._controls.clear()  # 显露后必须读取新一代控件，不能直接激活旧令牌。
+
+    def scroll_document_to_end(self, token: str) -> bool:
+        """仅操作本代已确认的内层文档自身，绝不退回正文或祖先滚动。"""
+        self.last_action_attempted = False
+        if (token not in self._document_tokens or token not in self._controls
+                or not token.startswith(f'{self._generation}:')):
+            raise AccessibilityActionError('文档目标未确认或已过期，需重新读取')
+        try:
+            pattern_id = getattr(self._auto.PatternId, 'ScrollPattern', None)
+            control = self._controls[token]
+            pattern = control.GetPattern(pattern_id) if pattern_id is not None else None
+            if not pattern or not pattern.VerticallyScrollable:
+                return False
+            self.last_action_attempted = True
+            if not pattern.SetScrollPercent(-1, 100, waitTime=.1):
+                raise AccessibilityActionError('已请求内层文档滚动但未确认，先重新读取，未补发滚动')
+            self.last_action = 'UIA 内层文档滚动到末页'
+            return True
+        except Exception as exc:
+            if isinstance(exc, AccessibilityActionError):
+                raise
+            raise AccessibilityActionError('内层文档滚动控件已变化，需重新读取') from exc
+        finally:
+            self._controls.clear()
+            self._document_tokens.clear()
 
     def scroll_body_to_end(self, token: str) -> bool:
         """仅在正文及其祖先中寻找滚动容器；不遍历右侧目录的滚动条。"""

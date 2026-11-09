@@ -25,6 +25,25 @@ class CourseVideo:
 
 
 @dataclass(frozen=True)
+class DocumentPage:
+    number: int
+    bounds: tuple[float, float, float, float]
+    has_image: bool = True
+
+
+@dataclass(frozen=True)
+class CourseDocument:
+    key: str
+    order: int
+    viewport_token: str = ''
+    viewport_bounds: tuple[float, float, float, float] | None = None
+    viewport_offscreen: bool | None = None
+    pages: tuple[DocumentPage, ...] = ()
+    completed: bool | None = None
+    problem: str = ''
+
+
+@dataclass(frozen=True)
 class PendingChapter:
     key: str
     title: str
@@ -56,6 +75,7 @@ class CourseSnapshot:
     quiz_submit_offscreen: bool | None = None
     quiz_submit_enabled: bool | None = None
     quiz_question_controls: list[dict] = field(default_factory=list)
+    documents: list[CourseDocument] = field(default_factory=list)
 
     def navigation_block(self, quiz_done: bool = False) -> str:
         """只检查能否离开当前节；看到页尾按钮不等于任务已完成。"""
@@ -65,12 +85,20 @@ class CourseSnapshot:
             return "当前视频弹题尚未完成"
         if any(not video.finished for video in self.videos):
             return "本节仍有未完成或状态未知的视频"
+        for document in self.documents:
+            if document.completed is True:
+                continue
+            if document.problem:
+                return document.problem
+            if document.completed is not True:
+                return "本节仍有未完成或状态未知的文档任务"
         chapter = self.page_key.split(":")[-1].split("@")[0]
         if any(row.key == f"cur{chapter}" for row in self.pending):
             return "本节目录仍有待办，等待完成状态回写"
         if (self.quiz_tab_token or self.page_kind == "quiz") and not (quiz_done or self.quiz_completed is True):
             return "本节测验尚未核验完成"
-        if not self.videos and not quiz_done and self.page_kind not in {"intro", "empty"}:
+        if (not self.videos and not quiz_done and self.page_kind not in {"intro", "empty"}
+                and not (self.page_kind == 'document' and self.documents)):
             return "尚未确认本节任务完成"
         return ""
 
@@ -135,8 +163,10 @@ class CourseController:
             self.tab_attempts = 0
             self.pause_requests.clear()
             self.unknown_since.clear()
+        if snapshot.documents and (not snapshot.videos or all(video.finished for video in snapshot.videos)):
+            return Decision(Action.LEGACY_PAGE, "处理当前文档阅读内容，完成仍须平台任务状态核验")
         if not snapshot.videos:
-            if snapshot.page_kind in {"quiz", "empty"}:
+            if snapshot.page_kind in {"quiz", "empty", "document"}:
                 return Decision(Action.LEGACY_PAGE, "处理当前测验或空内容页")
             if snapshot.video_tab_token:
                 if snapshot.video_tab_selected:

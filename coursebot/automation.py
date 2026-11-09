@@ -126,6 +126,17 @@ class ExamProgress:
         return [str(n) for n in range(1, last + 1) if str(n) not in self.answered]
 
 
+@dataclass
+class DocumentProgress:
+    first_seen: float
+    scroll_attempts: int = 0
+    reveal_attempts: int = 0
+    unchanged: int = 0
+    last_position: tuple | None = None
+    page_signature: tuple | None = None
+    end_reached: bool = False
+
+
 class AutomationWorker(threading.Thread):
     def __init__(
         self,
@@ -173,6 +184,8 @@ class AutomationWorker(threading.Thread):
         self.quiz_active = False
         self.exam_active = False
         self._exam_progress: ExamProgress | None = None
+        self._document_progress: dict[str, DocumentProgress] = {}
+        self._document_writeback_at: dict[str, float] = {}
         self._chapter_quiz_done = False
         self._validation_started: set[str] = set()
         self._validation_completed: list[dict] = []
@@ -1205,6 +1218,9 @@ class AutomationWorker(threading.Thread):
             self._video_retry_count = 0
             self._last_video_retry = 0
         self._observe_validation_section(snapshot)
+        if (snapshot.documents and not snapshot.popup_quiz
+                and all(video.finished for video in snapshot.videos)):
+            return self._handle_accessible_document(snapshot)
         progress = self._exam_progress
         if (snapshot.page_kind == 'unknown' and not snapshot.videos and snapshot.quiz_tab_token
                 and progress and progress.submission_pending
@@ -1351,6 +1367,8 @@ class AutomationWorker(threading.Thread):
         return True
 
     def _handle_accessible_nonvideo(self, snapshot: CourseSnapshot) -> bool:
+        if snapshot.documents:
+            return self._handle_accessible_document(snapshot)
         frame = self._grab()
         view = self._scan(frame, track_time=False)
         view = self._restore_native_exam_context(frame, view, snapshot)
@@ -1374,13 +1392,132 @@ class AutomationWorker(threading.Thread):
             return True
         raise NavigationFailed("已确认非视频页面，但未识别到相应操作入口；未执行播放点击")
 
+    @staticmethod
+    def _document_at_end(document) -> bool:
+        if not document.viewport_bounds or not document.pages:
+            return False
+        viewport = document.viewport_bounds
+        last = document.pages[-1].bounds
+        return (last[3] > viewport[1] and last[3] <= viewport[3] + 4
+            and last[2] > viewport[0] and last[0] < viewport[2])
+
+    @staticmethod
+    def _document_page_signature(document) -> tuple:
+        return tuple((page.number, round(page.bounds[2]-page.bounds[0], 1),
+                      round(page.bounds[3]-page.bounds[1], 1)) for page in document.pages)
+
+    def _verified_document_snapshot(self, snapshot: CourseSnapshot) -> CourseSnapshot:
+        if not snapshot.complete or not snapshot.documents:
+            return snapshot
+        chapter = snapshot.page_key.split('@')[0].split(':')[-1]
+        if any(row.key == f'cur{chapter}' for row in snapshot.pending):
+            return snapshot
+        for doc in snapshot.documents:
+            if doc.completed is True:
+                continue
+            progress = self._document_progress.get(doc.key)
+            if (doc.completed is False or doc.problem or not doc.pages or not doc.viewport_bounds
+                    or not progress or not progress.end_reached or not self._document_at_end(doc)
+                    or progress.page_signature != self._document_page_signature(doc)):
+                return snapshot
+        evidence = ('native-document-completed' if all(doc.completed is True for doc in snapshot.documents)
+                    else 'inner-document-end-and-no-current-pending')
+        return replace(snapshot, documents=[replace(doc, completed=True) for doc in snapshot.documents],
+            diagnostics={**snapshot.diagnostics, 'document_completion_evidence': evidence})
+
+    def _handle_accessible_document(self, snapshot: CourseSnapshot) -> bool:
+        """只滚真实文档内部；到末页后仍须任务/目录完成证据才可离开。"""
+        if not snapshot.complete or not snapshot.page_key or not snapshot.documents:
+            return True
+        if self.settings.dry_run:
+            self._stop_reason = '文档盘点试运行完成，未滚动或切节'
+            raise StopAutomation()
+        scope = snapshot.page_key.split('@')[0]
+        pending_exam = self._exam_progress
+        if pending_exam and pending_exam.submission_pending and (not pending_exam.scope or pending_exam.scope == scope):
+            self._status('waiting_exam', '上次提交尚未确认，保留文档页面等待测验结果')
+            return True
+        now = time.monotonic()
+        for document in snapshot.documents:
+            if document.completed is True:
+                continue
+            progress = self._document_progress.setdefault(document.key, DocumentProgress(now))
+            if document.problem or not document.pages or not document.viewport_bounds:
+                if now - progress.first_seen > 20:
+                    raise NavigationFailed(document.problem or '文档页码或滚动区域仍未完整，未猜测输入')
+                self._status('scanning', '等待本节内嵌文档和页码加载完整')
+                return True
+            signature = self._document_page_signature(document)
+            if progress.page_signature != signature:
+                progress.page_signature = signature
+                progress.end_reached = False
+                progress.last_position = None
+                progress.unchanged = 0
+            if self._document_at_end(document):
+                if not progress.end_reached:
+                    progress.end_reached = True
+                    self._log(f'第 {document.order} 个文档已到实际末页，核验任务状态和本节待办')
+                continue
+            x0, y0, x1, y1 = document.viewport_bounds
+            left, top = max(x0, self.window.left), max(y0, self.window.top)
+            right = min(x1, self.window.left + self.window.width)
+            bottom = min(y1, self.window.top + self.window.height)
+            if document.viewport_offscreen is True or right-left < 100 or bottom-top < 100:
+                if progress.reveal_attempts >= 2:
+                    raise NavigationFailed('内嵌文档滚动区域两次仍未显露，未操作外层正文或目录')
+                self._require_input_foreground()
+                progress.reveal_attempts += 1
+                self._browser_reader.reveal(document.viewport_token)
+                return True
+            progress.reveal_attempts = 0
+            position = tuple(round(page.bounds[1]-y0, 1) for page in document.pages)
+            if progress.last_position is not None:
+                progress.unchanged = progress.unchanged + 1 if position == progress.last_position else 0
+            if progress.unchanged >= 2 or progress.scroll_attempts >= 64:
+                self._save_debug(self._grab(), None, 'document_scroll_stalled')
+                raise NavigationFailed('内嵌文档滚动没有推进或达到上限，已停止输入并保留现场')
+            self._require_input_foreground()
+            progress.last_position = position
+            progress.scroll_attempts += 1
+            try:
+                native = self._browser_reader.scroll_document_to_end(document.viewport_token)
+            except AccessibilityActionError:
+                self._status('scanning', '文档滚动结果未确认，先重读位置，不重复旧输入')
+                return True
+            if not native:
+                self._scroll_screen(int((left+right)/2), int((top+bottom)/2), -120)
+            self._log(f'已请求第 {document.order} 个内嵌文档滚到最底部，重新读取末页与任务状态')
+            self._sleep(.8)
+            return True
+        if snapshot.quiz_tab_token and not self._chapter_quiz_done:
+            if not self.settings.dry_run and self._activate_accessible(snapshot.quiz_tab_token, '文档后的本节测验'):
+                self._log('文档已到末页，进入同节测验核验；不跳过当前待办')
+            return True
+        verified = self._verified_document_snapshot(snapshot)
+        chapter = scope.split(':')[-1]
+        if (any(row.key == f'cur{chapter}' for row in verified.pending)
+                or any(doc.completed is not True for doc in verified.documents)):
+            since = self._document_writeback_at.setdefault(scope, now)
+            if now - since > 30:
+                self._save_debug(self._grab(), None, 'document_completion_pending')
+                raise NavigationFailed('文档已到末页，但未确认任务完成或目录同步，未点击下一节')
+            self._status('scanning', '文档已到末页，等待真实任务完成状态和目录同步')
+            return True
+        self._document_writeback_at.pop(scope, None)
+        return self._open_accessible_pending(verified)
+
     def _observe_validation_section(self, snapshot: CourseSnapshot) -> None:
         if self.settings.validation_section_limit <= 0 or not snapshot.complete or not snapshot.page_key:
             return
+        if (snapshot.documents and all(doc.completed is True for doc in snapshot.documents)
+                and not snapshot.videos and not snapshot.quiz_tab_token and snapshot.page_kind != 'quiz'):
+            # 首见已经完成的文档不能因为目录短暂仍挂待办，冒充本run的新任务。
+            return
         key = snapshot.page_key.split('@')[0]
-        task_page = bool(snapshot.videos or snapshot.page_kind == 'quiz' or snapshot.quiz_tab_token)
+        task_page = bool(snapshot.videos or snapshot.documents or snapshot.page_kind == 'quiz' or snapshot.quiz_tab_token)
         chapter = key.split(':')[-1]
         unfinished = (any(video.completed is False and video.task_required is not False for video in snapshot.videos)
+            or any(document.completed is False for document in snapshot.documents)
             or snapshot.quiz_completed is False
             or any(row.key == f'cur{chapter}' for row in snapshot.pending))
         if task_page and unfinished:
@@ -1392,6 +1529,7 @@ class AutomationWorker(threading.Thread):
             return
         key = snapshot.page_key.split('@')[0]
         positive_completion = (bool(snapshot.videos) and all(v.finished for v in snapshot.videos)
+            or bool(snapshot.documents) and all(doc.completed is True for doc in snapshot.documents)
             or snapshot.quiz_completed is True or self._chapter_quiz_done)
         if (key not in self._validation_started or not snapshot.complete
                 or not positive_completion or snapshot.navigation_block(self._chapter_quiz_done)):
@@ -1401,7 +1539,9 @@ class AutomationWorker(threading.Thread):
                 completed_at=time.strftime('%Y-%m-%dT%H:%M:%S'),
                 quiz_completed=snapshot.quiz_completed is True or self._chapter_quiz_done,
                 videos=[dict(order=v.order,task_completed=v.completed,playback_finished=v.playback_finished)
-                        for v in snapshot.videos])
+                        for v in snapshot.videos],
+                documents=[dict(order=doc.order,task_completed=doc.completed)
+                           for doc in snapshot.documents])
             self._validation_completed.append(evidence)
             count = len(self._validation_completed)
             self._log(f'连续验证完成 {count}/{limit} 个任务小节：{key} {evidence["title"]}', 'success')
@@ -1424,6 +1564,7 @@ class AutomationWorker(threading.Thread):
         if not snapshot.complete or not snapshot.page_key:
             self._status("scanning", "等待完整目录后再选择待办", duration=0)
             return True
+        snapshot = self._verified_document_snapshot(snapshot)
         self._record_validation_completion(snapshot)
         if not self.settings.auto_next:
             self._stop_reason = "本节任务已完成（自动切换已关闭）"
@@ -1563,6 +1704,7 @@ class AutomationWorker(threading.Thread):
         return line if paired or blue>.2 else None
 
     def _navigate_footer(self, snapshot: CourseSnapshot) -> bool:
+        snapshot = self._verified_document_snapshot(snapshot)
         self._record_validation_completion(snapshot)
         if not self.settings.auto_next or self.sections_finished >= self.settings.max_sections:
             self._stop_reason = '自动下一节已关闭或已达到连续学习上限'
@@ -1577,6 +1719,7 @@ class AutomationWorker(threading.Thread):
         fresh = self._browser_reader.read()
         if not fresh.complete or fresh.page_key != snapshot.page_key:
             raise NavigationFailed('定位页尾后章节或清单改变，未点击旧按钮')
+        fresh = self._verified_document_snapshot(fresh)
         block = fresh.navigation_block(self._chapter_quiz_done)
         if block or fresh.next_enabled is False:
             raise NavigationFailed((block or '下一节按钮不可用')+'；未切换')

@@ -939,6 +939,74 @@ def _build_exam_questions(
     return result
 
 
+def _radio_review_end(image, rows, box, stem, review, left, top) -> float | None:
+    """批改文字框上方的实际横向卡片边界，不能把卡内留白算成漏选项。"""
+    if not rows or not review:
+        return None
+    try:
+        height, width = image.shape[:2]
+        x0, x1 = max(0, int(box[0]-left+4)), min(width, int(box[2]-left-4))
+        y0 = max(int(stem[3]-top), max(row[3]+row[4]+2 for row in rows),
+                 int(review[1]-top-max(32, (review[3]-review[1])*2)))
+        y1 = min(height, int(review[1]-top))
+        if x1-x0 < 100 or y1-y0 < 2:
+            return None
+        gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.int16)
+        transitions = np.where((np.abs(np.diff(gray, axis=0)) >= 3).mean(axis=1) >= .65)[0]
+        return float(y0+int(transitions[0])+1+top) if len(transitions) else None
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _radio_tail_is_blank(image, rows, box, end_y, left, top, lines) -> bool:
+    """独立证明末项之后仅为留白，不能用尾距容差掩盖漏掉的末项正文。"""
+    if not rows:
+        return False
+    try:
+        height, width = image.shape[:2]
+        radius = max(row[4] for row in rows)
+        x0, x1 = max(0, int(box[0]-left+4)), min(width, int(box[2]-left-4))
+        y0 = max(0, int(rows[-1][3]+radius+max(4, radius*.25)))
+        y1 = min(height, int(end_y-top))
+        if x1 <= x0 or y1 <= y0:
+            return False
+        if any(normalize_text(line.text) and y0 <= line.cy < y1 and x0 <= line.cx < x1 for line in lines):
+            return False
+        gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        return int(((gray < 200).sum(axis=1) >= 2).sum()) < 3
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _complete_radio_rows(rows, box, stem, end_y, left, top, width, height, tail_blank=False) -> bool:
+    """可变单选项数必须由完整原生范围和连续圆钮覆盖共同证明。"""
+    if not 2 <= len(rows) <= 8:
+        return False
+    try:
+        if (len(box) != 4 or len(stem) != 4
+                or not (left <= box[0] < box[2] <= left+width
+                        and top <= box[1] < box[3] <= top+height
+                        and box[0] <= stem[0] < stem[2] <= box[2]
+                        and box[1] <= stem[1] < stem[3] < end_y <= box[3])):
+            return False
+        ys = [row[3] for row in rows]
+        radii = [row[4] for row in rows]
+        radius = float(np.median(radii))
+        gaps = np.diff(ys)
+        # 两行只有一个 gap，不能用它自身放宽首尾容差；漏掉中间圆钮时
+        # 翻倍的行距也须被独立的真实控件尺寸上限拦住。
+        if (radius <= 0 or min(gaps) < max(radii)*2
+                or max(gaps) > min(gaps)*1.5 or max(gaps) > radius*5
+                or ys[0]-(stem[3]-top) > radius*4
+                or (end_y-top-ys[-1] > radius*3 and not tail_blank)):
+            return False
+        return all(stem[3]-top < cy-r < cy+r <= end_y-top
+                   and box[0]-left <= cx-r < cx+r <= box[2]-left
+                   for _b0, _b1, cx, cy, r in rows)
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
                                left: int = 0, top: int = 0,
                                line_reader: Callable[[np.ndarray], str] | None = None,
@@ -984,12 +1052,21 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                 end_y = option_area[3] if option_area else min(box[3],review[1]) if review else box[3]
                 rows = _exam_control_rows(image,q,int(end_y-top),
                     column=column,min_y=int(stem[3]-top+4))
-                if visual_only and rows:
+                if rows and (visual_only or q.kind == '单选题'):
                     xs = [row[2] for row in rows]
                     rs = [row[4] for row in rows]
                     # 不能从任意文字圈或零散图案推断选项个数。
-                    count_ok = (2 <= len(rows) <= 8) if q.kind=='多选题' else len(rows)==(2 if q.kind=='判断题' else 4)
+                    count_ok = (2 <= len(rows) <= 8) if q.kind in {'单选题', '多选题'} else len(rows)==2
                     coverage_ok = True
+                    if q.kind == '单选题':
+                        coverage_end = end_y
+                        if review and not option_area:
+                            card_top = _radio_review_end(image, rows, box, stem, review, left, top)
+                            if card_top is not None:
+                                coverage_end = card_top
+                        coverage_ok = _complete_radio_rows(rows, box, stem, coverage_end,
+                            left, top, view.width, view.height,
+                            tail_blank=_radio_tail_is_blank(image, rows, box, coverage_end, left, top, view.lines))
                     if q.kind=='多选题' and len(rows)>=2:
                         # 多选没有固定选项数。完整题容器还须覆盖首尾方框，
                         # 行距出现缺口时不将后面的 C/D 重新编号为 B/C。
