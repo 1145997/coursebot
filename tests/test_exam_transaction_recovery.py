@@ -128,7 +128,8 @@ class TransactionRecoveryTests(unittest.TestCase):
         progress=ExamProgress()
         with self.assertRaisesRegex(NavigationFailed,'同次盘点的批改发生变化'):
             w._collect_exam_review(progress)
-        self.assertEqual(progress.memory.excluded(q),{'A'})
+        self.assertEqual(progress.memory.excluded(q),set())
+        self.assertEqual(progress.review_feedback,{})
 
 
 if __name__=='__main__':unittest.main()

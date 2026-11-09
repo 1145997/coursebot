@@ -755,6 +755,46 @@ def _read_band_text(
     return best
 
 
+def _native_option_line_text(image: np.ndarray, bounds: tuple[int, int, int, int],
+                             center_y: int, radius: int,
+                             line_reader: Callable[[np.ndarray], str] | None) -> str:
+    """完整原生行中的单行正文须在两种实际像素边距下逐字一致。"""
+    if line_reader is None:
+        return ''
+    h, w = image.shape[:2]
+    left, top, right, bottom = bounds
+    # 不把截断的正文、多行或邻行内容当成可校正全文 OCR 的证据。
+    if not (0 <= left < right <= int(w*.72) and 0 <= top < bottom <= h):
+        return ''
+    roi = image[top:bottom, left:right]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    ink = gray < 185
+    ys, xs = np.where(ink)
+    if len(xs) < 12:
+        return ''
+    x0, x1 = int(xs.min()), int(xs.max())+1
+    y0, y1 = int(ys.min()), int(ys.max())+1
+    if (min(x0, y0, right-left-x1, bottom-top-y1) < 2
+            or y1-y0 < 6 or y1-y0 > radius*2
+            or not center_y-radius <= top+y0 < top+y1 <= center_y+radius):
+        return ''
+    active_rows = np.flatnonzero(ink.sum(axis=1) >= 2)
+    if len(active_rows) < 6 or np.any(np.diff(active_rows) > 3):
+        return ''
+    crops = [(max(left, left+x0-px), max(top, top+y0-py),
+              min(right, left+x1+px), min(bottom, top+y1+py))
+             for px, py in ((8, 5), (20, 8))]
+    if crops[0] == crops[1]:
+        return ''
+    texts = []
+    for a, b, c, d in crops:
+        text = normalize_text(line_reader(image[b:d, a:c]))
+        if not text:
+            return ''
+        texts.append(text)
+    return _clean_option_text(texts[0]) if texts[0] == texts[1] else ''
+
+
 def _option_selected(image: np.ndarray, q: ExamQuestion, center_y: int,
                      center_x: int | None = None, radius: int | None = None) -> bool:
     h, w = image.shape[:2]
@@ -1099,7 +1139,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
         for text in paragraphs:
             if text and compact_text(text) not in compact_text(q.text):
                 q.text = normalize_text(q.text+' '+text)
-        for row in choices:
+        for row_index, row in enumerate(choices):
             x0,y0,x1,y1 = row['bounds']
             x0,x1,y0,y1 = x0-left,x1-left,y0-top,y1-top
             control = row.get('control_bounds')
@@ -1115,6 +1155,18 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             words = [line for line in view.lines if y0<=line.cy<y1
                      and c-left+2<=line.x0 and line.x1<view.width*.72]
             text = normalize_text(' '.join(line.text for line in sorted(words,key=lambda l:(l.y0,l.x0))))
+            if q.kind in {'单选题', '多选题'} and stem and box:
+                # CV 恢复的行框只是控件附近窄带；还须检查相邻行之间的完整
+                # 纵向空间，避免将带外续行截掉后两次识别成相同的首行。
+                label_top = (choices[row_index-1]['bounds'][3] if row_index else stem[3])-top
+                label_bottom = (choices[row_index+1]['bounds'][1] if row_index+1 < len(choices)
+                    else option_area[3] if option_area else group['review_bounds'][1]
+                    if group.get('review_bounds') else box[3])-top
+                if label_top <= y0 < y1 <= label_bottom:
+                    verified = _native_option_line_text(image,
+                        (int(c-left+3), int(label_top), int(x1), int(label_bottom)), cy, radius, line_reader)
+                    if verified:
+                        text = verified
             if not text:
                 text = _read_band_text(image,q,max(0,int(cy-radius)),min(view.height,int(cy+radius)),
                                        line_reader,view.lines,left_edge=int(c-left+3))

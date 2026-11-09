@@ -9,6 +9,7 @@ import threading
 import time
 import traceback
 import uuid
+from copy import deepcopy
 from datetime import datetime
 from dataclasses import asdict, dataclass, field, replace
 from contextlib import nullcontext
@@ -2954,9 +2955,12 @@ class AutomationWorker(threading.Thread):
         for step in range(90):
             self._check_stop()
             saw_review |= view.exam.review
+            if view.exam.total and progress.total and view.exam.total != progress.total:
+                raise NavigationFailed('同次批改盘点题量发生变化，保留旧记忆等待核验')
             progress.total = view.exam.total or progress.total
             seen_numbers.update(q.number for q in view.exam.questions if q.number.isdigit())
             diagnostic = dict(step=step, questions=[dict(number=q.number, kind=q.kind, complete=q.complete,
+                native_key=q.native_key, identity=question_identity(q),
                 text=q.text, options=[(o.letter, o.text) for o in q.options]) for q in view.exam.questions],
                 feedback=[dict(number=f.question.number, answer=f.answer, verdict=f.verdict,
                     eligible=self._exam_feedback_eligible(f), evidence=f.evidence) for f in view.exam.feedback])
@@ -2974,19 +2978,15 @@ class AutomationWorker(threading.Thread):
                     prior_feedback = progress.review_items.get(feedback.question.number)
                     if prior_feedback and (question_identity(prior_feedback.question) != question_identity(feedback.question)
                         or tuple(prior_feedback.answer) != tuple(feedback.answer) or prior_feedback.verdict != feedback.verdict):
+                        # 不把先读到的一侧当成事实；整卷盘点提交记忆之前保留两侧诊断。
+                        self._save_exam_review_conflict(progress, prior_feedback, feedback, diagnostics)
+                        progress.review_items.pop(feedback.question.number, None)
+                        progress.review_feedback.pop(feedback.question.number, None)
                         raise NavigationFailed(f'第 {feedback.question.number} 题同次盘点的批改发生变化，等待稳定后重新核验')
-                try:
-                    excluded = progress.memory.observe(feedback)
-                except ValueError as exc:
-                    raise NavigationFailed(str(exc)) from exc
                 if eligible:
                     graded.add(feedback.question.number)
                     progress.review_items[feedback.question.number] = feedback
                     progress.review_feedback[feedback.question.number] = (tuple(feedback.answer), feedback.verdict)
-                if excluded:
-                    self._log(f"第 {feedback.question.number} 题平台明确判错 {','.join(feedback.answer)}，本题重试排除", "warning")
-                elif feedback.question.kind == "多选题" and feedback.verdict in {"wrong", "partial"}:
-                    self._log(f"第 {feedback.question.number} 题多选批改为 {feedback.verdict}，不排除任何选项")
             if previous is not None and self._content_diff(previous, frame) < .7:
                 stable += 1
             else:
@@ -3001,19 +3001,56 @@ class AutomationWorker(threading.Thread):
         else:
             raise NavigationFailed("未及格批改未完成整页盘点，未开始下一次提交")
 
-        progress.memory.save(LOG_DIR / "exam_retry_history.json", progress.scope)
         if self.settings.save_debug_frames:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             (LOG_DIR / 'exam_review_latest.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
         last = progress.total or max((int(n) for n in seen_numbers), default=0)
         missing = [str(n) for n in range(1, last+1) if str(n) not in graded]
+        expected = {str(n) for n in range(1, last+1)}
+        if graded - expected:
+            raise NavigationFailed('批改题号超出当前题量，保留旧记忆等待核验')
         if missing or not graded:
             if _pass == 0:
                 self._log(f"批改未读齐（缺第 {','.join(missing) or '?'} 题），回顶重扫一次；未开始下一轮作答", 'warning')
                 return self._collect_exam_review(progress, _pass=1)
             raise NavigationFailed(f"批改仍未读齐（缺第 {','.join(missing) or '?'} 题），保留已读记录；未开始下一轮作答")
+        # 完整且无同次冲突后一次提交记忆。任何历史冲突都不得留下前半卷的写入。
+        staged_memory = deepcopy(progress.memory)
+        try:
+            for number in sorted(expected, key=int):
+                staged_memory.observe(progress.review_items[number])
+        except ValueError as exc:
+            raise NavigationFailed(str(exc)) from exc
+        staged_memory.save(LOG_DIR / "exam_retry_history.json", progress.scope)
+        progress.memory = staged_memory
+        for feedback in progress.review_items.values():
+            if feedback.question.kind in SINGLE_KINDS and feedback.verdict == 'wrong':
+                self._log(f"第 {feedback.question.number} 题平台明确判错 {','.join(feedback.answer)}，本题重试排除", "warning")
+            elif feedback.question.kind == '多选题' and feedback.verdict in {'wrong', 'partial'}:
+                self._log(f"第 {feedback.question.number} 题多选批改为 {feedback.verdict}，不排除任何选项")
         self._log(f"整页批改已核验 {len(graded)}/{last} 题，已保存本轮排除与正确选择")
         return frame, view, saw_review
+
+    def _save_exam_review_conflict(self, progress, prior, current, diagnostics) -> None:
+        def record(item):
+            q = item.question
+            return dict(number=q.number, native_key=q.native_key, identity=question_identity(q),
+                kind=q.kind, text=q.text, options=[(o.letter, o.text) for o in q.options],
+                answer=list(item.answer), verdict=item.verdict, evidence=item.evidence)
+        changed = []
+        if question_identity(prior.question) != question_identity(current.question):
+            changed.append('题目/选项正文')
+        if tuple(prior.answer) != tuple(current.answer):
+            changed.append('提交答案')
+        if prior.verdict != current.verdict:
+            changed.append('批改结论')
+        self._log(f"第 {current.question.number} 题盘点冲突字段：{'、'.join(changed)}；未写入本次批改记忆", 'warning')
+        if self.settings.save_debug_frames:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            payload = dict(run_log=self.log_file.name if self.log_file else None, scope=progress.scope,
+                changed=changed, prior=record(prior), current=record(current), scans=diagnostics)
+            (LOG_DIR / 'exam_review_conflict_latest.json').write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
 
     @staticmethod
     def _exam_feedback_eligible(feedback) -> bool:
