@@ -1055,6 +1055,29 @@ def _complete_radio_rows(rows, box, stem, end_y, left, top, width, height, tail_
         return False
 
 
+def _visual_text_lines(lines: list[OcrLine]) -> list[OcrLine]:
+    """OCR 框底边近似文字基线；先分视觉行，再按横坐标读取。"""
+    rows: list[list[OcrLine]] = []
+    for word in sorted(lines, key=lambda line: (line.y1, line.x0, line.y0)):
+        matches = []
+        for row in rows:
+            baseline = float(np.median([part.y1 for part in row]))
+            row_top = float(np.median([part.y0 for part in row]))
+            row_height = float(np.median([part.height for part in row]))
+            tolerance = max(3.0, min(word.height, row_height)*.35)
+            span = max(word.y1, max(part.y1 for part in row))-min(word.y1, min(part.y1 for part in row))
+            overlap = min(word.y1, baseline)-max(word.y0, row_top)
+            # 限制整行基线跨度，不能通过一串逐渐错位的小框串入下一行。
+            if span <= tolerance and overlap >= min(word.height, row_height)*.5:
+                matches.append((abs(word.y1-baseline), row))
+        if matches:
+            min(matches, key=lambda match: match[0])[1].append(word)
+        else:
+            rows.append([word])
+    rows.sort(key=lambda row: (float(np.median([part.y1 for part in row])), min(part.x0 for part in row)))
+    return [word for row in rows for word in sorted(row, key=lambda part: (part.x0, part.y0, part.x1))]
+
+
 def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
                                left: int = 0, top: int = 0,
                                line_reader: Callable[[np.ndarray], str] | None = None,
@@ -1088,14 +1111,15 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             stem = group.get('stem_bounds')
             words = []
             if stem:
-                for word in sorted(view.lines,key=lambda line:(line.y0,line.x0)):
-                    if (stem[0]-left-8 <= word.cx <= stem[2]-left+8 and
-                            stem[1]-top-5 <= word.cy <= stem[3]-top+5):
-                        text = normalize_text(word.text)
-                        match = QUESTION_RE.match(text)
-                        if match:text = match.group(3)
-                        if compact_text(text).strip('[]【】()（）') not in {q.number,q.kind}:
-                            words.append(text)
+                stem_lines = [word for word in view.lines
+                    if stem[0]-left-8 <= word.cx <= stem[2]-left+8
+                    and stem[1]-top-5 <= word.cy <= stem[3]-top+5]
+                for word in _visual_text_lines(stem_lines):
+                    text = normalize_text(word.text)
+                    match = QUESTION_RE.match(text)
+                    if match:text = match.group(3)
+                    if compact_text(text).strip('[]【】()（）') not in {q.number,q.kind}:
+                        words.append(text)
             # 平台可能使用混淆字体；模型只读实际渲染OCR，原生正文仅绑定身份。
             q.text = normalize_text(' '.join(words)) if words else q.text
             q.complete = bool(group.get('fields_complete') and q.text and q.text_identity

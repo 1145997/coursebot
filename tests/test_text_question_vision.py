@@ -1,11 +1,12 @@
 """文本题须绑定真实编辑框；输入值不等于平台批改证据。"""
 from copy import deepcopy
+from itertools import permutations
 import unittest
 
 import cv2
 import numpy as np
 
-from coursebot.vision import ExamQuestion, PageView, apply_native_exam_controls, _build_exam_questions, read_exam_feedback
+from coursebot.vision import ExamQuestion, PageView, apply_native_exam_controls, _build_exam_questions, read_exam_feedback, _visual_text_lines
 from test_exam_recovery import line, page
 
 
@@ -32,6 +33,64 @@ class TextQuestionVisionTests(unittest.TestCase):
         apply_native_exam_controls(image,view,[group])
         self.assertTrue(q.complete);self.assertEqual(q.text,'实际题干() 尾文')
         self.assertEqual(q.options,[]);self.assertEqual(q.text_fields[0]['index'],1)
+
+    def test_slightly_higher_right_fragment_follows_left_on_same_baseline(self):
+        # 与实图相同的偏差：右框 y0 小 1px，底边却比左框低 1px。
+        for kind in ('填空题','简答题'):
+            for ordered in permutations([line('5【'+kind+'】实际渲染前文',100,204,350,23),
+                                         line('实际尾文。',600,203,100,25)]):
+                with self.subTest(kind=kind,first=ordered[0].text):
+                    image=np.full((1000,1400,3),255,np.uint8);view=page([],total=5)
+                    view.lines=list(ordered)
+                    group=text_group();group.update(kind=kind,stem_text='宬宨混淆码不得用于正文')
+                    apply_native_exam_controls(image,view,[group])
+                    q=view.exam.questions[0]
+                    self.assertEqual(q.text,'实际渲染前文 实际尾文。')
+                    self.assertEqual(q.native_stem,'宬宨混淆码不得用于正文')
+                    self.assertTrue(q.complete)
+
+    def test_wrapped_stem_reads_each_visual_row_left_to_right_before_next_row(self):
+        fragments=[line('第一行右侧',560,199,120,27),line('5【填空题】第一行左侧',100,201,300,24),
+                   line('第二行右侧',550,233,130,27),line('第二行左侧',100,235,300,24)]
+        for ordered in (fragments,list(reversed(fragments))):
+            image=np.full((1000,1400,3),255,np.uint8);view=page([],total=5);view.lines=ordered
+            group=text_group();group.update(stem_bounds=(100,195,800,265),bounds=(100,195,900,600))
+            apply_native_exam_controls(image,view,[group])
+            self.assertEqual(view.exam.questions[0].text,'第一行左侧 第一行右侧 第二行左侧 第二行右侧')
+
+    def test_taller_header_and_shorter_body_share_a_baseline_without_top_edge_sorting(self):
+        fragments=[line('右侧正文',500,210,120,20),line('5【填空题】左侧正文',100,199,300,31)]
+        self.assertEqual([word.text for word in _visual_text_lines(fragments)],
+                         ['5【填空题】左侧正文','右侧正文'])
+
+    def test_baseline_groups_do_not_transitively_join_a_staircase_into_one_row(self):
+        fragments=[line('右',500,200,30,20),line('左',100,206,30,20),line('下一行',50,212,80,20)]
+        self.assertEqual([word.text for word in _visual_text_lines(fragments)],['左','右','下一行'])
+
+    def test_other_questions_sidebar_and_field_labels_do_not_enter_stem_order(self):
+        image=np.full((1000,1400,3),255,np.uint8);view=page([],total=5)
+        view.lines=[line('5【填空题】当前题干',100,204,350,23),line('尾文',600,203,100,25),
+                    line('4【判断题】上一题',100,140,300,26),line('第1空：',160,300),
+                    line('侧栏文字',1100,200,200,26),line('6【简答题】下一题',100,500,300,26)]
+        apply_native_exam_controls(image,view,[text_group()])
+        self.assertEqual(view.exam.questions[0].text,'当前题干 尾文')
+
+    def test_screen_origin_rebasing_keeps_visual_order_and_does_not_use_native_text(self):
+        image=np.full((1000,1400,3),255,np.uint8);view=page([],total=5)
+        view.lines=[line('尾文',600,203,100,25),line('5【填空题】当前题干',100,204,350,23)]
+        group=text_group()
+        for key in ('bounds','stem_bounds'):
+            group[key]=tuple(value+(300 if i in (0,2) else 400) for i,value in enumerate(group[key]))
+        group['fields'][0]['bounds']=(460,700,1100,800)
+        apply_native_exam_controls(image,view,[group],left=300,top=400)
+        self.assertEqual(view.exam.questions[0].text,'当前题干 尾文')
+        self.assertTrue(view.exam.questions[0].complete)
+
+    def test_native_text_alone_never_fills_an_unreadable_stem(self):
+        image=np.full((1000,1400,3),255,np.uint8);view=page([],total=5)
+        apply_native_exam_controls(image,view,[text_group()])
+        self.assertEqual(view.exam.questions[0].text,'')
+        self.assertFalse(view.exam.questions[0].complete)
 
     def test_missing_ocr_header_is_recovered_only_from_visible_native_text_stem(self):
         image=np.full((1000,1400,3),255,np.uint8); view=page([],total=5)

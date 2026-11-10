@@ -1,5 +1,15 @@
 # 本轮验证记录
 
+## exp.37：文本题干视觉顺序修复与输入焦点诊断
+
+用户截图对应root源码run_20261110_190226.log，非exp.36独立包085400。19:02:49至19:03:05四次实际选择D/C/A/A，第5题空白；19:03:12.681、19:03:55.854在文本写入前被窗口/前台检查拒绝，随后停止，无文本写入确认、章节提交、批改或完成。root184928也有同类错误；185808则先有5次本地模型ConnectionError，之后19:00:21.443明确记录切到助手前台。前两个run没有对应句柄/前台日志，原检查又将三种条件合并报错，不能据此认定用户切窗。三run原件、脱敏时间线及SHA独立保存在release/exp37-diagnostics/source_runs_20261110_184928_185808_190226/evidence.json，SHA 2bc05a98a67f08eacda80ec9fd91a318d66314b0aff18479981dde0d7cd89bed，不拼上午独立包结果。
+
+同run190355原PNG复现q5同一行右尾框y0=978、左正文979，原按y0把“喷射。”拼到前面。新排序按字号容差与纵向重叠聚合视觉基线，再按x拼接，完整渲染题干恢复正常顺序，原生身份、单空结构和complete=true不变；另一张正确预览保持原样。生产回放证据release/exp37-diagnostics-20261110/text_stem_order_replay.json，SHA d2c6f411b5559c1dfbe8e7507daefbec5efafa6cd988bb0acac5193f41534b6e。没有使用混淆原生正文或造答案。
+
+新实验入口“检查填空焦点（不填写）”仅针对当前唯一完整可见编辑器，按原有门槛检查实际窗口、SetFocus与一次焦点点击；失败也保存before/各阶段机械属性。没有模型请求、键盘输入、ValuePattern写值、提交或切节；试运行也不移动编辑焦点。诊断不含Name/Help/Value/URL/题答及任意异常原文，绑定实际run。原窗口及焦点保护仍保留，不能在未采到实证时宣称焦点问题修好。
+
+760项回归、compileall及diff检查通过；新增7项题干视觉顺序、6项backend诊断、2项worker无输入探测检查。新独立包先做真实焦点探测，后续实页填写与整课完成另记。整课目标、max_sections=0、validation_section_limit=0、本地qwen3:4b及私人配置/真实历史和旧包保留，不push/tag/公开发布，不创建定时监控。
+
 ## exp.36：UEditor无TextPattern的实际空框读回
 
 exp.35已独立构建并通过710项回归、ZIP/PE/无私人归档检查。真实GUI预览读取到当前266214667:1207354444@1的question405804209与唯一“第1空”，但浏览器没有提供TextPattern，value_known=false、fields_complete=false。实际未启动自动填答，未提交测验，不能把结构回放和单测当作实页支持通过。原PNG/原生库存SHA及失败能力字段保存在本地release/exp36-diagnostics/exp35_editor_capability.json，旧包保留。

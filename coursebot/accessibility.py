@@ -20,6 +20,10 @@ from .vision import parse_time_text
 class AccessibilityActionError(RuntimeError):
     """控件移动或失效后必须重新读取，再按当前状态决定操作。"""
 
+    def __init__(self, message, *, diagnostic=None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
 
 def native_selection_state(kind: str, role: str, selected, toggle=None, toggle_available=False) -> bool | None:
     """CheckBox uses ToggleState; SelectionItem's unsupported default is not Off."""
@@ -634,6 +638,8 @@ class BrowserAccessibility:
         self._exam_text_fields: dict[str, dict] = {}
         self._snapshot_page_key = ''
         self._text_value_reader = None
+        self.last_text_diagnostic: dict = {}
+        self._text_stage = 'idle'
         self.last_action = ""
         self.last_tree: AccessibleNode | None = None
 
@@ -947,6 +953,7 @@ class BrowserAccessibility:
 
     def _exam_text_target(self, token: str, *, page_key: str, question_key: str,
                           question_number: str, identity: str, writable: bool = False):
+        self._text_stage = 'validate_binding'
         field = self._exam_text_fields.get(token)
         control = self._controls.get(token)
         if (control is None or field is None or not token.startswith(f'{self._generation}:')
@@ -989,6 +996,7 @@ class BrowserAccessibility:
                 raise AccessibilityActionError('无法复核文本框所属题目，未输入')
         else:
             raise AccessibilityActionError('文本框所属题目层级未确认，未输入')
+        self._text_stage = 'validate_live_question'
         if self._live_text_question_identity(parent, page_key) != identity:
             raise AccessibilityActionError('文本题实际题干或空位结构发生变化，未输入')
         try:
@@ -1025,11 +1033,13 @@ class BrowserAccessibility:
         elif pattern is None or field.get('text_pattern' if mode == 'ueditor' else 'value_pattern') is not True:
             raise AccessibilityActionError('文本控件未提供已确认的读取模式，未输入')
         if writable:
+            self._text_stage = 'validate_window'
             from .windows import is_foreground
             top = control.GetTopLevelControl()
             if (top is None or int(top.NativeWindowHandle) != self.window.hwnd
                     or not is_foreground(self.window.hwnd)):
                 raise AccessibilityActionError('文本控件所在窗口或前台已变化，未输入')
+            self._text_stage = 'validate_editor_state'
             readonly = (pattern.DocumentRange.GetAttributeValue(40015) if pattern is not None
                 else field.get('read_only')) if mode in {'ueditor', 'ueditor_visual'} else pattern.IsReadOnly
             if (control.IsOffscreen is not False or control.IsEnabled is not True
@@ -1079,6 +1089,100 @@ class BrowserAccessibility:
             return self._read_visual_text_value(token)
         return _ueditor_value(pattern) if mode == 'ueditor' else pattern.Value
 
+    @staticmethod
+    def _text_diagnostic_node(control) -> dict:
+        """只导出机械属性；绝不查询Name/Help/Value或文档URL。"""
+        if control is None:
+            return {}
+        data = {}; errors = {}
+        getters = dict(kind=lambda:control.ControlTypeName, automation_id=lambda:control.AutomationId,
+            runtime_id=lambda:list(control.GetRuntimeId()), native_hwnd=lambda:control.NativeWindowHandle,
+            bounds=lambda:cached_bounds(control.BoundingRectangle),
+            focusable=lambda:control.IsKeyboardFocusable, enabled=lambda:control.IsEnabled,
+            offscreen=lambda:control.IsOffscreen)
+        for key, get in getters.items():
+            try:
+                value = get()
+                if key == 'automation_id':
+                    value = value if (isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_.: -]{0,160}',value)
+                        and not re.search(r'https?|password|secret|token|auth|enc=|api.?key',value,re.I)) else '[redacted-id]'
+                elif key == 'kind':
+                    value = value if isinstance(value,str) and re.fullmatch(r'[A-Za-z]{0,60}',value) else None
+                elif key == 'runtime_id':
+                    value = value if isinstance(value,list) and len(value)<=32 and all(type(v) is int for v in value) else None
+                elif key == 'native_hwnd':
+                    value = value if type(value) is int else None
+                elif key == 'bounds':
+                    value = list(value) if value is not None else None
+                elif key in {'focusable','enabled','offscreen'}:
+                    value = value if isinstance(value,bool) else None
+                data[key] = value
+            except Exception as exc:
+                errors[key] = type(exc).__name__
+        if errors:
+            data['property_errors'] = errors
+        return data
+
+    def _text_diagnostic_chain(self, control, *, raw=False) -> list[dict]:
+        chain = []
+        for _ in range(32):
+            if control is None:
+                break
+            chain.append(self._text_diagnostic_node(control))
+            try:
+                if raw:
+                    if self._native is None:
+                        chain[-1]['parent_error'] = 'RawViewUnavailable'
+                        break
+                    element = self._native.RawViewWalker.GetParentElement(control.Element)
+                    control = self._auto.Control(element=element) if element else None
+                else:
+                    control = control.GetParentControl()
+            except Exception as exc:
+                chain[-1]['parent_error'] = type(exc).__name__
+                break
+        return chain
+
+    def _begin_text_diagnostic(self, token, *, inspection=False):
+        self._text_stage = 'before'
+        self.last_text_diagnostic = dict(schema=1, inspection_only=inspection, expected_hwnd=self.window.hwnd,
+            generation=self._generation, keyboard_sent=False, keyboard_attempted=False, success=False,
+            stages=[], clicker=dict(attempted=False))
+
+    def _record_text_diagnostic(self, token, stage):
+        from .windows import is_foreground
+        data = dict(stage=stage, input_attempted=bool(getattr(self,'last_action_attempted',False)))
+        target = self._controls.get(token)
+        try:
+            data['foreground'] = bool(is_foreground(self.window.hwnd))
+        except Exception as exc:
+            data['foreground'] = None;data['foreground_error'] = type(exc).__name__
+        data['target'] = self._text_diagnostic_node(target)
+        data['target_ancestors'] = self._text_diagnostic_chain(target)
+        try:
+            data['top'] = self._text_diagnostic_node(target.GetTopLevelControl()) if target else {}
+        except Exception as exc:
+            data['top'] = {};data['top_error'] = type(exc).__name__
+        try:
+            focus = self._auto.GetFocusedControl()
+            data['focus_ancestors'] = self._text_diagnostic_chain(focus)
+            data['focus_raw_ancestors'] = self._text_diagnostic_chain(focus,raw=True)
+        except Exception as exc:
+            data['focus_ancestors'] = [];data['focus_error'] = type(exc).__name__
+        self.last_text_diagnostic['phase'] = stage
+        self.last_text_diagnostic['stages'].append(data)
+
+    def _finish_text_diagnostic_error(self, token, exc):
+        self._record_text_diagnostic(token,self._text_stage)
+        message = str(exc)
+        codes = {'文本控件所在窗口或前台已变化':'window_or_foreground_changed',
+            '未确认焦点属于本题同一编辑器':'editor_focus_unproven',
+            '文本题实际题干或空位结构发生变化':'live_question_changed',
+            '编辑器实际运行身份未确认':'editor_runtime_unproven'}
+        code = next((value for prefix,value in codes.items() if message.startswith(prefix)),type(exc).__name__)
+        self.last_text_diagnostic['error'] = dict(type=type(exc).__name__,code=code)
+        exc.diagnostic = json.loads(json.dumps(self.last_text_diagnostic))
+
     def _ueditor_focus_matches(self, control, expected_runtime: tuple) -> bool:
         try:
             current = self._auto.GetFocusedControl()
@@ -1094,12 +1198,14 @@ class BrowserAccessibility:
             return False
         return False
 
-    def _replace_ueditor_text(self, token, text, kwargs, expected_value) -> None:
+    def _focus_ueditor_target(self, token, kwargs):
         from . import windows as native_input
         control = self._controls[token]
+        self._text_stage = 'validate_runtime'
         runtime = tuple(control.GetRuntimeId())
         if not runtime or not all(isinstance(value, int) for value in runtime):
             raise AccessibilityActionError('编辑器实际运行身份未确认，未输入')
+        self.last_text_diagnostic['expected_editor_runtime'] = list(runtime)
         def focus_check():
             try:
                 self._exam_text_target(token, writable=True, **kwargs)
@@ -1108,24 +1214,84 @@ class BrowserAccessibility:
                 return False
         if not native_input.is_foreground(self.window.hwnd):
             raise AccessibilityActionError('编辑器所在窗口不是前台，未输入')
+        self._text_stage = 'set_focus'
         try:
-            control.SetFocus()
-        except Exception:
-            pass
+            returned = control.SetFocus()
+            self.last_text_diagnostic['set_focus'] = dict(returned=returned if isinstance(returned,bool) else None,
+                return_kind=type(returned).__name__,returned_normally=True)
+        except Exception as exc:
+            self.last_text_diagnostic['set_focus'] = dict(returned_normally=False,error_type=type(exc).__name__)
+        self._record_text_diagnostic(token,'after_set_focus')
         if not self._ueditor_focus_matches(control, runtime):
             if not native_input.is_foreground(self.window.hwnd):
                 raise AccessibilityActionError('编辑器聚焦期间前台改变，未输入')
             self._exam_text_target(token, writable=True, **kwargs)
             rect = cached_bounds(control.BoundingRectangle)
-            native_input.Clicker().click(int((rect[0]+rect[2])/2), int((rect[1]+rect[3])/2))
-        if not focus_check():
+            clicker = native_input.Clicker()
+            self._text_stage = 'focus_click'
+            report = self.last_text_diagnostic['clicker']
+            report.update(attempted=True,point=[int((rect[0]+rect[2])/2),int((rect[1]+rect[3])/2)])
+            try:
+                returned = clicker.click(*report['point'])
+                report.update(returned_normally=True,returned=returned if isinstance(returned,bool) else None,
+                    return_kind=type(returned).__name__)
+            except Exception as exc:
+                report.update(returned_normally=False,error_type=type(exc).__name__)
+                raise AccessibilityActionError('编辑器聚焦点击未确认，未输入') from exc
+            finally:
+                method = getattr(clicker,'last_method',None)
+                report['last_method'] = method if isinstance(method,str) and re.fullmatch(r'[A-Za-z0-9_+/-]{0,100}',method) else None
+                error = getattr(clicker,'last_error',None)
+                report['last_error'] = next((prefix for prefix in ('目标不在虚拟桌面内','物理坐标核验失败',
+                    'SendInput 点击返回','输入前光标位置已变化','鼠标无法移动到目标坐标')
+                    if isinstance(error,str) and error.startswith(prefix)), 'present-unclassified' if isinstance(error,str) and error else None)
+                for key in ('last_before','last_after'):
+                    value = getattr(clicker,key,None)
+                    report[key] = list(value) if isinstance(value,(list,tuple)) and len(value)==2 and all(type(n)is int for n in value) else None
+                self._record_text_diagnostic(token,'after_focus_click')
+            if returned is False:
+                raise AccessibilityActionError('编辑器聚焦点击未确认，未输入')
+        confirmed = focus_check()
+        self._text_stage = 'verify_focus'
+        if not confirmed:
             raise AccessibilityActionError('未确认焦点属于本题同一编辑器，未输入')
+        self._record_text_diagnostic(token,'focus_verified')
+        return focus_check
+
+    def inspect_exam_text_focus(self, token: str, *, page_key: str, question_key: str,
+                                question_number: str, identity: str) -> dict:
+        """只聚焦并诊断本题编辑器；绝不发键盘、填值或提交，结束后必须重读。"""
+        self.last_action_attempted = False
+        self.last_action = ''
+        self._begin_text_diagnostic(token,inspection=True)
+        self._record_text_diagnostic(token,'before')
+        kwargs=dict(page_key=page_key,question_key=question_key,question_number=question_number,identity=identity)
+        try:
+            self._exam_text_target(token,writable=True,**kwargs)
+            if self._exam_text_fields[token].get('mode') not in {'ueditor','ueditor_visual'}:
+                raise AccessibilityActionError('聚焦诊断仅支持已确认UEditor，未操作其他控件')
+            self._focus_ueditor_target(token,kwargs)
+            self.last_text_diagnostic['success'] = True
+            self.last_action = 'UIA 编辑器聚焦诊断完成，未填写'
+        except Exception as exc:
+            self._finish_text_diagnostic_error(token,exc)
+        finally:
+            self._controls.clear()
+            self._exam_text_fields.clear()
+        return json.loads(json.dumps(self.last_text_diagnostic))
+
+    def _replace_ueditor_text(self, token, text, kwargs, expected_value) -> None:
+        from . import windows as native_input
+        focus_check = self._focus_ueditor_target(token,kwargs)
         latest_pattern = self._exam_text_target(token, writable=True, **kwargs)
         if self._exam_text_value(token, latest_pattern) != expected_value:
             raise AccessibilityActionError('编辑器聚焦期间内容已变化，保留当前值，未输入')
         self.last_action_attempted = True
+        self._text_stage = 'keyboard_input'
+        self.last_text_diagnostic.update(keyboard_attempted=True,keyboard_sent=None)
         if native_input.replace_focused_text(text, self.window.hwnd, focus_check=focus_check) is not True:
             raise AccessibilityActionError('编辑器键盘输入结果未知，先重新读取，未重复输入')
+        self.last_text_diagnostic['keyboard_sent'] = True
 
     def read_exam_text(self, token: str, *, page_key: str, question_key: str,
                        question_number: str, identity: str) -> str:
@@ -1149,13 +1315,19 @@ class BrowserAccessibility:
         """比较当前值后只发送一次SetValue；结果不明必须重新读取，绝不补打按键。"""
         self.last_action_attempted = False
         self.last_action = ''
+        self._begin_text_diagnostic(token)
+        self._record_text_diagnostic(token,'before_write')
         if (not isinstance(text, str) or not text.strip() or len(text) > 20000
                 or any(ord(char) < 32 and char not in '\r\n\t' for char in text)
                 or not isinstance(expected_value, str)):
-            raise AccessibilityActionError('填空内容或预期旧值无效，未输入')
+            error = AccessibilityActionError('填空内容或预期旧值无效，未输入')
+            self._finish_text_diagnostic_error(token,error)
+            raise error
         if (self._exam_text_fields.get(token, {}).get('mode') == 'ueditor_visual'
                 and (len(text) > 64 or any(char in text for char in '\r\n\t'))):
-            raise AccessibilityActionError('编辑器截图读值仅支持64字符内单行答案，未输入')
+            error = AccessibilityActionError('编辑器截图读值仅支持64字符内单行答案，未输入')
+            self._finish_text_diagnostic_error(token,error)
+            raise error
         try:
             pattern = self._exam_text_target(token, page_key=page_key, question_key=question_key,
                 question_number=question_number, identity=identity, writable=True)
@@ -1165,6 +1337,8 @@ class BrowserAccessibility:
                 raise AccessibilityActionError('文本框当前值未知，未输入')
             if actual == text:
                 self.last_action = 'UIA 文本已匹配'
+                self.last_text_diagnostic['success'] = True
+                self._record_text_diagnostic(token,'already_matched_no_input')
                 return actual
             if actual != expected_value:
                 raise AccessibilityActionError('文本框内容已变化，保留当前值，未输入')
@@ -1177,10 +1351,12 @@ class BrowserAccessibility:
                 if pattern.Value != expected_value:
                     raise AccessibilityActionError('文本框内容在输入前变化，未覆盖')
                 self.last_action_attempted = True
+                self._text_stage = 'value_set'
                 if pattern.SetValue(text, waitTime=.1) is not True:
                     raise AccessibilityActionError('文本输入结果未确认，先重新读取，未重复输入')
             observed = None
             for attempt in range(3):
+                self.last_text_diagnostic['readback_attempts'] = attempt+1
                 try:
                     pattern = self._exam_text_target(token, page_key=page_key, question_key=question_key,
                         question_number=question_number, identity=identity, writable=True)
@@ -1192,14 +1368,19 @@ class BrowserAccessibility:
                 if attempt < 2:
                     time.sleep(.1)
             if not isinstance(observed, str) or observed != text:
+                self._text_stage = 'readback_unconfirmed'
                 raise AccessibilityActionError('文本输入后读回不一致或未知，先重新读取，未重复输入')
             self.last_action = ('UIA 编辑器聚焦输入并截图读回确认' if mode == 'ueditor_visual' else
                 'UIA 编辑器聚焦输入并读回确认' if mode == 'ueditor' else 'UIA 文本填写并读回确认')
+            self.last_text_diagnostic['success'] = True
+            self._record_text_diagnostic(token,'readback_verified')
             return observed
         except Exception as exc:
+            self._finish_text_diagnostic_error(token,exc)
             if isinstance(exc, AccessibilityActionError):
                 raise
-            raise AccessibilityActionError(f'文本输入结果未知（{type(exc).__name__}），先重新读取，未重复输入') from exc
+            raise AccessibilityActionError(f'文本输入结果未知（{type(exc).__name__}），先重新读取，未重复输入',
+                diagnostic=json.loads(json.dumps(self.last_text_diagnostic))) from exc
         finally:
             if self.last_action_attempted:
                 self._controls.clear()

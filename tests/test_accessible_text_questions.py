@@ -1,5 +1,6 @@
 """章节文本题控件归属、ValuePattern填写及未知输入结果保护；不访问桌面。"""
 from copy import deepcopy
+import json
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -666,6 +667,75 @@ class VisualUEditorTextQuestionTests(unittest.TestCase):
         with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.replace_focused_text',side_effect=keyboard) as typed:
             self.assertEqual(reader.set_exam_text(token,'模型文字',expected_value='',**kwargs),'模型文字')
         self.assertEqual(state['after_reads'],3);typed.assert_called_once()
+
+
+class NativeTextFocusDiagnosticTests(unittest.TestCase):
+    def test_probe_keeps_before_diagnostic_when_original_top_window_gate_fails(self):
+        reader,snapshot,target,_,kwargs,_,_,_=visual_adapter()
+        target.owner_hwnd=2
+        token=snapshot.quiz_question_controls[0]['fields'][0]['token']
+        with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.Clicker') as clicker,patch('coursebot.windows.replace_focused_text') as typed:
+            data=reader.inspect_exam_text_focus(token,**kwargs)
+        self.assertFalse(data['success']);self.assertFalse(data['keyboard_sent'])
+        self.assertEqual(data['expected_hwnd'],1)
+        self.assertEqual(data['stages'][0]['top']['native_hwnd'],2)
+        self.assertEqual(data['error']['code'],'window_or_foreground_changed')
+        self.assertEqual(data['phase'],'validate_window')
+        target.SetFocus.assert_not_called();clicker.assert_not_called();typed.assert_not_called()
+
+    def test_probe_verifies_focus_without_typing_or_counting_an_input(self):
+        reader,snapshot,target,_,kwargs,_,_,_=visual_adapter()
+        with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.replace_focused_text') as typed:
+            data=reader.inspect_exam_text_focus(snapshot.quiz_question_controls[0]['fields'][0]['token'],**kwargs)
+        self.assertTrue(data['success']);self.assertTrue(data['inspection_only'])
+        self.assertFalse(data['keyboard_attempted']);self.assertFalse(data['keyboard_sent'])
+        self.assertEqual([step['stage'] for step in data['stages']],['before','after_set_focus','focus_verified'])
+        typed.assert_not_called();self.assertFalse(reader.last_action_attempted)
+        self.assertEqual(reader._controls,{})
+
+    def test_focused_pane_descendant_already_proves_target_document_through_parent_chain(self):
+        reader,snapshot,target,focus,kwargs,_,_,_=visual_adapter()
+        pane=UEControl(N(kind='PaneControl',automation_id='editor-body'));pane.parent=target
+        target.SetFocus.side_effect=lambda:focus.update(target=pane) or True
+        with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.replace_focused_text') as typed:
+            data=reader.inspect_exam_text_focus(snapshot.quiz_question_controls[0]['fields'][0]['token'],**kwargs)
+        self.assertTrue(data['success']);typed.assert_not_called()
+        self.assertEqual(data['stages'][-1]['focus_ancestors'][0]['kind'],'PaneControl')
+        self.assertEqual(data['stages'][-1]['focus_ancestors'][1]['automation_id'],'ueditor_0')
+
+    def test_click_exception_diagnostic_does_not_expose_arbitrary_error_text(self):
+        reader,snapshot,target,_,kwargs,_,_,_=visual_adapter()
+        target.SetFocus.side_effect=lambda:True
+        with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.Clicker') as clicker,patch('coursebot.windows.replace_focused_text') as typed:
+            clicker.return_value.click.side_effect=RuntimeError('https://private.example/?token=hidden private-answer')
+            clicker.return_value.last_error='https://private.example/?token=hidden'
+            clicker.return_value.last_method='SetCursorPos+SendInput'
+            data=reader.inspect_exam_text_focus(snapshot.quiz_question_controls[0]['fields'][0]['token'],**kwargs)
+        self.assertFalse(data['success']);self.assertTrue(data['clicker']['attempted'])
+        self.assertFalse(data['clicker']['returned_normally']);self.assertEqual(data['clicker']['error_type'],'RuntimeError')
+        self.assertEqual(data['clicker']['last_error'],'present-unclassified')
+        self.assertNotIn('private.example',json.dumps(data));self.assertNotIn('private-answer',json.dumps(data))
+        typed.assert_not_called()
+
+    def test_explicit_false_click_is_recorded_and_never_sends_keyboard(self):
+        reader,snapshot,target,focus,kwargs,_,_,_=visual_adapter();target.SetFocus.side_effect=lambda:True
+        with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.Clicker') as clicker,patch('coursebot.windows.replace_focused_text') as typed:
+            clicker.return_value.click.side_effect=lambda x,y:focus.update(target=target) or False
+            data=reader.inspect_exam_text_focus(snapshot.quiz_question_controls[0]['fields'][0]['token'],**kwargs)
+        self.assertFalse(data['success']);self.assertIs(data['clicker']['returned'],False)
+        typed.assert_not_called();self.assertFalse(reader.last_action_attempted)
+
+    def test_write_failure_attaches_serializable_nontext_diagnostic(self):
+        reader,snapshot,target,_,kwargs,_,_,_=visual_adapter();target.owner_hwnd=2
+        with patch('coursebot.windows.is_foreground',return_value=True):
+            with self.assertRaises(AccessibilityActionError) as captured:
+                reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'私密答案不应导出',expected_value='',**kwargs)
+        diagnostic=captured.exception.diagnostic
+        self.assertEqual(diagnostic,reader.last_text_diagnostic)
+        data=json.dumps(diagnostic,ensure_ascii=False)
+        self.assertNotIn('私密答案',data);self.assertNotIn('private',data);self.assertNotIn('实际题干',data)
+        self.assertNotIn('value',diagnostic['stages'][0]['target'])
+        self.assertFalse(diagnostic['keyboard_sent'])
 
 
 if __name__ == '__main__': unittest.main()

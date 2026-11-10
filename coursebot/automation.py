@@ -151,12 +151,14 @@ class AutomationWorker(threading.Thread):
         out_queue: queue.Queue,
         stop_event: threading.Event,
         *, verify_exam_only: bool = False, inspect_footer_only: bool = False, inspect_review_only: bool = False,
+        inspect_text_focus_only: bool = False,
     ):
         super().__init__(daemon=True, name="coursebot-automation")
         self.settings = settings
         self.verify_exam_only = verify_exam_only
         self.inspect_footer_only = inspect_footer_only
         self.inspect_review_only = inspect_review_only
+        self.inspect_text_focus_only = inspect_text_focus_only
         self.window = window
         self.queue = out_queue
         self.stop_event = stop_event
@@ -379,6 +381,9 @@ class AutomationWorker(threading.Thread):
             if self.settings.dry_run:
                 self._log("试运行模式：只识别、不点击", "warning")
             self._preflight()
+            if self.inspect_text_focus_only:
+                self._inspect_text_focus()
+                return
             if self.inspect_review_only:
                 self._inspect_exam_review()
                 return
@@ -407,6 +412,43 @@ class AutomationWorker(threading.Thread):
         finally:
             self._cleanup()
             self._emit("stopped", reason=self._stop_reason)
+
+    def _save_text_diagnostic(self, diagnostic, *, page_key='', question_key='', number='', name='text_input_diagnostic'):
+        if not isinstance(diagnostic, dict) or not diagnostic:
+            return
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        payload = dict(run_log=self.log_file.name if self.log_file else None, page_key=page_key,
+            question_key=question_key, number=number, diagnostic=diagnostic,
+            recorded_at=datetime.now().isoformat(timespec='seconds'))
+        (LOG_DIR/f'{name}.json').write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+
+    def _inspect_text_focus(self) -> None:
+        """Only inspect/focus one already-visible editor; never solve, fill, submit or navigate."""
+        self._prepare_window_capture()
+        self._browser_reader = self._new_browser_reader()
+        snapshot = self._browser_reader.read()
+        if not snapshot.complete or not snapshot.page_key or snapshot.page_kind != 'quiz':
+            raise NavigationFailed('当前测验身份或完整清单未确认，未检查填空焦点')
+        candidates = [(question,field) for question in snapshot.quiz_question_controls
+            if question.get('fields_complete') and question.get('identity')
+            for field in question.get('fields',[]) if field.get('mode') in {'ueditor','ueditor_visual'}
+            and field.get('offscreen') is False]
+        if len(candidates) != 1:
+            raise NavigationFailed('当前须完整显示唯一待检查的填空编辑器；未滚动、填写或提交')
+        question,field = candidates[0]
+        if self.settings.dry_run:
+            self._stop_reason = '试运行不移动编辑焦点，未填写或提交'
+            return
+        self._require_input_foreground()
+        diagnostic = self._browser_reader.inspect_exam_text_focus(field['token'],page_key=snapshot.page_key,
+            question_key=question['key'],question_number=question['number'],identity=question['identity'])
+        self._save_text_diagnostic(diagnostic,page_key=snapshot.page_key,question_key=question['key'],
+            number=question['number'],name='text_focus_probe')
+        self._stop_reason = '填空焦点检查完成；未调用模型、输入正文、提交或切换章节'
+        if diagnostic.get('error'):
+            self._log('填空焦点诊断已保存：'+str(diagnostic['error']),'warning')
+        else:
+            self._log('填空焦点诊断已保存；未填写正文或提交')
 
     def _inspect_exam_review(self) -> None:
         """只读盘点当前测验批改；不改选项、不提交、不调用模型或切章。"""
@@ -3227,6 +3269,9 @@ class AutomationWorker(threading.Thread):
             self._log(f'第 {q.number} 题文本答案已逐空核验，计入已答（{len(observed)} 空）')
             return changed or new
         except AccessibilityActionError as exc:
+            self._save_text_diagnostic(getattr(self._browser_reader,'last_text_diagnostic',None),
+                page_key=kwargs.get('page_key','') if 'kwargs' in locals() else '',
+                question_key=q.native_key,number=q.number)
             raise NavigationFailed(f'文本控件输入/读回未确认：{exc}；未提交') from exc
         except LLMStalledError as exc:
             self._stop_reason = str(exc)
