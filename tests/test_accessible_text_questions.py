@@ -463,8 +463,9 @@ class UEditorTextQuestionTests(unittest.TestCase):
                 else: other=UEControl(N(kind='DocumentControl',role='document',automation_id='ueditor_0'))
                 target.SetFocus.side_effect=lambda:focus.update(target=other) or True
                 token=snapshot.quiz_question_controls[0]['fields'][0]['token']
-                with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker'), patch('coursebot.windows.replace_focused_text') as keyboard:
+                with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker') as clicker, patch('coursebot.windows.replace_focused_text') as keyboard:
                     with self.assertRaises(AccessibilityActionError):reader.set_exam_text(token,'不应输入',expected_value='',**kwargs)
+                clicker.return_value.click.assert_called_once_with(316,356)
                 keyboard.assert_not_called();self.assertFalse(reader.last_action_attempted)
 
     def test_nonfocusable_document_uses_only_verified_editor_bounds_then_checks_focus(self):
@@ -476,7 +477,39 @@ class UEditorTextQuestionTests(unittest.TestCase):
         with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker') as clicker, patch('coursebot.windows.replace_focused_text',side_effect=type_value):
             clicker.return_value.click.side_effect=lambda x,y:focus.update(target=target)
             self.assertEqual(reader.set_exam_text(token,'正文',expected_value='',**kwargs),'正文')
-        clicker.return_value.click.assert_called_once_with(650,380)
+        clicker.return_value.click.assert_called_once_with(316,356)
+
+    def test_real_editor_shape_clicks_first_line_inset_instead_of_blank_centre(self):
+        reader,snapshot,target,focus,kwargs=ue_adapter()
+        reader.window=WindowInfo(1,'test','browser',0,0,2560,1528)
+        target.BoundingRectangle=types.SimpleNamespace(left=430,top=1060,right=1661,bottom=1146)
+        row=target.GetParentControl().GetParentControl().GetParentControl()
+        label=next(node for node in row.walk() if node.Name=='第1空：')
+        label.BoundingRectangle=types.SimpleNamespace(left=300,top=1060,right=420,bottom=1110)
+        question=row.GetParentControl().GetParentControl()
+        question.BoundingRectangle=types.SimpleNamespace(left=100,top=80,right=1800,bottom=1200)
+        target.SetFocus.side_effect=lambda:True
+        def type_value(text,hwnd,*,focus_check):
+            self.assertTrue(focus_check());target.text_pattern.text=text+'\r\n';return True
+        with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker') as clicker, patch('coursebot.windows.replace_focused_text',side_effect=type_value):
+            clicker.return_value.click.side_effect=lambda x,y:focus.update(target=target)
+            self.assertEqual(reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'正文',expected_value='',**kwargs),'正文')
+        clicker.return_value.click.assert_called_once_with(446,1076)
+
+    def test_small_editor_inset_stays_strictly_inside_or_refuses_click(self):
+        for box,expected in (((300,340,308,346),(304,343)),((300.2,340.2,302.2,342.2),(301,341)),((300,340,301,341),None)):
+            with self.subTest(box=box):
+                reader,snapshot,target,_,kwargs=ue_adapter()
+                target.BoundingRectangle=types.SimpleNamespace(left=box[0],top=box[1],right=box[2],bottom=box[3])
+                target.SetFocus.side_effect=lambda:True
+                with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker') as clicker, patch('coursebot.windows.replace_focused_text') as keyboard:
+                    with self.assertRaises(AccessibilityActionError):
+                        reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'正文',expected_value='',**kwargs)
+                if expected is None:clicker.return_value.click.assert_not_called()
+                else:
+                    clicker.return_value.click.assert_called_once_with(*expected)
+                    self.assertTrue(box[0]<expected[0]<box[2] and box[1]<expected[1]<box[3])
+                keyboard.assert_not_called();self.assertFalse(reader.last_action_attempted)
 
     def test_false_or_partial_unicode_input_is_pending_and_never_resent(self):
         reader,snapshot,target,_,kwargs=ue_adapter()

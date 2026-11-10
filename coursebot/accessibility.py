@@ -1227,10 +1227,18 @@ class BrowserAccessibility:
                 raise AccessibilityActionError('编辑器聚焦期间前台改变，未输入')
             self._exam_text_target(token, writable=True, **kwargs)
             rect = cached_bounds(control.BoundingRectangle)
+            # Empty rich editors may only focus in their first text line; the
+            # document centre can be blank page space below that editable line.
+            interior = (math.floor(rect[0])+1, math.floor(rect[1])+1,
+                math.ceil(rect[2])-1, math.ceil(rect[3])-1)
+            if interior[0] > interior[2] or interior[1] > interior[3]:
+                raise AccessibilityActionError('编辑器范围内无安全聚焦位置，未输入')
+            point = [max(interior[0], min(interior[2], math.floor(rect[0]+min(16,(rect[2]-rect[0])/2)))),
+                max(interior[1], min(interior[3], math.floor(rect[1]+min(16,(rect[3]-rect[1])/2))))]
             clicker = native_input.Clicker()
             self._text_stage = 'focus_click'
             report = self.last_text_diagnostic['clicker']
-            report.update(attempted=True,point=[int((rect[0]+rect[2])/2),int((rect[1]+rect[3])/2)])
+            report.update(attempted=True,point=point)
             try:
                 returned = clicker.click(*report['point'])
                 report.update(returned_normally=True,returned=returned if isinstance(returned,bool) else None,
