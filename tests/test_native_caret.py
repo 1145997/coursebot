@@ -1,8 +1,8 @@
 """Win32 caret 机械快照；所有 API 均模拟，不访问桌面或发送输入。"""
 import ctypes
-from contextlib import contextmanager
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from coursebot import windows
 
@@ -28,11 +28,18 @@ class FakeUser32:
         self.bad_cbsize = False; self.identity_hook = None; self.convert_hook = None; self.gui_hook = None
         self.physical = False; self.context_entries = 0
 
-    @contextmanager
-    def coordinates(self):
-        self.context_entries += 1; self.physical = True
-        try: yield
-        finally: self.physical = False
+    def SetThreadDpiAwarenessContext(self, context):
+        value = getattr(context, 'value', context)
+        if value in (-4, ctypes.c_void_p(-4).value):
+            self.context_entries += 1; self.physical = True
+            return 1234
+        assert value == 1234
+        self.physical = False
+        return ctypes.c_void_p(-4).value
+
+    def GetSystemMetrics(self, index):
+        assert self.physical
+        return {76:-1920,77:-120,78:6400,79:2400}[index]
 
     def IsWindow(self, hwnd): return hwnd in self.valid
     def IsWindowVisible(self, hwnd): return hwnd not in self.hidden
@@ -87,11 +94,9 @@ class FakeUser32:
 
 class NativeCaretTests(unittest.TestCase):
     def setUp(self):
-        self.native_api = windows.user32
+        self.native_api = windows._caret_user32
         self.api = FakeUser32()
-        self.patches = [patch.object(windows, 'user32', self.api),
-                        patch.object(windows, 'physical_coordinates', self.api.coordinates),
-                        patch.object(windows, 'virtual_screen', return_value=(-1920, -120, 6400, 2400))]
+        self.patches = [patch.object(windows, '_caret_user32', self.api)]
         for mocked in self.patches: mocked.start()
         self.addCleanup(lambda: [mocked.stop() for mocked in reversed(self.patches)])
 
@@ -111,6 +116,8 @@ class NativeCaretTests(unittest.TestCase):
                          72 if ctypes.sizeof(ctypes.c_void_p) == 8 else 48)
 
     def test_native_declarations_preserve_handle_width_and_output_pointer_types(self):
+        self.assertIsNot(self.native_api, windows.user32)
+        self.assertIsNot(self.native_api.GetAncestor, windows.user32.GetAncestor)
         self.assertIs(self.native_api.GetForegroundWindow.restype, windows.wintypes.HWND)
         self.assertIs(self.native_api.GetAncestor.restype, windows.wintypes.HWND)
         self.assertEqual(self.native_api.GetGUIThreadInfo.argtypes,
@@ -251,6 +258,68 @@ class NativeCaretTests(unittest.TestCase):
                 if count == trigger: api.origins[CHILD] = (140,170)
             self.api.convert_hook = move
             with self.subTest(trigger=trigger): self.assertIsNone(self.snapshot())
+
+    def test_private_factory_does_not_change_third_party_shared_abi(self):
+        names = ('GetGUIThreadInfo','GetWindowThreadProcessId','GetForegroundWindow','GetAncestor',
+                 'IsWindow','IsWindowVisible','IsIconic','IsChild','GetClientRect','ClientToScreen',
+                 'SetThreadDpiAwarenessContext','GetSystemMetrics')
+        shared = SimpleNamespace(**{name:Mock(argtypes=[ctypes.c_void_p],restype=ctypes.c_longlong)
+                                   for name in names})
+        # 精确复现 uiautomation 的 signed c_int flag；纯内存 callback，不调用 Win32。
+        callback = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+        shared.GetAncestor = callback(lambda handle, flag: handle)
+        before = {name:(getattr(shared,name).argtypes,getattr(shared,name).restype) for name in names}
+        private = SimpleNamespace(**{name:Mock() for name in names})
+        with patch.object(windows,'user32',shared), \
+                patch.object(windows.ctypes,'windll',SimpleNamespace(user32=shared)), \
+                patch.object(windows.ctypes,'WinDLL',return_value=private) as loader:
+            self.assertIs(windows._load_native_caret_api(),private)
+        loader.assert_called_once_with('user32',use_last_error=True)
+        for name in names:
+            self.assertEqual((getattr(shared,name).argtypes,getattr(shared,name).restype),before[name])
+        self.assertEqual(shared.GetAncestor(ctypes.c_void_p(TARGET),ctypes.c_int(2)),TARGET)
+        self.assertEqual(private.GetAncestor.argtypes,[windows.wintypes.HWND,windows.wintypes.UINT])
+        self.assertEqual(private.GetGUIThreadInfo.argtypes,
+                         [windows.wintypes.DWORD,ctypes.POINTER(windows.GUITHREADINFO)])
+
+    def test_snapshots_never_use_shared_dll_or_legacy_coordinate_helpers(self):
+        class ForbiddenShared:
+            def __getattr__(self, name): raise AssertionError('shared API '+name)
+        with patch.object(windows,'user32',ForbiddenShared()), \
+                patch.object(windows,'physical_coordinates',side_effect=AssertionError('legacy DPI')) as dpi, \
+                patch.object(windows,'_client_rect_physical',side_effect=AssertionError('legacy rect')) as rect, \
+                patch.object(windows,'virtual_screen',side_effect=AssertionError('legacy desktop')) as desktop:
+            self.assertIsNotNone(self.snapshot())
+            self.api.states[0]['flags'] = 0
+            self.assertIsNotNone(self.snapshot(raw=True))
+            dpi.assert_not_called(); rect.assert_not_called(); desktop.assert_not_called()
+
+    def test_private_dll_or_dpi_failure_has_no_shared_fallback(self):
+        with patch.object(windows.ctypes,'WinDLL',side_effect=OSError('unavailable')):
+            self.assertIsNone(windows._load_native_caret_api())
+        with patch.object(windows,'_caret_user32',None):
+            self.assertIsNone(self.snapshot())
+        with patch.object(self.api,'SetThreadDpiAwarenessContext',return_value=None):
+            self.assertIsNone(self.snapshot())
+        self.assertEqual(self.api.gui_calls,[])
+
+    def test_private_dpi_context_is_restored_after_success_or_api_failure(self):
+        original = self.api.SetThreadDpiAwarenessContext
+        with patch.object(self.api,'SetThreadDpiAwarenessContext',side_effect=original) as setter:
+            self.assertIsNotNone(self.snapshot())
+            self.assertEqual(setter.call_count,2)
+            self.assertEqual(setter.call_args.args,(1234,))
+            self.api.fail_gui.add(3)
+            self.assertIsNone(self.snapshot())
+            self.assertEqual(setter.call_count,4)
+        self.assertFalse(self.api.physical)
+
+    def test_private_dpi_restore_failure_returns_unknown(self):
+        original = self.api.SetThreadDpiAwarenessContext
+        def fail_restore(context):
+            return 0 if context == 1234 else original(context)
+        with patch.object(self.api,'SetThreadDpiAwarenessContext',side_effect=fail_restore):
+            self.assertIsNone(self.snapshot())
 
 
 if __name__ == '__main__':

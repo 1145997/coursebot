@@ -65,23 +65,32 @@ class GUITHREADINFO(ctypes.Structure):
 GUI_CARETBLINKING = 0x00000001
 GA_ROOT = 2
 
-# HWND 返回值必须是指针宽度；默认 c_int 会截断 64 位句柄。
-for _name, _args, _result in (
-        ('GetGUIThreadInfo', [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)], wintypes.BOOL),
-        ('GetWindowThreadProcessId', [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
-        ('GetForegroundWindow', [], wintypes.HWND),
-        ('GetAncestor', [wintypes.HWND, wintypes.UINT], wintypes.HWND),
-        ('IsWindow', [wintypes.HWND], wintypes.BOOL),
-        ('IsWindowVisible', [wintypes.HWND], wintypes.BOOL),
-        ('IsIconic', [wintypes.HWND], wintypes.BOOL),
-        ('IsChild', [wintypes.HWND, wintypes.HWND], wintypes.BOOL),
-        ('GetClientRect', [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
-        ('ClientToScreen', [wintypes.HWND, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL)):
+def _load_native_caret_api():
+    """独立函数对象保存 ABI，不修改 uiautomation 等使用的共享 windll。"""
     try:
-        _api = getattr(user32, _name)
-        _api.argtypes, _api.restype = _args, _result
+        api = ctypes.WinDLL('user32', use_last_error=True)
+        # HWND 必须保留指针宽度；RECT/POINT/GUITHREADINFO 指针类型只约束本实例。
+        for name, args, result in (
+                ('GetGUIThreadInfo', [wintypes.DWORD, ctypes.POINTER(GUITHREADINFO)], wintypes.BOOL),
+                ('GetWindowThreadProcessId', [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+                ('GetForegroundWindow', [], wintypes.HWND),
+                ('GetAncestor', [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+                ('IsWindow', [wintypes.HWND], wintypes.BOOL),
+                ('IsWindowVisible', [wintypes.HWND], wintypes.BOOL),
+                ('IsIconic', [wintypes.HWND], wintypes.BOOL),
+                ('IsChild', [wintypes.HWND, wintypes.HWND], wintypes.BOOL),
+                ('GetClientRect', [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+                ('ClientToScreen', [wintypes.HWND, ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+                ('SetThreadDpiAwarenessContext', [ctypes.c_void_p], ctypes.c_void_p),
+                ('GetSystemMetrics', [ctypes.c_int], ctypes.c_int)):
+            function = getattr(api, name)
+            function.argtypes, function.restype = args, result
+        return api
     except (AttributeError, OSError):
-        pass
+        return None
+
+
+_caret_user32 = _load_native_caret_api()
 
 
 try:
@@ -330,23 +339,48 @@ def raw_native_caret_snapshot(hwnd: int) -> dict | None:
     return _native_caret_snapshot(hwnd, require_blinking=False)
 
 
+@contextmanager
+def _caret_physical_coordinates():
+    previous = None
+    try:
+        previous = _caret_user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        pass
+    try:
+        yield bool(previous)
+    finally:
+        if previous and not _caret_user32.SetThreadDpiAwarenessContext(previous):
+            raise OSError('caret DPI context restoration failed')
+
+
+def _caret_client_rect_physical(hwnd: int) -> tuple[int, int, int, int] | None:
+    rect = wintypes.RECT()
+    if not _caret_user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    w, h = int(rect.right-rect.left), int(rect.bottom-rect.top)
+    point = wintypes.POINT()
+    if w <= 0 or h <= 0 or not _caret_user32.ClientToScreen(hwnd, ctypes.byref(point)):
+        return None
+    return int(point.x), int(point.y), w, h
+
+
 def _native_caret_snapshot(hwnd: int, *, require_blinking: bool) -> dict | None:
     if type(hwnd) is not int or not 0 < hwnd < 1 << (ctypes.sizeof(wintypes.HWND)*8):
         return None
 
     def identity(handle):
         pid = wintypes.DWORD()
-        tid = int(user32.GetWindowThreadProcessId(handle, ctypes.byref(pid)))
+        tid = int(_caret_user32.GetWindowThreadProcessId(handle, ctypes.byref(pid)))
         return (tid, int(pid.value)) if tid and pid.value else None
 
     def member(handle):
-        return bool(handle and user32.IsWindow(handle) and user32.IsWindowVisible(handle)
-            and not user32.IsIconic(handle) and (handle == hwnd or user32.IsChild(hwnd, handle))
-            and int(user32.GetAncestor(handle, GA_ROOT) or 0) == hwnd)
+        return bool(handle and _caret_user32.IsWindow(handle) and _caret_user32.IsWindowVisible(handle)
+            and not _caret_user32.IsIconic(handle) and (handle == hwnd or _caret_user32.IsChild(hwnd, handle))
+            and int(_caret_user32.GetAncestor(handle, GA_ROOT) or 0) == hwnd)
 
     def gui(thread_id):
         info = GUITHREADINFO(); info.cbSize = ctypes.sizeof(GUITHREADINFO)
-        if not user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+        if not _caret_user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
             return None
         if (info.cbSize != ctypes.sizeof(GUITHREADINFO) or info.flags & ~GUI_CARETBLINKING
                 or (require_blinking and not info.flags & GUI_CARETBLINKING)
@@ -359,10 +393,12 @@ def _native_caret_snapshot(hwnd: int, *, require_blinking: bool) -> dict | None:
         return int(info.flags), handles, rect
 
     try:
-        with physical_coordinates():
+        with _caret_physical_coordinates() as physical:
+            if not physical:
+                return None
             if not member(hwnd):
                 return None
-            foreground = int(user32.GetForegroundWindow() or 0)
+            foreground = int(_caret_user32.GetForegroundWindow() or 0)
             if not member(foreground):
                 return None
             target_ids, foreground_ids = identity(hwnd), identity(foreground)
@@ -380,38 +416,38 @@ def _native_caret_snapshot(hwnd: int, *, require_blinking: bool) -> dict | None:
                 return None
             # 0 宽竖 caret 可以规范成 1px；其余尺寸只保留原生数据。
             owner = wintypes.RECT()
-            if (not user32.GetClientRect(caret, ctypes.byref(owner))
+            if (not _caret_user32.GetClientRect(caret, ctypes.byref(owner))
                     or not owner.left <= l < max(r, l+1) <= owner.right
                     or not owner.top <= t < b <= owner.bottom):
                 return None
             p0, p1 = wintypes.POINT(l, t), wintypes.POINT(r, b)
-            if (not user32.ClientToScreen(caret, ctypes.byref(p0))
-                    or not user32.ClientToScreen(caret, ctypes.byref(p1))):
+            if (not _caret_user32.ClientToScreen(caret, ctypes.byref(p0))
+                    or not _caret_user32.ClientToScreen(caret, ctypes.byref(p1))):
                 return None
             if p1.x-p0.x != r-l or p1.y-p0.y != b-t:
                 return None
             rect = (int(p0.x), int(p0.y), int(p1.x) if r > l else int(p0.x)+1, int(p1.y))
-            owner_rect = _client_rect_physical(caret)
-            target_rect = _client_rect_physical(hwnd)
+            owner_rect = _caret_client_rect_physical(caret)
+            target_rect = _caret_client_rect_physical(hwnd)
             if (not owner_rect or not target_rect
                     or owner_rect != (p0.x-l+owner.left, p0.y-t+owner.top,
                                       owner.right-owner.left, owner.bottom-owner.top)):
                 return None
-            vx, vy, vw, vh = virtual_screen()
+            vx, vy, vw, vh = (int(_caret_user32.GetSystemMetrics(index)) for index in (76, 77, 78, 79))
             if (vw <= 0 or vh <= 0 or not vx <= rect[0] < rect[2] <= vx+vw
                     or not vy <= rect[1] < rect[3] <= vy+vh
                     or not target_rect[0] <= rect[0] < rect[2] <= target_rect[0]+target_rect[2]
                     or not target_rect[1] <= rect[1] < rect[3] <= target_rect[1]+target_rect[3]):
                 return None
             # 同次机械快照必须稳定；失焦、HWND 重用或窗口移动均返回未知。
-            if (int(user32.GetForegroundWindow() or 0) != foreground
+            if (int(_caret_user32.GetForegroundWindow() or 0) != foreground
                     or identity(hwnd) != target_ids or identity(foreground) != foreground_ids
                     or gui(foreground_ids[0]) != first
                     or any(not member(handle) or identity(handle) != ids for handle, ids in owner_ids.items())
                     or not member(hwnd) or not member(foreground)
-                    or _client_rect_physical(caret) != owner_rect
-                    or _client_rect_physical(hwnd) != target_rect
-                    or int(user32.GetForegroundWindow() or 0) != foreground):
+                    or _caret_client_rect_physical(caret) != owner_rect
+                    or _caret_client_rect_physical(hwnd) != target_rect
+                    or int(_caret_user32.GetForegroundWindow() or 0) != foreground):
                 return None
             return dict(hwnd=hwnd, foreground_hwnd=foreground, thread_id=foreground_ids[0],
                 process_id=target_ids[1], flags=flags, hwnd_active=active, hwnd_focus=focus,

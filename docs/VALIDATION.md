@@ -1,5 +1,13 @@
 # 本轮验证记录
 
+## exp.41：隔离光标接口声明，修复窗口检查参数冲突
+
+exp.40独立包实际run_20261110_215400.log于21:54:39正常顺序识别q5题干，21:54:47.825与21:55:28.695记录ArgumentError，21:55:28.718达到停止边界。最新第二次机械诊断为validate_window阶段，没有尝试SetFocus、坐标点击或键盘输入；首轮JSON已覆盖，不伪称保留两份阶段快照。本run无文本读回成功、章节提交、批改或完成。原日志与JSON封存在release/exp41-diagnostics/exp40_run215400/evidence.json，SHA 31d90641c9de9238355d506ca477b36c41880f6b7557a727b3b568a7a293f67e。不能把该错误归因于用户切窗，也不能说光标核验已实页通过。
+
+根因是新光标API在共享ctypes.windll.user32上设置严格参数声明，污染uiautomation原有GetAncestor调用；其c_int(flag)与新UINT声明冲突。exp.41将光标API、DPI上下文、客户区转换和虚拟桌面查询全部移至独立WinDLL实例，原窗口接口不改。私有接口不可用时返回未知，不回退共享DLL；严格光标归属、逐批焦点检查、只输入一次及实际读回保护保持。
+
+790项全回归、compileall及diff检查通过，新增共享ABI隔离、第三方signed参数调用、strict/raw路径不触共享接口及DPI失败/恢复专项。新独立包实际填答、平台批改和整课完成仍待新run证明。整课目标、本地qwen3:4b、个人配置与真实历史/旧包保留，不push/tag/公开发布，不创建监控。
+
 ## exp.40：课程根焦点下的原生活动光标补充证明
 
 exp.39独立包实际run205400在20:54:45与20:55:27均因编辑器焦点未确认停止。首行(446,1076)实际点击正常，窗口/前台匹配，UIA仍只报告学生页RootWebArea，未出现ueditor_0祖先；键盘attempted/sent=false，0提交/批改/完成。新run证据独立封存release/exp40-diagnostics/exp39_run205400/evidence.json，SHA 04af4ff67609263d0b839665685ce6ab7780bfa19a9f0d4c6ca90c7450fb4e6d，不拼exp.38。
