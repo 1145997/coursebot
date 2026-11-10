@@ -46,5 +46,17 @@ class TextFocusInspectionTests(unittest.TestCase):
             reader.inspect_exam_text_focus.assert_not_called()
             reader.set_exam_text.assert_not_called();w.llm.solve_text.assert_not_called()
 
+    def test_unknown_current_value_can_be_diagnosed_but_never_filled(self):
+        w,reader=self.setup_worker()
+        group=reader.read.return_value.quiz_question_controls[0]
+        group.update(fields_complete=False,fields_structure_complete=True)
+        group['fields'][0].update(mode='ueditor',value_known=False)
+        with TemporaryDirectory() as folder,patch('coursebot.automation.LOG_DIR',Path(folder)):
+            w._inspect_text_focus()
+            data=json.loads((Path(folder)/'text_focus_probe.json').read_text('utf-8'))
+        self.assertFalse(data['diagnostic']['read_state']['value_known'])
+        reader.inspect_exam_text_focus.assert_called_once()
+        reader.set_exam_text.assert_not_called();w.llm.solve_text.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

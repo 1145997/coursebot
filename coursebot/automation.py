@@ -310,10 +310,14 @@ class AutomationWorker(threading.Thread):
         if self.capture is None or self.ocr is None:
             return None
 
+        contexts = []
         def context():
             self._check_stop()
             current = get_window_info(self.window.hwnd)
-            if current is None or not is_foreground(self.window.hwnd):
+            foreground = is_foreground(self.window.hwnd)
+            if self.inspect_text_focus_only:
+                contexts.append(dict(window_exists=current is not None,foreground=foreground))
+            if current is None or not foreground:
                 return None
             geometry = (current.left, current.top, current.width, current.height)
             captured = self.capture.window
@@ -321,8 +325,18 @@ class AutomationWorker(threading.Thread):
                 return None
             return (current.hwnd, *geometry, window_dpi(current.hwnd))
 
-        return read_editor_frame_value(bounds, frame_provider=self._grab,
-            context_provider=context, value_reader=self.ocr.editor_value)
+        try:
+            value = read_editor_frame_value(bounds, frame_provider=self._grab,
+                context_provider=context, value_reader=self.ocr.editor_value)
+            if self.inspect_text_focus_only:
+                report=dict(bounds=list(bounds),contexts=contexts,value_known=isinstance(value,str))
+                self._editor_read_diagnostics=getattr(self,'_editor_read_diagnostics',[])[-4:]+[report]
+            return value
+        except Exception as exc:
+            if self.inspect_text_focus_only:
+                self._editor_read_diagnostics=getattr(self,'_editor_read_diagnostics',[])[-4:]+[
+                    dict(bounds=list(bounds),contexts=contexts,error_type=type(exc).__name__)]
+            raise
 
     def _emit_preview(self, frame: Frame, force: bool = False) -> None:
         if not self.settings.preview_enabled:
@@ -430,7 +444,7 @@ class AutomationWorker(threading.Thread):
         if not snapshot.complete or not snapshot.page_key or snapshot.page_kind != 'quiz':
             raise NavigationFailed('当前测验身份或完整清单未确认，未检查填空焦点')
         candidates = [(question,field) for question in snapshot.quiz_question_controls
-            if question.get('fields_complete') and question.get('identity')
+            if question.get('fields_structure_complete',question.get('fields_complete')) and question.get('identity')
             for field in question.get('fields',[]) if field.get('mode') in {'ueditor','ueditor_visual'}
             and field.get('offscreen') is False]
         if len(candidates) != 1:
@@ -442,6 +456,9 @@ class AutomationWorker(threading.Thread):
         self._require_input_foreground()
         diagnostic = self._browser_reader.inspect_exam_text_focus(field['token'],page_key=snapshot.page_key,
             question_key=question['key'],question_number=question['number'],identity=question['identity'])
+        diagnostic['read_state']=dict(fields_complete=bool(question.get('fields_complete')),
+            value_known=bool(field.get('value_known')),mode=field.get('mode'))
+        diagnostic['pixel_reads']=getattr(self,'_editor_read_diagnostics',[])
         self._save_text_diagnostic(diagnostic,page_key=snapshot.page_key,question_key=question['key'],
             number=question['number'],name='text_focus_probe')
         self._stop_reason = '填空焦点检查完成；未调用模型、输入正文、提交或切换章节'
