@@ -290,6 +290,122 @@ class TextOCR:
         """完整选项正文 ROI 的单汉字，须原图/增强高置信双读一致。"""
         return self._short_character(crop)
 
+    def editor_value(self, crop: np.ndarray) -> str | None:
+        """只核验白色编辑器内容视口；不确定、裁切或多行均不返回值。"""
+        if getattr(self, 'check_stop', None):
+            self.check_stop()
+        if (not isinstance(crop, np.ndarray) or crop.dtype != np.uint8
+                or crop.ndim not in (2, 3) or crop.size == 0
+                or (crop.ndim == 3 and crop.shape[2] != 3)):
+            return None
+        h, w = crop.shape[:2]
+        if not (24 <= h <= 240 and 40 <= w <= 2400):
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        signal = (crop.min(axis=2) if crop.ndim == 3 else gray) < 255
+        if crop.ndim == 3:
+            channels = crop.astype(np.int16)
+            if np.any((channels.max(axis=2)-channels.min(axis=2) > 16) & signal):
+                return None
+        # 原生内容框可能恰好包含四个 5px 浅色圆角；只忽略镜像一致的
+        # 浅色装饰，不能泛裁四边而隐藏触边文字或单侧遮挡。
+        corners = [gray[:5, :5], gray[:5, -5:][:, ::-1],
+                   gray[-5:, :5][::-1], gray[-5:, -5:][::-1, ::-1]]
+        corner_shape = np.array([[True]*5, [True, True, False, False, False],
+                                 [True, False, False, False, False],
+                                 [True, False, False, False, False],
+                                 [True, False, False, False, False]])
+        decoration = np.array_equal(corners[0] < 255, corner_shape)
+        if decoration and min(int(corner.min()) for corner in corners) >= 235 and all(
+                np.array_equal(corners[0], corner) for corner in corners[1:]):
+            gray = gray.copy()
+            signal = signal.copy()
+            gray[:5, :5] = gray[:5, -5:] = gray[-5:, :5] = gray[-5:, -5:] = 255
+            signal[:5, :5] = signal[:5, -5:] = signal[-5:, :5] = signal[-5:, -5:] = False
+        # 浅灰、纹理、底色或遮罩不能因 OCR 没读到字而当作空答案。
+        if not signal.any():
+            return ''
+        if float((gray >= 245).mean()) < .90:
+            return None
+        ink = gray < 230
+        ys, xs = np.where(ink)
+        if not len(xs):
+            return None
+        near_ink = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        if np.any(signal & ~near_ink):
+            return None
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max())+1, int(ys.min()), int(ys.max())+1
+        ih, iw = y1-y0, x1-x0
+        # 空编辑器只忽略左侧起点处单个实心细竖光标，横线/点/远端线不忽略。
+        if (1 <= iw <= 2 and 14 <= ih <= 40 and 2 <= x0 <= 14
+                and 4 <= y0 <= 24 and y1 <= h-4 and ink[y0:y1, x0:x1].all()):
+            return ''
+        if (min(x0, y0, w-x1, h-y1) < 4 or x0 > max(24, h*.35)
+                or not 8 <= ih <= min(48, h*.65) or iw > min(1024, w-8)):
+            return None
+        active = np.flatnonzero(ink.sum(axis=1) >= 2)
+        if (len(active) < 6 or np.any(np.diff(active) > 3)
+                or active[0]-y0 > 2 or y1-1-active[-1] > 2):
+            return None
+        density = float(ink[y0:y1, x0:x1].mean())
+        if not .04 <= density <= .65:
+            return None
+        count, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
+        components = stats[1:]
+        if count > 200 or any(c[cv2.CC_STAT_WIDTH] > ih*2.5 for c in components):
+            return None
+        if any(c[cv2.CC_STAT_WIDTH] >= 8 and c[cv2.CC_STAT_HEIGHT] >= 8
+               and c[cv2.CC_STAT_AREA] / (c[cv2.CC_STAT_WIDTH]*c[cv2.CC_STAT_HEIGHT]) > .85
+               for c in components):
+            return None
+        # 独立第二行的句号、点或很短的文字也不能被单行 OCR 吞掉。
+        if any(c[cv2.CC_STAT_AREA] <= 2 for c in components):
+            return None
+        columns = np.flatnonzero(ink[y0:y1].any(axis=0))
+        if len(columns) > 1 and np.max(np.diff(columns)) > ih*3:
+            return None
+        patch = crop[max(0, y0-5):min(h, y1+5), max(0, x0-8):min(w, x1+8)].copy()
+        if patch.ndim == 2:
+            patch = cv2.cvtColor(patch, cv2.COLOR_GRAY2BGR)
+        if patch.shape[0] < 36:
+            factor = min(3.0, 48.0/patch.shape[0])
+            patch = cv2.resize(patch, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
+        try:
+            self._ensure()
+        except Exception:
+            return None
+
+        def read(candidate: np.ndarray) -> str | None:
+            if getattr(self, 'check_stop', None):
+                self.check_stop()
+            try:
+                with self._lock:
+                    result, _ = self._line(candidate)
+                if not result or len(result) != 1 or len(result[0]) < 3:
+                    return None
+                text, score = result[0][1], float(result[0][2])
+                # 不 NFKC、不 strip、不折叠空格；无法核验的首尾空白直接拒绝。
+                if (not isinstance(text, str) or not 1 <= len(text) <= 64
+                        or text[0].isspace() or text[-1].isspace()
+                        or any(unicodedata.category(char).startswith('C') or char in '\r\n\t'
+                               for char in text)):
+                    return None
+                letters = sum(not char.isspace() for char in text)
+                if not letters or iw > ih*max(1, letters)*1.8:
+                    return None
+                # RapidOCR 当前解码 mean(conf_list+[0])；换算逐字均值须 >= .90。
+                if not math.isfinite(score) or not 0 <= score <= 1 or score*(len(text)+1)/len(text) < .90:
+                    return None
+                return text
+            except Exception:
+                return None
+
+        original = read(patch)
+        if original is None:
+            return None
+        enhanced = read(self._enhance(patch))
+        return original if original == enhanced else None
+
     def _short_character(self, crop: np.ndarray, labels: set[str] | None = None) -> str:
         if getattr(self, 'check_stop', None):
             self.check_stop()

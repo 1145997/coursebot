@@ -1406,6 +1406,28 @@ def _judgment_review_value(anchor: OcrLine, lines: list[OcrLine], width: int) ->
     return value.strip()
 
 
+def _text_review_value(anchor: OcrLine, lines: list[OcrLine], width: int) -> str:
+    """Text answers are data: words such as 解析 inside them are not delimiters."""
+    match = re.search(r'我的答案\s*[:：]\s*(.*)', anchor.text)
+    if not match:
+        return ''
+    value = match.group(1)
+    cursor = anchor.x1
+    following = sorted((line for line in lines if line is not anchor
+        and line.x0 >= anchor.x1-2 and line.x1 < width*.6
+        and abs(line.cy-anchor.cy) < max(12,anchor.height*.6)),key=lambda line:line.x0)
+    for line in following:
+        if line.x0-cursor > max(32,anchor.height*2) or line.x1-anchor.x1 > max(96,anchor.height*6):
+            break
+        value += ' '+line.text
+        cursor = line.x1
+    # A merged reference/grade field has no safe text-value boundary. Refuse it
+    # entirely instead of saving a shortened answer as confirmed-correct.
+    if re.search(r'(?:正确答案|参考答案|答案解析|批改结果|得分|解析)\s*[:：]',value):
+        return ''
+    return value.strip()
+
+
 def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[ExamQuestion], width: int) -> list[ExamFeedback]:
     feedback=[]
     for anchor in lines:
@@ -1419,7 +1441,7 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
             # 单空批改只读取本题明示的已提交正文，不把输入框当前值或参考答案当作批改。
             values = []
             if len(question.text_fields) == 1 and question.kind == '填空题':
-                value = _judgment_review_value(anchor, lines, width).strip()
+                value = _text_review_value(anchor, lines, width)
                 below = image[min(image.shape[0],anchor.y1+3):min(image.shape[0],anchor.y1+int(anchor.height*1.7)),
                     max(0,anchor.x0):min(width,int(width*.62))]
                 # 仅接纳完整可见的短单行；下方还有正文像素时可能是续行或另一批改字段。

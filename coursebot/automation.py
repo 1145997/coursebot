@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 from .capture import Frame, ScreenCapture
+from .editor_capture import read_editor_frame_value
 from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
 from .config import LOG_DIR, Settings, masked_key
@@ -297,6 +298,30 @@ class AutomationWorker(threading.Thread):
                 self._sleep(0.3)
         raise RuntimeError(f"无法截取目标窗口：{last}")
 
+    def _new_browser_reader(self):
+        reader = BrowserAccessibility(self.window)
+        reader.set_text_value_reader(self._read_editor_pixels)
+        return reader
+
+    def _read_editor_pixels(self, bounds):
+        self._check_stop()
+        if self.capture is None or self.ocr is None:
+            return None
+
+        def context():
+            self._check_stop()
+            current = get_window_info(self.window.hwnd)
+            if current is None or not is_foreground(self.window.hwnd):
+                return None
+            geometry = (current.left, current.top, current.width, current.height)
+            captured = self.capture.window
+            if geometry != (captured.left, captured.top, captured.width, captured.height):
+                return None
+            return (current.hwnd, *geometry, window_dpi(current.hwnd))
+
+        return read_editor_frame_value(bounds, frame_provider=self._grab,
+            context_provider=context, value_reader=self.ocr.editor_value)
+
     def _emit_preview(self, frame: Frame, force: bool = False) -> None:
         if not self.settings.preview_enabled:
             return
@@ -390,7 +415,7 @@ class AutomationWorker(threading.Thread):
                 if self.capture is None:
                     self._prepare_window_capture()
                 if self._browser_reader is None:
-                    self._browser_reader = BrowserAccessibility(self.window)
+                    self._browser_reader = self._new_browser_reader()
                 snapshot = self._browser_reader.read()
                 if not snapshot.complete or not snapshot.page_key:
                     raise NavigationFailed('无法确认当前课程，未盘点批改')
@@ -430,7 +455,7 @@ class AutomationWorker(threading.Thread):
         if self.capture is None:
             self._prepare_window_capture()
         if self._browser_reader is None:
-            self._browser_reader = BrowserAccessibility(self.window)
+            self._browser_reader = self._new_browser_reader()
         snapshot = self._browser_reader.read()
         if not snapshot.complete:
             raise NavigationFailed(snapshot.problem or '无法读取完整课程正文')
@@ -540,7 +565,7 @@ class AutomationWorker(threading.Thread):
         self._prepare_window_capture()
         self._status("scanning", "正在扫描页面…")
         if self.settings.video_engine == "accessibility":
-            self._browser_reader = BrowserAccessibility(self.window)
+            self._browser_reader = self._new_browser_reader()
             if self._accessible_video_tick():
                 return
         # 上次可能停在页面中部；先回到顶部，避免漏掉上面的视频任务点。

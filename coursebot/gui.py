@@ -19,6 +19,7 @@ from . import __version__
 from .automation import AutomationWorker
 from .accessibility import BrowserAccessibility
 from .capture import ScreenCapture
+from .editor_capture import read_editor_frame_value
 from .config import CONFIG_PATH, LOG_DIR, Settings, masked_key
 from .llm import LLMClient
 from .ocr import TextOCR
@@ -1129,7 +1130,25 @@ class CourseBotApp:
             if win is None:
                 raise RuntimeError('目标窗口已关闭或最小化，无法扫描预览')
             log('info',f'显示适配：客户区 {win.width}×{win.height} @ ({win.left},{win.top})；DPI={window_dpi(win.hwnd)}；虚拟桌面={virtual_screen()}')
+            if self._preview_ocr is None:
+                self._preview_ocr = TextOCR(max_width)
+                self._preview_ocr.warmup()
+            cap = ScreenCapture(win)
+
+            def editor_context():
+                current = get_window_info(win.hwnd)
+                if current is None or not is_foreground(win.hwnd):
+                    return None
+                geometry = (current.left,current.top,current.width,current.height)
+                captured = cap.window
+                if geometry != (captured.left,captured.top,captured.width,captured.height):
+                    return None
+                return (current.hwnd,*geometry,window_dpi(current.hwnd))
+
             reader = BrowserAccessibility(win)
+            reader.set_text_value_reader(lambda bounds: read_editor_frame_value(bounds,
+                frame_provider=cap.grab,context_provider=editor_context,
+                value_reader=self._preview_ocr.editor_value))
             try:
                 inventory = reader.read()
             finally:
@@ -1146,9 +1165,6 @@ class CourseBotApp:
                 log("info", inventory.inventory_text())
             else:
                 log("warning", f"整页盘点未完成：{inventory.problem or '无法确认章节身份'}")
-            if self._preview_ocr is None:
-                self._preview_ocr = TextOCR(max_width)
-                self._preview_ocr.warmup()
             # 播放器控制栏会自动隐藏，先扫过视频区域再截图，确保时间可识别。
             try:
                 mover=Clicker()
@@ -1165,7 +1181,7 @@ class CourseBotApp:
             if refreshed is None:
                 raise RuntimeError('目标窗口已关闭或最小化')
             win=refreshed
-            cap = ScreenCapture(win)
+            cap.window = win
             frame = cap.grab()
             lines = self._preview_ocr.full(frame.image)
             diag=dict(self._preview_ocr.last_diagnostics)
