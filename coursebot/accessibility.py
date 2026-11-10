@@ -638,6 +638,7 @@ class BrowserAccessibility:
         self._exam_text_fields: dict[str, dict] = {}
         self._snapshot_page_key = ''
         self._text_value_reader = None
+        self._text_caret_reader = None
         self.last_text_diagnostic: dict = {}
         self._text_stage = 'idle'
         self.last_action = ""
@@ -651,6 +652,7 @@ class BrowserAccessibility:
         self._exam_text_fields.clear()
         self._snapshot_page_key = ''
         self._text_value_reader = None
+        self._text_caret_reader = None
         self._native = None
         if self._initializer:
             self._initializer.Uninitialize()
@@ -899,6 +901,13 @@ class BrowserAccessibility:
         if callback is not None and not callable(callback):
             raise TypeError('文本截图读取器必须可调用或为None')
         self._text_value_reader = callback
+        self._exam_text_fields.clear()
+
+    def set_text_caret_reader(self, callback) -> None:
+        """注入新鲜闪烁caret读值；参数和返回值均为物理屏幕LTRB，None为未知。"""
+        if callback is not None and not callable(callback):
+            raise TypeError('文本光标读取器必须可调用或为None')
+        self._text_caret_reader = callback
         self._exam_text_fields.clear()
 
     def _read_visual_text_value(self, token: str) -> str:
@@ -1205,9 +1214,9 @@ class BrowserAccessibility:
         self.last_text_diagnostic['error'] = dict(type=type(exc).__name__,code=code)
         exc.diagnostic = json.loads(json.dumps(self.last_text_diagnostic))
 
-    def _ueditor_focus_matches(self, control, expected_runtime: tuple) -> bool:
+    @staticmethod
+    def _ueditor_owns_control(current, control, expected_runtime: tuple) -> bool:
         try:
-            current = self._auto.GetFocusedControl()
             for _ in range(30):
                 if current is None:
                     return False
@@ -1220,7 +1229,38 @@ class BrowserAccessibility:
             return False
         return False
 
-    def _ueditor_caret_focus_matches(self, token: str, expected_runtime: tuple) -> bool:
+    def _ueditor_focus_matches(self, control, expected_runtime: tuple) -> bool:
+        try:
+            return self._ueditor_owns_control(self._auto.GetFocusedControl(),control,expected_runtime)
+        except Exception:
+            return False
+
+    def _ueditor_point_matches(self, point, control, expected_runtime: tuple) -> bool:
+        try:
+            hit = self._auto.ControlFromPoint(*point)
+            hit_bounds = cached_bounds(hit.BoundingRectangle) if hit else None
+            if (hit is None or str(hit.ControlTypeName) not in
+                    {'DocumentControl','EditControl','PaneControl','TextControl','GroupControl','CustomControl'}
+                    or hit.IsOffscreen is not False or hit.IsEnabled is not True
+                    or hit_bounds is None or not (hit_bounds[0] <= point[0] < hit_bounds[2]
+                        and hit_bounds[1] <= point[1] < hit_bounds[3])):
+                return False
+            return self._ueditor_owns_control(hit,control,expected_runtime)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _editor_caret_bounds(rect, bounds):
+        caret = _document_bounds(rect)
+        if (caret is not None and bounds[0] < caret[0] < caret[2] < bounds[2]
+                and bounds[1] < caret[1] < caret[3] < bounds[3]
+                and 0 < caret[2]-caret[0] <= 4
+                and max(4,2*(caret[2]-caret[0])) <= caret[3]-caret[1] <= min(80,bounds[3]-bounds[1])):
+            return caret
+        return None
+
+    def _ueditor_caret_focus_matches(self, token: str, expected_runtime: tuple, kwargs,
+                                      click_proof=None) -> bool:
         """Chrome只报告课程根焦点时，额外要求同一课程与本空内真实原生caret。"""
         from . import windows as native_input
         field = self._exam_text_fields.get(token, {})
@@ -1246,7 +1286,7 @@ class BrowserAccessibility:
                     mechanical[key] = list(value)
             proof['snapshot'] = mechanical
         try:
-            if not binding or control is None or not callable(strict):
+            if not binding or control is None:
                 if callable(raw):record(raw(self.window.hwnd))
                 return False
             proof.update(course_runtime=list(binding['runtime']),course_viewport=list(binding['bounds']))
@@ -1287,33 +1327,76 @@ class BrowserAccessibility:
                 proof['reason'] = 'focused_course_document_changed'
                 if callable(raw):record(raw(self.window.hwnd))
                 return False
-            data = strict(self.window.hwnd)
+            def stable():
+                self._exam_text_target(token,writable=True,**kwargs)
+                return (native_input.is_foreground(self.window.hwnd) and same_course_focus()
+                    and tuple(control.GetRuntimeId()) == expected_runtime
+                    and cached_bounds(control.BoundingRectangle) == bounds)
+            data = strict(self.window.hwnd) if callable(strict) else None
             if data is None:
                 proof['reason'] = 'active_caret_unproven'
                 if callable(raw):record(raw(self.window.hwnd))
+            else:
+                record(data)
+                required = ('hwnd','foreground_hwnd','focus_root','active_root','caret_root')
+                native_valid = (all(type(data.get(key)) is int and data[key] == self.window.hwnd for key in required)
+                    and type(data.get('flags')) is int and data['flags'] == 1
+                    and all(type(data.get(key)) is int and data[key] > 0 for key in
+                        ('thread_id','process_id','hwnd_focus','hwnd_active','hwnd_caret')))
+                if native_valid and self._editor_caret_bounds(data.get('rect'),bounds) and stable():
+                    proof.update(accepted=True,reason='same_course_editor_caret')
+                    return True
+                proof['reason'] = 'caret_window_state_or_bounds_unproven'
+            # 本地包装器未提供GetCaretRange便捷方法，实际COM pattern仍可查询。
+            text_proof = dict(available=False,active=False,owner_matches=False)
+            proof['textpattern2'] = text_proof
+            try:
+                pattern2 = control.GetPattern(getattr(self._auto.PatternId,'TextPattern2',10024))
+                if pattern2 is not None:
+                    text_proof['available'] = True
+                    active, text_range = getattr(pattern2,'pattern',pattern2).GetCaretRange()
+                    text_proof['active'] = type(active) in (int,bool) and active == 1
+                    if text_proof['active'] and text_range is not None:
+                        owner = text_range.GetEnclosingElement()
+                        if not hasattr(owner,'ControlTypeName'):
+                            owner = self._auto.Control.CreateControlFromElement(owner)
+                        owned = self._ueditor_owns_control(owner,control,expected_runtime)
+                        text_proof['owner_matches'] = owned
+                        raw_rect = text_range.GetBoundingRectangles()
+                        if (isinstance(raw_rect,(tuple,list)) and len(raw_rect)==4
+                                and all(type(n) in (int,float) and math.isfinite(n) for n in raw_rect)):
+                            x,y,w,h = raw_rect
+                            rect = (x,y,x+(w if w>0 else 1),y+h) if w>=0 else None
+                            caret = self._editor_caret_bounds(rect,bounds)
+                            text_proof['rect'] = list(rect) if rect else None
+                            if owned and caret and stable():
+                                proof.update(accepted=True,source='textpattern2',reason='active_same_editor_text_range')
+                                return True
+            except Exception as exc:
+                text_proof['error_type'] = type(exc).__name__
+            # 截图caret不能独自授权；必须是本次真实点击前后都命中同一编辑器。
+            callback = self._text_caret_reader
+            visual = dict(configured=callable(callback),click_proven=False)
+            proof['visual'] = visual
+            if (not callable(callback) or not isinstance(click_proof,dict)
+                    or click_proof.get('runtime') != expected_runtime or click_proof.get('bounds') != bounds
+                    or click_proof.get('before') is not True or click_proof.get('after') is not True
+                    or click_proof.get('clicked') is not True):
                 return False
-            record(data)
-            required = ('hwnd','foreground_hwnd','focus_root','active_root','caret_root')
-            if (any(type(data.get(key)) is not int or data[key] != self.window.hwnd for key in required)
-                    or data.get('flags') != 1 or type(data.get('flags')) is not int
-                    or any(type(data.get(key)) is not int or data[key] <= 0 for key in
-                        ('thread_id','process_id','hwnd_focus','hwnd_active','hwnd_caret'))):
-                proof['reason'] = 'caret_window_or_state_unproven'
+            visual['click_proven'] = True
+            point = click_proof['point']
+            if not self._ueditor_point_matches(point,control,expected_runtime) or not stable():
+                proof['reason'] = 'visual_click_target_changed'
                 return False
-            caret = _document_bounds(data.get('rect'))
-            if (caret is None or not (bounds[0] < caret[0] < caret[2] < bounds[2]
-                    and bounds[1] < caret[1] < caret[3] < bounds[3])
-                    or not (0 < caret[2]-caret[0] <= 4
-                        and max(4,2*(caret[2]-caret[0])) <= caret[3]-caret[1] <= min(80,bounds[3]-bounds[1]))):
-                proof['reason'] = 'caret_outside_editor_or_not_vertical'
-                return False
-            if (not native_input.is_foreground(self.window.hwnd) or not same_course_focus()
-                    or tuple(control.GetRuntimeId()) != expected_runtime
-                    or cached_bounds(control.BoundingRectangle) != bounds):
-                proof['reason'] = 'caret_proof_changed'
-                return False
-            proof.update(accepted=True, reason='same_course_editor_caret')
-            return True
+            rect = callback(bounds)
+            caret = self._editor_caret_bounds(rect,bounds)
+            visual['rect'] = list(caret) if caret else None
+            if (caret and stable() and self._ueditor_point_matches(point,control,expected_runtime)
+                    and stable()):
+                proof.update(accepted=True,source='visual_caret',reason='fresh_caret_after_same_editor_click')
+                return True
+            proof['reason'] = 'visual_caret_unknown_or_changed'
+            return False
         except Exception as exc:
             proof.update(reason='caret_proof_unavailable', error_type=type(exc).__name__)
             return False
@@ -1327,6 +1410,7 @@ class BrowserAccessibility:
                 or runtime != self._exam_text_fields[token].get('editor_runtime')):
             raise AccessibilityActionError('编辑器实际运行身份未确认，未输入')
         self.last_text_diagnostic['expected_editor_runtime'] = list(runtime)
+        click_proof = None
         def focus_check():
             def reject(reason):
                 proof = self.last_text_diagnostic.get('caret_proof')
@@ -1340,8 +1424,8 @@ class BrowserAccessibility:
                 if self._ueditor_focus_matches(control, runtime):
                     self.last_text_diagnostic['focus_proof_source'] = 'uia_editor'
                     return True
-                matched = self._ueditor_caret_focus_matches(token, runtime)
-                self.last_text_diagnostic['focus_proof_source'] = 'native_caret' if matched else None
+                matched = self._ueditor_caret_focus_matches(token, runtime, kwargs, click_proof)
+                self.last_text_diagnostic['focus_proof_source'] = self.last_text_diagnostic['caret_proof']['source'] if matched else None
                 return matched
             except Exception:
                 return reject('focus_preflight_changed')
@@ -1372,6 +1456,9 @@ class BrowserAccessibility:
             self._text_stage = 'focus_click'
             report = self.last_text_diagnostic['clicker']
             report.update(attempted=True,point=point)
+            click_proof = dict(runtime=runtime,bounds=rect,point=point,clicked=False,
+                before=self._ueditor_point_matches(point,control,runtime),after=False)
+            report['hit_before'] = click_proof['before']
             try:
                 returned = clicker.click(*report['point'])
                 report.update(returned_normally=True,returned=returned if isinstance(returned,bool) else None,
@@ -1392,6 +1479,8 @@ class BrowserAccessibility:
                 self._record_text_diagnostic(token,'after_focus_click')
             if returned is False:
                 raise AccessibilityActionError('编辑器聚焦点击未确认，未输入')
+            click_proof.update(clicked=True,after=self._ueditor_point_matches(point,control,runtime))
+            report['hit_after'] = click_proof['after']
         confirmed = focus_check()
         self._text_stage = 'verify_focus'
         if not confirmed:

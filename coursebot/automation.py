@@ -21,6 +21,7 @@ import numpy as np
 
 from .capture import Frame, ScreenCapture
 from .editor_capture import read_editor_frame_value
+from .editor_caret import read_editor_caret
 from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
 from .config import LOG_DIR, Settings, masked_key
@@ -303,7 +304,30 @@ class AutomationWorker(threading.Thread):
     def _new_browser_reader(self):
         reader = BrowserAccessibility(self.window)
         reader.set_text_value_reader(self._read_editor_pixels)
+        reader.set_text_caret_reader(self._read_editor_caret)
         return reader
+
+    def _read_editor_caret(self, bounds):
+        self._check_stop()
+        if self.capture is None:
+            return None
+
+        def context():
+            self._check_stop()
+            current = get_window_info(self.window.hwnd)
+            if current is None or not is_foreground(self.window.hwnd):
+                return None
+            geometry = (current.left, current.top, current.width, current.height)
+            captured = self.capture.window
+            if geometry != (captured.left, captured.top, captured.width, captured.height):
+                return None
+            return (current.hwnd, *geometry, window_dpi(current.hwnd))
+
+        report = dict(bounds=list(bounds))
+        result = read_editor_caret(bounds, frame_provider=self._grab,
+            context_provider=context, sleep=self._sleep, diagnostic=report)
+        self._editor_caret_diagnostics = getattr(self, '_editor_caret_diagnostics', [])[-7:]+[report]
+        return result
 
     def _read_editor_pixels(self, bounds):
         self._check_stop()
@@ -431,6 +455,9 @@ class AutomationWorker(threading.Thread):
         if not isinstance(diagnostic, dict) or not diagnostic:
             return
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        diagnostic = dict(diagnostic)
+        if getattr(self, '_editor_caret_diagnostics', None):
+            diagnostic['visual_caret_samples'] = self._editor_caret_diagnostics
         payload = dict(run_log=self.log_file.name if self.log_file else None, page_key=page_key,
             question_key=question_key, number=number, diagnostic=diagnostic,
             recorded_at=datetime.now().isoformat(timespec='seconds'))
