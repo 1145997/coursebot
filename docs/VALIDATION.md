@@ -1,5 +1,15 @@
 # 本轮验证记录
 
+## exp.40：课程根焦点下的原生活动光标补充证明
+
+exp.39独立包实际run205400在20:54:45与20:55:27均因编辑器焦点未确认停止。首行(446,1076)实际点击正常，窗口/前台匹配，UIA仍只报告学生页RootWebArea，未出现ueditor_0祖先；键盘attempted/sent=false，0提交/批改/完成。新run证据独立封存release/exp40-diagnostics/exp39_run205400/evidence.json，SHA 04af4ff67609263d0b839665685ce6ab7780bfa19a9f0d4c6ca90c7450fb4e6d，不拼exp.38。
+
+新增严格Win32活动caret快照，确认GUI线程前后稳定、flags=GUI_CARETBLINKING、无捕获/菜单/移动状态、active/focus/caret HWND均是真正目标或子窗口且GA_ROOT均为目标，物理光标矩形处在owner与窗口客户区/虚拟桌面内。另有raw只供诊断，绝不授权。32/64位结构和API句柄宽度受回归覆盖。
+
+UEditor额外证明仅在当前焦点恰为本次登记课程根文档，且该根确为此编辑器实际祖先时可用：课程与编辑器RuntimeId、viewport、题干/空号、窗口/前台及严格native caret均重新匹配，caret须是当前编辑器内部小竖矩形。邻字段、隐藏光标、其它窗口、冒充RootWebArea和输入中换题/切窗/光标移位均拒绝。原UIA同编辑器焦点路径保留；每批键盘前重新核验，输入后仍要实际读回一致。成功/失败机械诊断均按run及题号归档，不含答案。
+
+785项全回归、compileall与diff检查通过。独立包的真实输入、平台批改和整课完成仍须新的实页证据；本地qwen3:4b、个人配置/真实历史与全部旧包保留，不push/tag/公开发布，不创建监控。
+
 ## exp.39：空编辑器首行焦点点击
 
 exp.38真实普通run_20261110_193928.log在19:40:07按正常顺序识别q5题干，证明同一行文字倒序修复已在实页使用。19:40:16填写前诊断表明四个阶段都foreground=true、top HWND=expected HWND=67292；SetFocus返回true却仍停q4，随后实际中心(1045,1103)点击成功且光标到达，但焦点变为学生页RootWebArea，祖链没有ueditor_0。此run复现的是编辑器焦点未确认，不能说用户切窗。键盘attempted/sent均false，0文本输入确认、0提交/批改/完成。首次失败后19:40:41才进入助手前台等待，19:40:51由root F8维护停止。

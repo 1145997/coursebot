@@ -435,6 +435,10 @@ class AutomationWorker(threading.Thread):
             question_key=question_key, number=number, diagnostic=diagnostic,
             recorded_at=datetime.now().isoformat(timespec='seconds'))
         (LOG_DIR/f'{name}.json').write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+        if self.log_file:
+            safe_number = str(number) if re.fullmatch(r'\d{1,3}',str(number)) else 'unknown'
+            (LOG_DIR/f'{self.log_file.stem}_{name}_q{safe_number}.json').write_text(
+                json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
 
     def _inspect_text_focus(self) -> None:
         """Only inspect/focus one already-visible editor; never solve, fill, submit or navigate."""
@@ -3270,6 +3274,9 @@ class AutomationWorker(threading.Thread):
                     raise
                 if observed != value:
                     raise NavigationFailed('文本填写后读回不一致，未计为已答')
+                self._save_text_diagnostic(getattr(self._browser_reader,'last_text_diagnostic',None),
+                    page_key=kwargs['page_key'],question_key=q.native_key,number=q.number,
+                    name='text_input_success')
                 pending.pop(index)
                 changed = True
                 self._log(f'第 {q.number} 题第 {index} 空原生填写并读回一致')

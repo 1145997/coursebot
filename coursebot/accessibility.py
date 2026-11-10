@@ -923,6 +923,19 @@ class BrowserAccessibility:
         if not snapshot.complete or not snapshot.page_key or snapshot.page_kind != 'quiz':
             return
         self._snapshot_page_key = snapshot.page_key
+        course_binding = None
+        course_node = self.last_tree
+        course_control = self._controls.get(course_node.token) if course_node else None
+        if (course_node is not None and course_node.kind == 'DocumentControl'
+                and course_node.automation_id == 'RootWebArea' and course_control is not None
+                and page_identity(course_node) == snapshot.page_key):
+            try:
+                runtime = tuple(course_control.GetRuntimeId())
+                bounds = _document_bounds(course_node.bounds)
+                if runtime and all(type(value) is int for value in runtime) and bounds:
+                    course_binding = dict(token=course_node.token, runtime=runtime, bounds=bounds)
+            except Exception:
+                pass  # 没有原生课程文档身份时，只保留原有同一编辑器UIA焦点证明。
         for question in snapshot.quiz_question_controls:
             if (question['kind'] in _TEXT_QUESTION_KINDS and question.get('fields_structure_complete')
                     and question.get('identity')):
@@ -947,9 +960,18 @@ class BrowserAccessibility:
             for field in question['fields']:
                 token = field['token']
                 if token in self._controls and token.startswith(f'{self._generation}:'):
+                    editor_runtime = None
+                    if field.get('mode') in {'ueditor','ueditor_visual'}:
+                        try:
+                            candidate = tuple(self._controls[token].GetRuntimeId())
+                            if candidate and all(type(value) is int for value in candidate):
+                                editor_runtime = candidate
+                        except Exception:
+                            pass
                     self._exam_text_fields[token] = dict(field, page_key=snapshot.page_key,
                         question_key=question['key'], question_number=question['number'],
-                        identity=question['identity'])
+                        identity=question['identity'], course_focus_binding=course_binding,
+                        editor_runtime=editor_runtime)
 
     def _exam_text_target(self, token: str, *, page_key: str, question_key: str,
                           question_number: str, identity: str, writable: bool = False):
@@ -1198,20 +1220,131 @@ class BrowserAccessibility:
             return False
         return False
 
+    def _ueditor_caret_focus_matches(self, token: str, expected_runtime: tuple) -> bool:
+        """Chrome只报告课程根焦点时，额外要求同一课程与本空内真实原生caret。"""
+        from . import windows as native_input
+        field = self._exam_text_fields.get(token, {})
+        binding = field.get('course_focus_binding')
+        control = self._controls.get(token)
+        proof = dict(accepted=False, source='native_caret', reason='course_binding_unproven')
+        self.last_text_diagnostic['caret_proof'] = proof
+        strict = getattr(native_input, 'native_caret_snapshot', None)
+        raw = getattr(native_input, 'raw_native_caret_snapshot', None)
+        def record(data):
+            if not isinstance(data, dict):
+                return
+            mechanical = {}
+            for key in ('hwnd','foreground_hwnd','thread_id','process_id','flags','hwnd_focus',
+                        'hwnd_active','hwnd_caret','focus_root','active_root','caret_root'):
+                value = data.get(key)
+                if type(value) is int:
+                    mechanical[key] = value
+            for key in ('rect','client_rect'):
+                value = data.get(key)
+                if (isinstance(value,(list,tuple)) and len(value)==4 and
+                        all(type(n) in (int,float) and math.isfinite(n) for n in value)):
+                    mechanical[key] = list(value)
+            proof['snapshot'] = mechanical
+        try:
+            if not binding or control is None or not callable(strict):
+                if callable(raw):record(raw(self.window.hwnd))
+                return False
+            proof.update(course_runtime=list(binding['runtime']),course_viewport=list(binding['bounds']))
+            course = self._controls.get(binding['token'])
+            bounds = cached_bounds(control.BoundingRectangle)
+            if (course is None or tuple(control.GetRuntimeId()) != expected_runtime
+                    or bounds is None or not native_input.is_foreground(self.window.hwnd)):
+                proof['reason'] = 'editor_or_window_changed'
+                return False
+            # 本题编辑器必须仍属于登记时那个课程根，不能借用同浏览器另一页。
+            ancestor = control
+            for _ in range(64):
+                if ancestor is None:
+                    return False
+                if (str(ancestor.ControlTypeName) == 'DocumentControl'
+                        and str(ancestor.AutomationId) == 'RootWebArea'
+                        and tuple(ancestor.GetRuntimeId()) == binding['runtime']):
+                    break
+                ancestor = ancestor.GetParentControl()
+            else:
+                return False
+            viewport = binding['bounds']
+            if not (viewport[0] <= bounds[0] < bounds[2] <= viewport[2]
+                    and viewport[1] <= bounds[1] < bounds[3] <= viewport[3]):
+                proof['reason'] = 'editor_outside_course_viewport'
+                return False
+            def same_course_focus():
+                focused = self._auto.GetFocusedControl()
+                return (focused is not None and str(focused.ControlTypeName) == 'DocumentControl'
+                    and str(focused.AutomationId) == 'RootWebArea'
+                    and tuple(focused.GetRuntimeId()) == binding['runtime']
+                    and cached_bounds(focused.BoundingRectangle) == viewport
+                    and tuple(course.GetRuntimeId()) == binding['runtime']
+                    and cached_bounds(course.BoundingRectangle) == viewport
+                    and course.IsOffscreen is False and course.IsEnabled is True
+                    and int(course.GetTopLevelControl().NativeWindowHandle) == self.window.hwnd)
+            if not same_course_focus():
+                proof['reason'] = 'focused_course_document_changed'
+                if callable(raw):record(raw(self.window.hwnd))
+                return False
+            data = strict(self.window.hwnd)
+            if data is None:
+                proof['reason'] = 'active_caret_unproven'
+                if callable(raw):record(raw(self.window.hwnd))
+                return False
+            record(data)
+            required = ('hwnd','foreground_hwnd','focus_root','active_root','caret_root')
+            if (any(type(data.get(key)) is not int or data[key] != self.window.hwnd for key in required)
+                    or data.get('flags') != 1 or type(data.get('flags')) is not int
+                    or any(type(data.get(key)) is not int or data[key] <= 0 for key in
+                        ('thread_id','process_id','hwnd_focus','hwnd_active','hwnd_caret'))):
+                proof['reason'] = 'caret_window_or_state_unproven'
+                return False
+            caret = _document_bounds(data.get('rect'))
+            if (caret is None or not (bounds[0] < caret[0] < caret[2] < bounds[2]
+                    and bounds[1] < caret[1] < caret[3] < bounds[3])
+                    or not (0 < caret[2]-caret[0] <= 4
+                        and max(4,2*(caret[2]-caret[0])) <= caret[3]-caret[1] <= min(80,bounds[3]-bounds[1]))):
+                proof['reason'] = 'caret_outside_editor_or_not_vertical'
+                return False
+            if (not native_input.is_foreground(self.window.hwnd) or not same_course_focus()
+                    or tuple(control.GetRuntimeId()) != expected_runtime
+                    or cached_bounds(control.BoundingRectangle) != bounds):
+                proof['reason'] = 'caret_proof_changed'
+                return False
+            proof.update(accepted=True, reason='same_course_editor_caret')
+            return True
+        except Exception as exc:
+            proof.update(reason='caret_proof_unavailable', error_type=type(exc).__name__)
+            return False
+
     def _focus_ueditor_target(self, token, kwargs):
         from . import windows as native_input
         control = self._controls[token]
         self._text_stage = 'validate_runtime'
         runtime = tuple(control.GetRuntimeId())
-        if not runtime or not all(isinstance(value, int) for value in runtime):
+        if (not runtime or not all(type(value) is int for value in runtime)
+                or runtime != self._exam_text_fields[token].get('editor_runtime')):
             raise AccessibilityActionError('编辑器实际运行身份未确认，未输入')
         self.last_text_diagnostic['expected_editor_runtime'] = list(runtime)
         def focus_check():
+            def reject(reason):
+                proof = self.last_text_diagnostic.get('caret_proof')
+                if isinstance(proof, dict):
+                    proof.update(accepted=False, reason=reason)
+                return False
             try:
                 self._exam_text_target(token, writable=True, **kwargs)
-                return self._ueditor_focus_matches(control, runtime)
+                if tuple(control.GetRuntimeId()) != runtime:
+                    return reject('editor_runtime_changed')
+                if self._ueditor_focus_matches(control, runtime):
+                    self.last_text_diagnostic['focus_proof_source'] = 'uia_editor'
+                    return True
+                matched = self._ueditor_caret_focus_matches(token, runtime)
+                self.last_text_diagnostic['focus_proof_source'] = 'native_caret' if matched else None
+                return matched
             except Exception:
-                return False
+                return reject('focus_preflight_changed')
         if not native_input.is_foreground(self.window.hwnd):
             raise AccessibilityActionError('编辑器所在窗口不是前台，未输入')
         self._text_stage = 'set_focus'
@@ -1222,7 +1355,7 @@ class BrowserAccessibility:
         except Exception as exc:
             self.last_text_diagnostic['set_focus'] = dict(returned_normally=False,error_type=type(exc).__name__)
         self._record_text_diagnostic(token,'after_set_focus')
-        if not self._ueditor_focus_matches(control, runtime):
+        if not focus_check():
             if not native_input.is_foreground(self.window.hwnd):
                 raise AccessibilityActionError('编辑器聚焦期间前台改变，未输入')
             self._exam_text_target(token, writable=True, **kwargs)
