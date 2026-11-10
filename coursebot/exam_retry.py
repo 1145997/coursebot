@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from itertools import combinations
 from pathlib import Path
@@ -11,6 +12,15 @@ from .ocr import normalize_text
 
 
 SINGLE_KINDS={'单选题','判断题'}
+TEXT_KINDS={'填空题','简答题'}
+
+
+def _text_answer(answer, count: int) -> tuple[str, ...] | None:
+    """文本答案按实际空序保留；空格、逗号及重复值都不是分隔符。"""
+    if (not isinstance(answer, (list, tuple)) or len(answer) != count
+            or any(not isinstance(value, str) or not value.strip() for value in answer)):
+        return None
+    return tuple(value.strip() for value in answer)
 
 
 class MultiAnswersExhausted(ValueError):
@@ -23,6 +33,16 @@ def text_identity(text: str) -> str:
 
 
 def question_identity(question) -> str:
+    if question.kind in TEXT_KINDS:
+        fields = getattr(question, 'text_fields', None)
+        identity = getattr(question, 'text_identity', '')
+        if (not question.complete or not isinstance(question.text, str) or not question.text.strip()
+                or not isinstance(fields, list) or not fields
+                or any(not isinstance(item, dict) or type(item.get('index')) is not int for item in fields)
+                or [item['index'] for item in fields] != list(range(1, len(fields)+1))
+                or not isinstance(identity, str) or re.fullmatch(r'[0-9a-fA-F]{64}', identity) is None):
+            return ''
+        return identity.lower()
     if not question.complete or not question.text or len(question.options)<2:
         return ''
     texts=[text_identity(o.text) for o in question.options]
@@ -39,6 +59,8 @@ class RetryRecord:
     kind: str
     wrong: set[str] = field(default_factory=set)
     correct: tuple[str,...] = ()
+    text_correct: tuple[str, ...] = ()
+    text_field_count: int = 0
 
 
 @dataclass
@@ -52,10 +74,37 @@ class ExamRetryMemory:
     records: dict[str,RetryRecord] = field(default_factory=dict)
     redo_multi: set[str] = field(default_factory=set)
     multi_feedback: dict[str, dict[tuple[str, ...], str]] = field(default_factory=dict)
+    text_feedback: dict[str, dict[tuple[str, ...], str]] = field(default_factory=dict)
 
     def observe(self, feedback) -> bool:
         q=feedback.question
         key=question_identity(q)
+        if q.kind in TEXT_KINDS:
+            if (not key or not isinstance(feedback.verdict, str)
+                    or feedback.verdict not in {'wrong', 'correct', 'partial'}):
+                return False
+            count = len(q.text_fields)
+            chosen = _text_answer(feedback.answer, count)
+            if chosen is None:
+                return False
+            record = self.records.get(key)
+            if record and (record.kind != q.kind or record.text_field_count != count):
+                raise ValueError('文本题身份与题型或空数不一致，等待核验')
+            failed = self.text_feedback.get(key, {})
+            correct = record.text_correct if record else ()
+            if feedback.verdict == 'correct':
+                if chosen in failed:
+                    raise ValueError('同一文本整组的未通过和正确反馈冲突，等待核验')
+                if correct and correct != chosen:
+                    raise ValueError('同一文本题两次正确答案不同，停止复用')
+            elif correct == chosen:
+                raise ValueError('同一文本整组的正确和未通过反馈冲突，等待核验')
+            record = self.records.setdefault(key, RetryRecord(q.kind, text_field_count=count))
+            if feedback.verdict == 'correct':
+                record.text_correct = chosen
+            else:
+                self.text_feedback.setdefault(key, {})[chosen] = feedback.verdict
+            return False
         options={o.letter:text_identity(o.text) for o in q.options}
         if not key or not feedback.answer or any(a not in options for a in feedback.answer):
             return False
@@ -105,6 +154,27 @@ class ExamRetryMemory:
             return []
         return [o.letter for o in question.options if text_identity(o.text) in record.correct]
 
+    def confirmed_text(self, question) -> list[str]:
+        if question.kind not in TEXT_KINDS:
+            return []
+        record = self.records.get(question_identity(question))
+        if (not record or record.kind != question.kind
+                or record.text_field_count != len(question.text_fields)
+                or _text_answer(record.text_correct, len(question.text_fields)) is None):
+            return []
+        return list(record.text_correct)
+
+    def failed_text_groups(self, question) -> list[tuple[list[str], str]]:
+        """仅返回平台真实未通过的有序整组，不排除字符或生成文本候选。"""
+        if question.kind not in TEXT_KINDS:
+            return []
+        key = question_identity(question)
+        record = self.records.get(key)
+        if not key or not record or record.kind != question.kind or record.text_field_count != len(question.text_fields):
+            return []
+        return [(list(answer), verdict) for answer, verdict in sorted(self.text_feedback.get(key, {}).items())
+                if verdict in {'wrong', 'partial'} and _text_answer(answer, record.text_field_count) is not None]
+
     def next_multi_answer(self, question, *, force: bool = False, after: int = 2) -> list[str] | None:
         """多选按实际顺序从大整组到单项推进，只跳过真实判错/部分正确整组。"""
         if question.kind != '多选题':
@@ -150,6 +220,13 @@ class ExamRetryMemory:
         for item in sorted(feedback, key=lambda f: int(f.question.number)):
             q = item.question
             key = question_identity(q)
+            if q.kind in TEXT_KINDS:
+                if (not key or not isinstance(item.verdict, str)
+                        or item.verdict not in {'correct', 'wrong', 'partial'}
+                        or _text_answer(item.answer, len(q.text_fields)) is None):
+                    raise ValueError('文本题批改与完整空序未绑定，等待重新盘点')
+                self.observe(item)
+                continue
             options = {o.letter: text_identity(o.text) for o in q.options}
             if not key or not item.answer or any(a not in options for a in item.answer):
                 raise ValueError('批改与完整题目未绑定，等待重新盘点')
@@ -197,6 +274,39 @@ class ExamRetryMemory:
         try:
             stored=json.loads(path.read_text(encoding='utf-8')).get(scope,{})
             for key,item in stored.items():
+                if isinstance(item, dict) and item.get('kind') in TEXT_KINDS:
+                    count = item.get('text_field_count')
+                    correct = item.get('text_correct', [])
+                    feedback = item.get('text_feedback', [])
+                    if (not isinstance(key, str) or re.fullmatch(r'[0-9a-f]{64}', key) is None
+                            or type(count) is not int or count < 1
+                            or not isinstance(correct, list) or not isinstance(feedback, list)
+                            or (correct and _text_answer(correct, count) is None)
+                            or not correct and not feedback):
+                        continue
+                    parsed = {}
+                    for entry in feedback:
+                        if not isinstance(entry, dict):
+                            break
+                        answer = _text_answer(entry.get('answer'), count)
+                        if (answer is None or not isinstance(entry.get('verdict'), str)
+                                or entry['verdict'] not in {'wrong', 'partial'}):
+                            break
+                        parsed[answer] = entry['verdict']
+                    else:
+                        known = self.records.get(key)
+                        loaded_correct = _text_answer(correct, count) if correct else ()
+                        if (known and (known.kind != item['kind'] or known.text_field_count != count
+                                or known.text_correct and loaded_correct and known.text_correct != loaded_correct)):
+                            continue
+                        confirmed = loaded_correct or (known.text_correct if known else ())
+                        combined = {**self.text_feedback.get(key, {}), **parsed}
+                        if confirmed and confirmed in combined:
+                            continue
+                        self.records[key] = RetryRecord(item['kind'], text_correct=confirmed, text_field_count=count)
+                        if combined:
+                            self.text_feedback[key] = combined
+                    continue
                 if (isinstance(key,str) and len(key)==64 and isinstance(item,dict)
                         and item.get('kind')=='多选题'):
                     feedback = item.get('whole_feedback', [])
@@ -265,6 +375,12 @@ class ExamRetryMemory:
                 if groups or correct:
                     data[scope][key] = dict(kind='多选题', correct=list(correct), whole_feedback=[
                         dict(answer=list(answer), verdict=verdict) for answer, verdict in sorted(groups.items())])
+            for key, record in sorted(self.records.items()):
+                if record.kind in TEXT_KINDS and (record.text_correct or self.text_feedback.get(key)):
+                    data[scope][key] = dict(kind=record.kind, text_field_count=record.text_field_count,
+                        text_correct=list(record.text_correct), text_feedback=[
+                            dict(answer=list(answer), verdict=verdict)
+                            for answer, verdict in sorted(self.text_feedback.get(key, {}).items())])
             path.parent.mkdir(parents=True,exist_ok=True)
             temporary=path.with_suffix('.tmp')
             temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')

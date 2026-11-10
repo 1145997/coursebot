@@ -35,6 +35,23 @@ class LLMAnswer:
     latency: float = 0.0
 
 
+@dataclass
+class LLMTextAnswer:
+    values: list[str]
+    reason: str
+    raw: str
+    latency: float = 0.0
+
+
+TEXT_SYSTEM_PROMPT = """你是在线课程文本题答题助手。根据完整题干回答填空题或简答题。
+只输出一个严格 JSON 对象，不要 Markdown、前后说明或代码块。
+格式：{"answers":["第1空答案","第2空答案"],"reason":"不超过30字"}
+answers 必须按照页面第1空到第N空的顺序，准确包含所要求数量的非空字符串。
+一个数组元素只对应一个实际输入框；答案中的逗号、空格、标点属于文本，不是拆分依据。
+不使用选项字母，不把多空合成一项，不添加页面不存在的空。
+平台明确未通过的只是给定的有序整组，不能据此排除其中字符或自动拼凑新候选。"""
+
+
 SYSTEM_PROMPT = """你是在线课程答题助手。请根据题目和选项判断正确答案。
 必须只输出一个严格 JSON 对象，不要输出 Markdown 代码块，不要输出 JSON 以外的解释。
 JSON 格式：
@@ -66,6 +83,7 @@ class LLMClient:
         self.enable_thinking = bool(getattr(settings, "enable_thinking", False))
         self.session = requests.Session()
         self._rejected_group_failures: dict[str, int] = {}
+        self._text_rejected_stalls: set[str] = set()
 
     @property
     def label(self) -> str:
@@ -399,6 +417,84 @@ class LLMClient:
         answer.latency = latency
         answer.raw = content
         return answer
+
+    def solve_text(
+        self,
+        question: str,
+        blank_count: int,
+        kind: str = '填空题',
+        feedback: str = '',
+        rejected_answers: list[list[str]] | None = None,
+        retry_scope: str = '',
+    ) -> LLMTextAnswer:
+        """按实际输入框顺序答文本题；失败整组仅允许一次额外语义复核。"""
+        if (not isinstance(question, str) or not question.strip()
+                or type(blank_count) is not int or blank_count < 1
+                or not isinstance(kind, str) or kind not in {'填空题', '简答题'}
+                or not isinstance(feedback, str)):
+            raise LLMError('文本题完整题干、题型或实际空数无效，未请求模型')
+
+        def values_from(raw) -> tuple[str, ...]:
+            if (not isinstance(raw, (list, tuple)) or len(raw) != blank_count
+                    or any(not isinstance(value, str) or not value.strip() for value in raw)):
+                raise LLMError('文本题回复必须是与实际空数一致的非空字符串数组，未填写')
+            return tuple(value.strip() for value in raw)
+
+        def unique_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError('duplicate JSON key')
+                obj[key] = value
+            return obj
+
+        def invalid_constant(_value):
+            raise ValueError('non-JSON numeric constant')
+
+        if rejected_answers is not None and not isinstance(rejected_answers, (list, tuple)):
+            raise LLMError('文本题整组批改结构无效，未请求模型')
+        rejected = {values_from(group) for group in rejected_answers or ()}
+        user = (f'题型：{kind}\n完整题目：\n{question.strip()}\n\n'
+                f'页面已确认实际输入框数量：{blank_count}。按第1空至第{blank_count}空的顺序返回 answers。')
+        if feedback:
+            user += f'\n平台本题批改反馈：\n{feedback[:1200]}'
+        if rejected:
+            user += ('\n平台已确认以下有序整组未通过：'
+                     + json.dumps([list(group) for group in sorted(rejected)], ensure_ascii=False)
+                     + '。只能据此重新理解题干，不得原样返回任一已失败整组，不得排除字符或枚举文本。')
+        request_key = ''
+        if rejected:
+            payload = [retry_scope, question, blank_count, kind, feedback, sorted(rejected),
+                TEXT_SYSTEM_PROMPT, self.mode, self.url, self.model, self.temperature,
+                self.max_tokens, self.enable_thinking]
+            request_key = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode('utf-8')).hexdigest()
+            if request_key in self._text_rejected_stalls:
+                raise LLMStalledError('文本题同一批改证据复核后仍重复未通过整组，停止重复请求并保留输入')
+        start = time.perf_counter()
+        for attempt in range(2 if rejected else 1):
+            content, _reasoning, _usage = self._chat(TEXT_SYSTEM_PROMPT, user, json_mode=True)
+            if not isinstance(content, str) or not content.strip():
+                raise LLMError('文本题模型回复为空，未填写')
+            try:
+                obj = json.loads(content, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+            except (ValueError, TypeError) as exc:
+                raise LLMError('文本题模型回复不是严格 JSON 对象，未填写') from exc
+            if not isinstance(obj, dict) or not isinstance(obj.get('answers'), list):
+                raise LLMError('文本题模型回复缺少 answers 数组，未填写')
+            values = values_from(obj['answers'])
+            reason = obj.get('reason', '')
+            if not isinstance(reason, str):
+                raise LLMError('文本题模型 reason 字段不是字符串，未填写')
+            if values not in rejected:
+                return LLMTextAnswer(list(values), reason.strip(), content, time.perf_counter()-start)
+            if attempt:
+                self._text_rejected_stalls.add(request_key)
+                raise LLMStalledError('文本题复核后仍返回平台未通过的整组，未填写或提交；保留现有状态')
+            user += ('\n刚才返回的有序整组 '
+                     + json.dumps(list(values), ensure_ascii=False)
+                     + ' 已有平台未通过证据，未采用。仅再复核一次完整题干并给出修正后的答案；'
+                     '不要随机替换、拆分或枚举字符。')
+        raise LLMError('文本题没有可采用的完整模型回复，未填写')
 
 
 def list_local_models(url: str, timeout: int = 8) -> list[str]:

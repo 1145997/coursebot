@@ -40,8 +40,13 @@ class MOUSEINPUT(ctypes.Structure):
     ]
 
 
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [('wVk',wintypes.WORD),('wScan',wintypes.WORD),('dwFlags',wintypes.DWORD),
+                ('time',wintypes.DWORD),('dwExtraInfo',ULONG_PTR)]
+
+
 class _INPUTUNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT)]
+    _fields_ = [("mi", MOUSEINPUT),('ki',KEYBDINPUT)]
 
 
 class INPUT(ctypes.Structure):
@@ -377,6 +382,48 @@ def _send_mouse_inputs(inputs: list[INPUT]) -> int:
         return 0
     arr = (INPUT * len(inputs))(*inputs)
     return int(user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)))
+
+
+def _key_input(vk=0, scan=0, flags=0):
+    result=INPUT();result.type=1
+    result.ki=KEYBDINPUT(vk,scan,flags,0,0)
+    return result
+
+
+def replace_focused_text(text: str, hwnd: int, *, focus_check: Callable[[], bool]) -> bool:
+    """仅替换已由调用者核验的编辑焦点；不激活窗口，不使用剪贴板或Enter键。"""
+    if (not isinstance(text,str) or not text.strip() or len(text)>20000
+            or any(ord(c)<32 and c not in '\r\n\t' for c in text)):
+        return False
+    def valid():
+        try:return is_foreground(hwnd) and focus_check() is True
+        except Exception:return False
+    if not valid():return False
+    try:encoded=text.encode('utf-16-le')
+    except UnicodeEncodeError:return False
+    units=[int.from_bytes(encoded[i:i+2],'little') for i in range(0,len(encoded),2)]
+    try:
+        selected=_send_mouse_inputs([_key_input(0x11),_key_input(0x41),
+            _key_input(0x41,flags=KEYEVENTF_KEYUP),_key_input(0x11,flags=KEYEVENTF_KEYUP)]) == 4
+    except Exception:
+        selected=False
+    if not selected:
+        # 即便发送被截断也释放修饰键，后续不重发文本。
+        try:_send_mouse_inputs([_key_input(0x41,flags=KEYEVENTF_KEYUP),_key_input(0x11,flags=KEYEVENTF_KEYUP)])
+        except Exception:pass
+        return False
+    offset=0
+    while offset < len(units):
+        if not valid():return False
+        end=min(len(units),offset+32)
+        if end<len(units) and 0xD800<=units[end-1]<=0xDBFF:end+=1
+        batch=[]
+        for unit in units[offset:end]:
+            batch.extend([_key_input(scan=unit,flags=0x0004),
+                          _key_input(scan=unit,flags=0x0004|KEYEVENTF_KEYUP)])
+        if _send_mouse_inputs(batch)!=len(batch):return False
+        offset=end
+    return valid()
 
 
 def _send_absolute_move(x: int, y: int) -> bool:

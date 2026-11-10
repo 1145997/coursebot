@@ -284,6 +284,13 @@ class TextOCR:
 
     def short_label(self, crop: np.ndarray) -> str:
         """仅补读完整原生选项 ROI 内的单字；不按选项字母推断标签。"""
+        return self._short_character(crop, {'对', '错'})
+
+    def short_option(self, crop: np.ndarray) -> str:
+        """完整选项正文 ROI 的单汉字，须原图/增强高置信双读一致。"""
+        return self._short_character(crop)
+
+    def _short_character(self, crop: np.ndarray, labels: set[str] | None = None) -> str:
         if getattr(self, 'check_stop', None):
             self.check_stop()
         if (crop is None or crop.size == 0 or crop.dtype != np.uint8
@@ -324,7 +331,8 @@ class TextOCR:
                 text, score = normalize_text(str(result[0][1])), float(result[0][2])
                 # 当前 RapidOCR 解码以 mean(conf_list + [0]) 计分，单字上限
                 # 约为 .5；.45 对应逐字约 .9，且仍须原图/增强双读一致。
-                return text if text in {'对', '错'} and .45 <= score <= 1 else ''
+                valid = text in labels if labels is not None else bool(re.fullmatch(r'[\u3400-\u9fff]', text))
+                return text if valid and .45 <= score <= 1 else ''
             except Exception:
                 return ''
 

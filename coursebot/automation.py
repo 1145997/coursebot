@@ -101,6 +101,9 @@ class ExamProgress:
     seen: set[str] = field(default_factory=set)
     selection_failures: dict[str, int] = field(default_factory=dict)
     incomplete_bottom_adjustments: dict[str, int] = field(default_factory=dict)
+    text_plans: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    text_pending: dict[str, dict[int, str]] = field(default_factory=dict)
+    text_templates: dict[str, object] = field(default_factory=dict)
     memory: ExamRetryMemory = field(default_factory=ExamRetryMemory)
     retry_attempts: int = 0
     in_retry: bool = False
@@ -2106,11 +2109,26 @@ class AutomationWorker(threading.Thread):
         if snapshot.quiz_question_controls:
             recovered = apply_native_exam_controls(frame.image, view, snapshot.quiz_question_controls,
                                        frame.left, frame.top, self.ocr.line if self.ocr else None,
-                                       short_label_reader=getattr(self.ocr, 'short_label', None))
+                                       short_label_reader=getattr(self.ocr, 'short_label', None),
+                                       short_option_reader=getattr(self.ocr, 'short_option', None))
             recovery_key = (snapshot.page_key.split('@')[0],tuple(recovered))
             if recovered and recovery_key != getattr(self,'_last_exam_cv_recovery',None):
                 self._last_exam_cv_recovery = recovery_key
                 self._log('原生选项子树缺失，已在题干边界后按实际圆钮补读：第 '+','.join(recovered)+' 题')
+            progress = self._exam_progress
+            if view.exam.review and progress:
+                for q in view.exam.questions:
+                    template = progress.text_templates.get(q.native_key)
+                    if (q.kind in {'填空题', '简答题'} and not q.complete and template
+                            and q.kind == template.kind and q.number == template.number
+                            and q.native_stem and q.native_stem == template.native_stem and not q.text_fields):
+                        # 批改页可能移除编辑框；只恢复本run已核验的空位结构，
+                        # 答案仍须读本题实际“我的答案”，旧token绝不用于输入。
+                        q.text_fields = [dict(index=field['index'],label=field.get('label',''))
+                            for field in template.text_fields]
+                        q.text_identity = template.text_identity
+                        q.text = template.text
+                        q.complete = True
             view.exam.feedback = read_exam_feedback(frame.image, view.lines, view.exam.questions, view.width)
         bounds = snapshot.quiz_submit_bounds
         if (not view.exam.confirm and not view.exam.retry_dialog and snapshot.quiz_submit_token and bounds
@@ -3062,10 +3080,134 @@ class AutomationWorker(threading.Thread):
 
     @staticmethod
     def _exam_feedback_eligible(feedback) -> bool:
+        if feedback.question.kind in {'填空题', '简答题'}:
+            return bool(question_identity(feedback.question) and isinstance(feedback.answer, (list,tuple)) and
+                len(feedback.answer) == len(feedback.question.text_fields) and
+                all(isinstance(value, str) and value.strip() for value in feedback.answer) and
+                feedback.verdict in {'correct', 'wrong', 'partial'})
         return bool(question_identity(feedback.question) and feedback.answer and
             set(feedback.answer).issubset({o.letter for o in feedback.question.options}) and
             (feedback.question.kind not in SINGLE_KINDS or len(feedback.answer) == 1) and
             feedback.verdict in {'correct', 'wrong', 'partial'})
+
+    def _fresh_exam_text(self, q, progress):
+        if self._browser_reader is None:
+            raise NavigationFailed('文本题缺少原生控件清单，未输入')
+        snapshot = self._browser_reader.read()
+        if (not isinstance(snapshot, CourseSnapshot) or not snapshot.complete
+                or snapshot.page_kind != 'quiz' or snapshot.page_key.split('@')[0] != progress.scope):
+            raise NavigationFailed('文本题当前章节或完整清单未确认，未输入')
+        matches = [group for group in snapshot.quiz_question_controls
+            if group.get('key') == q.native_key and group.get('number') == q.number
+            and group.get('kind') == q.kind and group.get('identity') == q.text_identity
+            and group.get('fields_complete')]
+        if len(matches) != 1 or len(matches[0]['fields']) != len(q.text_fields):
+            raise NavigationFailed('文本题题干或空位身份发生变化，未输入')
+        group = matches[0]
+        kwargs = dict(page_key=snapshot.page_key, question_key=q.native_key,
+            question_number=q.number, identity=q.text_identity)
+        values = []
+        for field in group['fields']:
+            values.append(self._browser_reader.read_exam_text(field['token'], **kwargs))
+        return group, kwargs, tuple(values)
+
+    def _answer_exam_text(self, q, progress) -> bool:
+        identity = question_identity(q)
+        if not identity:
+            return False
+        try:
+            group, kwargs, current = self._fresh_exam_text(q, progress)
+            pending = progress.text_pending.setdefault(identity, {})
+            recovered_input = bool(pending)
+            for index, expected in list(pending.items()):
+                if current[index-1] != expected:
+                    raise NavigationFailed(f'第 {q.number} 题第 {index} 空上次输入结果未确认，未重复输入或提交')
+                pending.pop(index)
+            confirmed = tuple(progress.memory.confirmed_text(q))
+            rejected = progress.memory.failed_text_groups(q)
+            needs_retry = progress.in_retry and q.key not in progress.answered and not confirmed
+            target = confirmed or progress.text_plans.get(identity)
+            if not confirmed and target and any(tuple(values) == tuple(target) for values, _ in rejected):
+                progress.text_plans.pop(identity, None)
+                target = None
+            if (not target and all(value.strip() for value in current) and not needs_retry
+                    and not any(tuple(values) == current for values, _ in rejected)):
+                target = current
+            if not target:
+                if self.verify_exam_only:
+                    return False
+                if self.settings.dry_run:
+                    self._stop_reason = '试运行不填写文本题'
+                    raise StopAutomation()
+                self._log(f'章节测验第 {q.number} 题【{q.kind}】：{q.text[:300]}；实际空数 {len(current)}')
+                feedback = '；'.join(f'{values!r}: {verdict}' for values, verdict in rejected)
+                missing_indices = [index for index, value in enumerate(current) if not value.strip()]
+                solve_indices = list(range(len(current))) if needs_retry or not missing_indices else missing_indices
+                prompt = q.text
+                if len(solve_indices) != len(current):
+                    prompt += '\n仅补全以下原始空号：'+','.join(str(index+1) for index in solve_indices)
+                    prompt += '\n已有内容保持：'+repr({index+1:value for index,value in enumerate(current) if index not in solve_indices})
+                answer = self.llm.solve_text(prompt, len(solve_indices), kind=q.kind,
+                    feedback=feedback, rejected_answers=[values for values, _ in rejected]
+                    if len(solve_indices) == len(current) else [], retry_scope=identity)
+                generated = tuple(answer.values)
+                if (len(generated) != len(solve_indices) or any(not isinstance(value, str) or not value.strip()
+                        or len(value) > 20000 for value in generated)):
+                    raise LLMError('文本答案与实际空数不一致，未输入')
+                target_list = list(current)
+                for index, value in zip(solve_indices, generated):
+                    target_list[index] = value
+                target = tuple(target_list)
+                progress.text_plans[identity] = target
+            if any(tuple(values) == tuple(target) for values, _ in rejected):
+                raise LLMStalledError('文本模型仍返回本题已实际未通过答案，未填写或提交')
+            if self.verify_exam_only and current != tuple(target):
+                return False
+            changed = recovered_input
+            baseline = current
+            for index, value in enumerate(target, 1):
+                self._require_input_foreground()
+                group, kwargs, current = self._fresh_exam_text(q, progress)
+                if current[index-1] == value:
+                    continue
+                if self.settings.dry_run:
+                    self._stop_reason = '试运行不填写文本题'
+                    raise StopAutomation()
+                if current[index-1] != baseline[index-1]:
+                    raise NavigationFailed('模型等待期间文本框内容已变化，保留当前值，未覆盖')
+                field = group['fields'][index-1]
+                pending[index] = value
+                try:
+                    observed = self._browser_reader.set_exam_text(field['token'], value,
+                        expected_value=current[index-1], **kwargs)
+                except AccessibilityActionError:
+                    if getattr(self._browser_reader,'last_action_attempted',None) is False:
+                        pending.pop(index, None)
+                    raise
+                if observed != value:
+                    raise NavigationFailed('文本填写后读回不一致，未计为已答')
+                pending.pop(index)
+                changed = True
+                self._log(f'第 {q.number} 题第 {index} 空原生填写并读回一致')
+            _, _, observed = self._fresh_exam_text(q, progress)
+            if observed != tuple(target):
+                raise NavigationFailed('文本题最终逐空核验未通过，未计为已答')
+            new = q.key not in progress.answered
+            progress.answered[q.key] = set(observed)
+            progress.text_templates[q.native_key] = deepcopy(q)
+            if changed and q.key not in progress.counted:
+                self.quizzes_solved += 1
+                self._emit('stats', sections=self.sections_finished, quizzes=self.quizzes_solved)
+            progress.counted.add(q.key)
+            self._log(f'第 {q.number} 题文本答案已逐空核验，计入已答（{len(observed)} 空）')
+            return changed or new
+        except AccessibilityActionError as exc:
+            raise NavigationFailed(f'文本控件输入/读回未确认：{exc}；未提交') from exc
+        except LLMStalledError as exc:
+            self._stop_reason = str(exc)
+            raise StopAutomation() from exc
+        except LLMError as exc:
+            raise ExamModelResponseWait(f'文本题模型答案未确认：{exc}；未输入或提交') from exc
 
     def _handle_exam(
         self, view: PageView, frame: Frame, _rescan_depth: int = 0,
@@ -3246,15 +3388,14 @@ class AutomationWorker(threading.Thread):
                 selection_retry = False
                 for q in visible:
                     progress.seen.add(q.key)
+                    if q.kind in ('填空题', '简答题'):
+                        if q.complete:
+                            solved_here += int(self._answer_exam_text(q, progress))
+                        continue
                     if not q.complete:
                         continue
                     if len(q.options) < 2:
                         continue
-                    if q.kind in ("填空题", "简答题"):
-                        self._log(f"第 {q.number} 题是{q.kind}，无法自动作答", "error")
-                        self._save_debug(frame, view, f"exam_manual_{q.number}")
-                        self._stop_reason = "章节测验包含填空题/简答题，需人工完成"
-                        raise NavigationFailed(self._stop_reason)
                     if not q.text:
                         continue
                     existing = {opt.letter for opt in q.options if opt.selected}
@@ -3452,8 +3593,7 @@ class AutomationWorker(threading.Thread):
                     q
                     for q in visible
                     if q.key not in answered
-                    and (not q.complete or len(q.options) < 2)
-                    and q.kind not in ("填空题", "简答题")
+                    and (not q.complete or (q.kind not in ("填空题", "简答题") and len(q.options) < 2))
                 ]
                 if stable_scrolls >= 2 and not view.exam.submit:
                     self._save_debug(frame, view, 'exam_submit_missing')

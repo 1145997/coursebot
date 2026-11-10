@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
 import math
+import hashlib
+import json
 
 from .course_state import CourseSnapshot, CourseVideo, CourseDocument, DocumentPage, PendingChapter
 from .vision import parse_time_text
@@ -43,6 +45,12 @@ class AccessibleNode:
     bounds: tuple[float, float, float, float] | None = None
     offscreen: bool | None = None
     enabled: bool | None = None
+    value_known: bool = False
+    value_pattern: bool | None = None
+    read_only: bool | None = None
+    text_pattern: bool | None = None
+    text_value: str = ''
+    focusable: bool | None = None
 
     @property
     def label(self) -> str:
@@ -227,6 +235,133 @@ def _document_inventory(main: AccessibleNode, page_key: str, complete: bool) -> 
                 viewport_offscreen=reader.offscreen if reader else None, pages=tuple(pages),
                 completed=status if complete else None, problem='；'.join(dict.fromkeys(problems))))
     return documents
+
+
+_QUESTION_KIND_RE = re.compile(r'[【\[]?(单选题|多选题|判断题|填空题|简答题)[】\]]?')
+_TEXT_QUESTION_KINDS = {'填空题', '简答题'}
+
+
+def _is_text_input(node: AccessibleNode) -> bool:
+    return node.kind == 'EditControl' or node.role.lower() in {'textbox', 'textarea'}
+
+
+def _is_ueditor_document(node: AccessibleNode) -> bool:
+    return (node.kind == 'DocumentControl' and node.role.lower() == 'document'
+            and re.fullmatch(r'ueditor_\d+', node.automation_id) is not None)
+
+
+def _ueditor_value(pattern) -> str:
+    text = pattern.DocumentRange.GetText(-1)
+    if not isinstance(text, str) or len(text) > 20002:
+        raise AccessibilityActionError('编辑器文本值未完整读取')
+    # TextPattern 常在段尾附一个换行；保留正文中的换行和空格。
+    if text.endswith('\r\n'):
+        return text[:-2]
+    return text[:-1] if text.endswith(('\r', '\n')) else text
+
+
+def _read_ueditor_state(node: AccessibleNode, control, auto) -> None:
+    if not _is_ueditor_document(node):
+        return
+    node.value_known = False
+    node.text_pattern = False
+    try:
+        pattern_id = getattr(auto.PatternId, 'TextPattern', None)
+        pattern = control.GetPattern(pattern_id) if pattern_id is not None else None
+        if pattern is None:
+            return
+        node.text_pattern = True
+        node.text_value = _ueditor_value(pattern)
+        node.value_known = True
+        try:
+            readonly = pattern.DocumentRange.GetAttributeValue(40015)
+            node.read_only = readonly if isinstance(readonly, bool) else None
+        except Exception:
+            node.read_only = None
+        focusable = getattr(control, 'IsKeyboardFocusable', None)
+        node.focusable = focusable if isinstance(focusable, bool) else None
+    except Exception:
+        node.value_known = False
+
+
+def _question_text_fields(group: AccessibleNode, number: str, kind: str,
+                          stem_node: AccessibleNode | None, page_key: str) -> dict:
+    """只登记本题真正的编辑控件；正文、空号与控件必须形成完整的一组。"""
+    fields = []
+    def visit(node, ancestors=()):
+        if node is not group and re.fullmatch(r'question\d+', node.automation_id):
+            return
+        if _is_text_input(node):
+            fields.append((node, 'value', node))
+            return  # 不重复登记编辑器内部的同名文本/嵌套文本框。
+        if _is_ueditor_document(node) and len(ancestors) >= 3:
+            holder, shell, row = ancestors[-1], ancestors[-2], ancestors[-3]
+            match = re.fullmatch(r'edui(\d+)_iframeholder', holder.automation_id)
+            if match and shell.automation_id == f'edui{match.group(1)}':
+                labels = [part for child in row.children if child is not shell for part in child.walk()
+                    if re.fullmatch(r'第\s*[1-9]\d*\s*空\s*[:：]?', part.label.strip())]
+                fields.append((node, 'ueditor', labels[0] if len(labels) == 1 else None))
+                return
+        for child in node.children:
+            visit(child, ancestors+(node,))
+    visit(group)
+    pieces = []
+    if stem_node is not None:
+        for node in stem_node.walk():
+            text = node.label.strip()
+            if text and not _is_text_input(node) and (
+                    node.kind == 'TextControl' or not node.children):
+                if text not in pieces:
+                    pieces.append(text)
+    stem_text = '\n'.join(pieces)
+    body_pieces = [text for text in pieces if not _QUESTION_KIND_RE.fullmatch(text)
+                   and text != number]
+    problems = []
+    if _document_bounds(group.bounds) is None or stem_node is not None and _document_bounds(stem_node.bounds) is None:
+        problems.append('文本题容器或题干边界无效')
+    if stem_node is None or not body_pieces:
+        problems.append('文本题完整题干尚未确认')
+    if not fields:
+        problems.append('文本题未提供实际编辑控件')
+    entries = []
+    for order, (node, mode, label_node) in enumerate(fields, 1):
+        label = label_node.label if label_node else ''
+        match = re.search(r'第\s*([1-9]\d*)\s*空', label)
+        index = int(match.group(1)) if match else 1 if len(fields) == 1 else None
+        if mode == 'ueditor' and label_node is None:
+            problems.append('编辑器未与本题唯一第N空标签绑定')
+        if index is None:
+            problems.append('多个空缺少明确的第N空标签')
+        bounds = _document_bounds(node.bounds)
+        if not node.token or bounds is None:
+            problems.append('文本控件令牌或边界不完整')
+        if (bounds and group.bounds and not (
+                group.bounds[0] <= bounds[0] < bounds[2] <= group.bounds[2]
+                and group.bounds[1] <= bounds[1] < bounds[3] <= group.bounds[3])):
+            problems.append('文本控件超出所属题目容器')
+        if not node.value_known:
+            problems.append('文本控件当前值未确认')
+        if mode == 'value' and node.value_pattern is not True:
+            problems.append('文本控件未提供可用ValuePattern')
+        if mode == 'ueditor' and node.text_pattern is not True:
+            problems.append('编辑器未提供可读TextPattern')
+        entries.append(dict(index=index, label=label, label_token=label_node.token if label_node else '', mode=mode,
+            automation_id=node.automation_id, token=node.token, value=node.text_value if mode == 'ueditor' else node.value,
+            value_known=node.value_known, bounds=bounds, offscreen=node.offscreen,
+            enabled=node.enabled, read_only=node.read_only, value_pattern=node.value_pattern,
+            text_pattern=node.text_pattern, focusable=node.focusable))
+    indices = [entry['index'] for entry in entries]
+    if indices and (None in indices or sorted(indices) != list(range(1, len(entries)+1))):
+        problems.append('文本题空号不连续或重复')
+    if None not in indices:
+        entries.sort(key=lambda entry: entry['index'])
+    identity = ''
+    if not problems:
+        raw = [page_key, group.automation_id, number, kind, stem_text,
+               [[entry['index'], entry['label'], entry['mode']] for entry in entries]]
+        identity = hashlib.sha256(json.dumps(raw, ensure_ascii=False).encode('utf-8')).hexdigest()
+    return dict(fields=entries, stem_text=stem_text, identity=identity,
+                fields_complete=not problems, fields_problem='；'.join(dict.fromkeys(problems)))
 
 
 def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str = "") -> CourseSnapshot:
@@ -421,7 +556,7 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             nodes = list(group.walk())[1:]
             number = next((node.label.strip() for node in nodes if re.fullmatch(r'\d{1,3}', node.label.strip())), '')
             kind = next((match.group(1) for node in nodes
-                         if (match := re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', node.label.strip()))), '')
+                         if (match := _QUESTION_KIND_RE.fullmatch(node.label.strip()))), '')
             choices = []
             for node in nodes:
                 if node.kind not in {'RadioButtonControl','CheckBoxControl'} and node.role not in {'radio','checkbox'}:
@@ -440,11 +575,12 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                 choices.append(dict(letter=letter,token=node.token,bounds=node.bounds,control_bounds=control,
                                     selected=node.selected,offscreen=node.offscreen,enabled=node.enabled))
             if number and kind:
-                stem = next((child.bounds for child in group.children if child.bounds and
-                    any(re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', part.label.strip())
+                stem_node = next((child for child in group.children if child.bounds and
+                    any(_QUESTION_KIND_RE.fullmatch(part.label.strip())
                         for part in child.walk())), None)
+                stem = stem_node.bounds if stem_node else None
                 type_bounds = next((node.bounds for node in nodes if node.bounds and
-                    re.fullmatch(r'[【\[]?(单选题|多选题|判断题)[】\]]?', node.label.strip())), None)
+                    _QUESTION_KIND_RE.fullmatch(node.label.strip())), None)
                 review_bounds = next((node.bounds for node in nodes if node.bounds and
                     re.fullmatch(r'我的答案\s*[:：]?', node.label.strip())), None)
                 option_areas = [child.bounds for child in group.children if stem and group.bounds and child.bounds
@@ -452,9 +588,18 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                     and child.bounds[2]-child.bounds[0] > (group.bounds[2]-group.bounds[0])*.6
                     and child.bounds[3]-child.bounds[1] > 40]
                 option_bounds = option_areas[0] if len(option_areas)==1 else None
-                snapshot.quiz_question_controls.append(dict(number=number,kind=kind,key=group.automation_id,
+                entry = dict(number=number,kind=kind,key=group.automation_id,
                     bounds=group.bounds,stem_bounds=stem,type_bounds=type_bounds,
-                    review_bounds=review_bounds,option_bounds=option_bounds,choices=choices))
+                    review_bounds=review_bounds,option_bounds=option_bounds,choices=choices)
+                if kind in _TEXT_QUESTION_KINDS:
+                    entry.update(_question_text_fields(group, number, kind, stem_node, snapshot.page_key))
+                snapshot.quiz_question_controls.append(entry)
+        for entry in snapshot.quiz_question_controls:
+            if entry['kind'] in _TEXT_QUESTION_KINDS and any(other is not entry and
+                    (other['key'] == entry['key'] or other['number'] == entry['number'])
+                    for other in snapshot.quiz_question_controls):
+                entry.update(fields_complete=False, identity='',
+                    fields_problem='文本题原生身份或题号重复，未确认输入归属')
         submits = [node for node in main_nodes if node.label.strip() in {'提交', '提交试卷', '交卷'}
                    and (node.kind == 'ButtonControl' or node.role == 'button') and node.token]
         snapshot.diagnostics['quiz_submit_candidates'] = len(submits)
@@ -480,6 +625,8 @@ class BrowserAccessibility:
         self._ancestors = {}
         self._offscreen = {}
         self._document_tokens: set[str] = set()
+        self._exam_text_fields: dict[str, dict] = {}
+        self._snapshot_page_key = ''
         self.last_action = ""
         self.last_tree: AccessibleNode | None = None
 
@@ -488,6 +635,8 @@ class BrowserAccessibility:
         self._ancestors.clear()
         self._offscreen.clear()
         self._document_tokens.clear()
+        self._exam_text_fields.clear()
+        self._snapshot_page_key = ''
         self._native = None
         if self._initializer:
             self._initializer.Uninitialize()
@@ -513,6 +662,8 @@ class BrowserAccessibility:
         self._ancestors.clear()
         self._offscreen.clear()
         self._document_tokens.clear()
+        self._exam_text_fields.clear()
+        self._snapshot_page_key = ''
         self.last_tree = None
         client = self._native
         request = client.CreateCacheRequest()
@@ -524,6 +675,7 @@ class BrowserAccessibility:
             "role": 30101, "value": 30045, "legacy_value": 30093, "selected": 30079, "offscreen": 30022,
             "bounds": 30001, "enabled": 30010,
             "toggle": 30086, "toggle_available": 30041,
+            "value_available": 30043, "value_read_only": 30046,
         }
         for prop in props.values():
             request.AddProperty(prop)
@@ -550,7 +702,7 @@ class BrowserAccessibility:
                 return AccessibleNode()
             kind = {50030:"DocumentControl",50000:"ButtonControl",50005:"HyperlinkControl",
                     50013:"RadioButtonControl",50002:"CheckBoxControl",50020:"TextControl",
-                    50033:"PaneControl",50025:"CustomControl"}.get(value(element,"type"), "")
+                    50033:"PaneControl",50025:"CustomControl",50004:"EditControl"}.get(value(element,"type"), "")
             token = f"{self._generation}:{count}"
             url = string(element, "value") or string(element, "legacy_value")
             node = AccessibleNode(
@@ -560,12 +712,21 @@ class BrowserAccessibility:
             )
             node.selected = native_selection_state(kind,node.role,value(element,'selected'),
                 value(element,'toggle'),value(element,'toggle_available'))
+            if _is_text_input(node):
+                available = value(element, 'value_available')
+                read_only = value(element, 'value_read_only')
+                raw_value = value(element, 'value')
+                node.value_pattern = bool(available) if isinstance(available, (bool, int)) else None
+                node.read_only = bool(read_only) if isinstance(read_only, (bool, int)) else None
+                node.value_known = node.value_pattern is True and isinstance(raw_value, str)
+                node.value = raw_value if node.value_known else ''
             node.bounds = cached_bounds(value(element,"bounds"))
             for key in ("offscreen","enabled"):
                 raw = value(element,key)
                 if isinstance(raw,(bool,int)):
                     setattr(node,key,bool(raw))
             self._controls[token] = self._auto.Control(element=element)
+            _read_ueditor_state(node, self._controls[token], self._auto)
             self._ancestors[token] = ancestors
             self._offscreen[token] = value(element, "offscreen") is True
             try:
@@ -597,6 +758,7 @@ class BrowserAccessibility:
         result.diagnostics = diagnostics
         self._document_tokens = {document.viewport_token for document in result.documents
             if result.complete and document.viewport_token and document.viewport_bounds and not document.problem}
+        self._register_exam_text_fields(result)
         tab_candidates = []
         def inspect_tabs(node, parents=()):
             if re.fullmatch(r"\d*\s*(?:视频|学习视频|章节测验|学习测验)", node.label):
@@ -624,6 +786,8 @@ class BrowserAccessibility:
             self._ancestors.clear()
             self._offscreen.clear()
             self._document_tokens.clear()
+            self._exam_text_fields.clear()
+            self._snapshot_page_key = ''
             self.last_tree = None
             started = time.monotonic()
             count = 0
@@ -666,6 +830,17 @@ class BrowserAccessibility:
                                 value = candidate
                                 break
                     node = AccessibleNode(name, help_text, automation_id, role, kind, value, token)
+                    if _is_text_input(node):
+                        value_id = getattr(self._auto.PatternId, 'ValuePattern', None)
+                        pattern = control.GetPattern(value_id) if value_id is not None else None
+                        node.value_pattern = bool(pattern)
+                        if pattern:
+                            raw_value = pattern.Value
+                            node.value_known = isinstance(raw_value, str)
+                            node.value = raw_value if node.value_known else ''
+                            read_only = pattern.IsReadOnly
+                            node.read_only = read_only if isinstance(read_only, bool) else None
+                    _read_ueditor_state(node, control, self._auto)
                     node.bounds = cached_bounds(control.BoundingRectangle)
                     node.offscreen = bool(control.IsOffscreen)
                     enabled = getattr(control,'IsEnabled',None)
@@ -695,11 +870,225 @@ class BrowserAccessibility:
                                         "浏览器可访问性树读取不完整，请重试扫描" if truncated else "")
             self._document_tokens = {document.viewport_token for document in result.documents
                 if result.complete and document.viewport_token and document.viewport_bounds and not document.problem}
+            self._register_exam_text_fields(result)
             if not result.complete or not result.page_key:
                 self._controls.clear()
             return result
         except Exception as exc:
+            self._controls.clear()
+            self._exam_text_fields.clear()
+            self._snapshot_page_key = ''
             return CourseSnapshot("", complete=False, problem=f"整页可访问性读取失败：{type(exc).__name__}")
+
+    def _register_exam_text_fields(self, snapshot: CourseSnapshot) -> None:
+        self._exam_text_fields.clear()
+        self._snapshot_page_key = ''
+        if not snapshot.complete or not snapshot.page_key or snapshot.page_kind != 'quiz':
+            return
+        self._snapshot_page_key = snapshot.page_key
+        for question in snapshot.quiz_question_controls:
+            if question['kind'] not in _TEXT_QUESTION_KINDS or not question.get('fields_complete'):
+                continue
+            for field in question['fields']:
+                token = field['token']
+                if token in self._controls and token.startswith(f'{self._generation}:'):
+                    self._exam_text_fields[token] = dict(field, page_key=snapshot.page_key,
+                        question_key=question['key'], question_number=question['number'],
+                        identity=question['identity'])
+
+    def _exam_text_target(self, token: str, *, page_key: str, question_key: str,
+                          question_number: str, identity: str, writable: bool = False):
+        field = self._exam_text_fields.get(token)
+        control = self._controls.get(token)
+        if (control is None or field is None or not token.startswith(f'{self._generation}:')
+                or not identity or identity != field['identity'] or page_key != self._snapshot_page_key
+                or page_key != field['page_key'] or question_key != field['question_key']
+                or question_number != field['question_number']):
+            raise AccessibilityActionError('文本题目标、题目身份或章节已过期，先重新读取')
+        # 当前 URL 只用来核验课程/章节身份，绝不返回或记录登录参数。
+        live_documents = []
+        for node in self.last_tree.walk() if self.last_tree else ():
+            if node.kind != 'DocumentControl' or not page_identity(AccessibleNode(kind='DocumentControl', value=node.value)):
+                continue
+            document = self._controls.get(node.token)
+            if document is None:
+                raise AccessibilityActionError('文本题所属课程文档已失效，先重新读取')
+            candidate = ''
+            for prop in (30045, 30093):
+                try:
+                    raw = document.GetPropertyValue(prop)
+                except Exception:
+                    continue
+                if isinstance(raw, str) and raw.startswith('http'):
+                    candidate = raw
+                    break
+            if not candidate:
+                raise AccessibilityActionError('当前课程文档身份无法复核，未输入')
+            live_documents.append(AccessibleNode(kind='DocumentControl', value=candidate))
+        if not live_documents or page_identity(AccessibleNode(children=live_documents)) != page_key:
+            raise AccessibilityActionError('当前课程章节发生变化，未输入')
+        # 失效令牌不能借用另一个题目或页面中的文本框。
+        parent = control
+        for _ in range(30):
+            native_id = str(getattr(parent, 'AutomationId', '') or '')
+            if re.fullmatch(r'question\d+', native_id):
+                if native_id != question_key:
+                    raise AccessibilityActionError('文本框当前所属题目发生变化，未输入')
+                break
+            parent = parent.GetParentControl()
+            if parent is None:
+                raise AccessibilityActionError('无法复核文本框所属题目，未输入')
+        else:
+            raise AccessibilityActionError('文本框所属题目层级未确认，未输入')
+        try:
+            actual_role = control.GetPropertyValue(30101)
+        except Exception:
+            actual_role = ''
+        mode = field.get('mode', 'value')
+        if mode == 'ueditor':
+            holder = control.GetParentControl()
+            shell = holder.GetParentControl() if holder else None
+            holder_match = re.fullmatch(r'edui(\d+)_iframeholder', str(getattr(holder, 'AutomationId', '')))
+            if (str(getattr(control, 'ControlTypeName', '')) != 'DocumentControl' or actual_role != 'document'
+                    or not re.fullmatch(r'ueditor_\d+', str(getattr(control, 'AutomationId', '')))
+                    or not holder_match or str(getattr(shell, 'AutomationId', '')) != f'edui{holder_match.group(1)}'):
+                raise AccessibilityActionError('目标不再是已确认的本题UEditor文档，未输入')
+            label_control = self._controls.get(field.get('label_token', ''))
+            if label_control is None:
+                raise AccessibilityActionError('编辑器所属第N空标签已失效，未输入')
+        else:
+            if (str(getattr(control, 'ControlTypeName', '')) != 'EditControl'
+                    and actual_role not in {'textbox', 'textarea'}):
+                raise AccessibilityActionError('目标不再是实际文本编辑控件，未输入')
+            label_control = control
+        actual_label = str(getattr(label_control, 'Name', '') or getattr(label_control, 'HelpText', '') or '')
+        if (field['label'] and re.sub(r'\s+', '', actual_label) != re.sub(r'\s+', '', field['label'])):
+            raise AccessibilityActionError('文本框实际空号标签发生变化，未输入')
+        if field['automation_id'] and str(getattr(control, 'AutomationId', '')) != field['automation_id']:
+            raise AccessibilityActionError('文本框实际控件身份发生变化，未输入')
+        pattern_id = getattr(self._auto.PatternId, 'TextPattern' if mode == 'ueditor' else 'ValuePattern', None)
+        pattern = control.GetPattern(pattern_id) if pattern_id is not None else None
+        if pattern is None or field.get('text_pattern' if mode == 'ueditor' else 'value_pattern') is not True:
+            raise AccessibilityActionError('文本控件未提供已确认的读取模式，未输入')
+        if writable:
+            readonly = pattern.DocumentRange.GetAttributeValue(40015) if mode == 'ueditor' else pattern.IsReadOnly
+            if (control.IsOffscreen is not False or control.IsEnabled is not True
+                    or field['offscreen'] is not False or field['enabled'] is not True
+                    or readonly is not False):
+                raise AccessibilityActionError('文本控件未确认可见、可用且非只读，未输入')
+            bounds = cached_bounds(control.BoundingRectangle)
+            if (bounds is None or not self.window.contains(bounds[0], bounds[1])
+                    or not self.window.contains(bounds[2]-1, bounds[3]-1)):
+                raise AccessibilityActionError('文本框未完整处于目标窗口可见区域，未输入')
+        return pattern
+
+    def _ueditor_focus_matches(self, control, expected_runtime: tuple) -> bool:
+        try:
+            current = self._auto.GetFocusedControl()
+            for _ in range(30):
+                if current is None:
+                    return False
+                if (str(getattr(current, 'ControlTypeName', '')) == 'DocumentControl'
+                        and re.fullmatch(r'ueditor_\d+', str(getattr(current, 'AutomationId', '')))):
+                    return (str(current.AutomationId) == str(control.AutomationId)
+                        and tuple(current.GetRuntimeId()) == expected_runtime)
+                current = current.GetParentControl()
+        except Exception:
+            return False
+        return False
+
+    def _replace_ueditor_text(self, token, text, kwargs, expected_value) -> None:
+        from . import windows as native_input
+        control = self._controls[token]
+        runtime = tuple(control.GetRuntimeId())
+        if not runtime or not all(isinstance(value, int) for value in runtime):
+            raise AccessibilityActionError('编辑器实际运行身份未确认，未输入')
+        def focus_check():
+            try:
+                self._exam_text_target(token, writable=True, **kwargs)
+                return self._ueditor_focus_matches(control, runtime)
+            except Exception:
+                return False
+        if not native_input.is_foreground(self.window.hwnd):
+            raise AccessibilityActionError('编辑器所在窗口不是前台，未输入')
+        try:
+            control.SetFocus()
+        except Exception:
+            pass
+        if not self._ueditor_focus_matches(control, runtime):
+            if not native_input.is_foreground(self.window.hwnd):
+                raise AccessibilityActionError('编辑器聚焦期间前台改变，未输入')
+            self._exam_text_target(token, writable=True, **kwargs)
+            rect = cached_bounds(control.BoundingRectangle)
+            native_input.Clicker().click(int((rect[0]+rect[2])/2), int((rect[1]+rect[3])/2))
+        if not focus_check():
+            raise AccessibilityActionError('未确认焦点属于本题同一编辑器，未输入')
+        latest_pattern = self._exam_text_target(token, writable=True, **kwargs)
+        if _ueditor_value(latest_pattern) != expected_value:
+            raise AccessibilityActionError('编辑器聚焦期间内容已变化，保留当前值，未输入')
+        self.last_action_attempted = True
+        if native_input.replace_focused_text(text, self.window.hwnd, focus_check=focus_check) is not True:
+            raise AccessibilityActionError('编辑器键盘输入结果未知，先重新读取，未重复输入')
+
+    def read_exam_text(self, token: str, *, page_key: str, question_key: str,
+                       question_number: str, identity: str) -> str:
+        """读取本代本题真实ValuePattern，不以标签或占位文字代替已填写值。"""
+        try:
+            pattern = self._exam_text_target(token, page_key=page_key, question_key=question_key,
+                question_number=question_number, identity=identity)
+            actual = (_ueditor_value(pattern) if self._exam_text_fields[token].get('mode') == 'ueditor'
+                      else pattern.Value)
+            if not isinstance(actual, str):
+                raise AccessibilityActionError('文本框当前值读取不完整，先重新读取')
+            return actual
+        except Exception as exc:
+            self._controls.clear()
+            self._exam_text_fields.clear()
+            if isinstance(exc, AccessibilityActionError):
+                raise
+            raise AccessibilityActionError(f'文本框读取失效（{type(exc).__name__}），先重新读取') from exc
+
+    def set_exam_text(self, token: str, text: str, *, page_key: str, question_key: str,
+                      question_number: str, identity: str, expected_value: str) -> str:
+        """比较当前值后只发送一次SetValue；结果不明必须重新读取，绝不补打按键。"""
+        self.last_action_attempted = False
+        self.last_action = ''
+        if (not isinstance(text, str) or not text.strip() or len(text) > 20000
+                or any(ord(char) < 32 and char not in '\r\n\t' for char in text)
+                or not isinstance(expected_value, str)):
+            raise AccessibilityActionError('填空内容或预期旧值无效，未输入')
+        try:
+            pattern = self._exam_text_target(token, page_key=page_key, question_key=question_key,
+                question_number=question_number, identity=identity, writable=True)
+            mode = self._exam_text_fields[token].get('mode', 'value')
+            actual = _ueditor_value(pattern) if mode == 'ueditor' else pattern.Value
+            if not isinstance(actual, str):
+                raise AccessibilityActionError('文本框当前值未知，未输入')
+            if actual == text:
+                self.last_action = 'UIA 文本已匹配'
+                return actual
+            if actual != expected_value:
+                raise AccessibilityActionError('文本框内容已变化，保留当前值，未输入')
+            if mode == 'ueditor':
+                self._replace_ueditor_text(token, text, dict(page_key=page_key, question_key=question_key,
+                    question_number=question_number, identity=identity), expected_value)
+            else:
+                self.last_action_attempted = True
+                if pattern.SetValue(text, waitTime=.1) is not True:
+                    raise AccessibilityActionError('文本输入结果未确认，先重新读取，未重复输入')
+            observed = _ueditor_value(pattern) if mode == 'ueditor' else pattern.Value
+            if not isinstance(observed, str) or observed != text:
+                raise AccessibilityActionError('文本输入后读回不一致，先重新读取，未重复输入')
+            self.last_action = 'UIA 编辑器聚焦输入并读回确认' if mode == 'ueditor' else 'UIA 文本填写并读回确认'
+            return observed
+        except Exception as exc:
+            if isinstance(exc, AccessibilityActionError):
+                raise
+            raise AccessibilityActionError(f'文本输入结果未知（{type(exc).__name__}），先重新读取，未重复输入') from exc
+        finally:
+            if self.last_action_attempted:
+                self._controls.clear()
+                self._exam_text_fields.clear()
 
     def reveal(self, token: str) -> bool:
         """只滚动目标的祖先，不触发按钮；随后必须重新读取树再决定操作。"""

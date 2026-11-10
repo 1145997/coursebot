@@ -1,0 +1,491 @@
+"""章节文本题控件归属、ValuePattern填写及未知输入结果保护；不访问桌面。"""
+from copy import deepcopy
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+from coursebot.accessibility import (
+    AccessibleNode as N, AccessibilityActionError, BrowserAccessibility, snapshot_from_tree,
+)
+from coursebot.windows import WindowInfo
+
+
+def text_tree(count=1, kind='填空题'):
+    stem = N(bounds=(100, 100, 1200, 240), children=[
+        N(name='【'+kind+'】', kind='TextControl', bounds=(100, 100, 240, 130)),
+        N(name='实际题干：请填写正文中的空白。', kind='TextControl', bounds=(100, 160, 1100, 210)),
+    ])
+    fields = [N(name=f'第{i}空', kind='EditControl', role='textbox', token=f'1:edit{i}',
+        automation_id=f'answer5-{i}', value='', value_known=True, value_pattern=True, read_only=False,
+        bounds=(200, 260+i*80, 1000, 310+i*80), enabled=True, offscreen=False)
+        for i in range(1, count+1)]
+    group = N(automation_id='question55', token='1:question', bounds=(100, 80, 1200, 850),
+        children=[N(name='5', kind='TextControl'), stem, N(children=fields)])
+    root = N(name='学生学习页面', kind='DocumentControl', token='1:document',
+        value='https://mooc1.chaoxing.com/mycourse/studentstudy?courseId=c&chapterId=k&num=1&enc=private',
+        children=[N(automation_id='mainid', token='1:main', children=[N(name='题量：5'), group])])
+    return root, group, stem, fields
+
+
+class FakeValue:
+    def __init__(self, value='', readonly=False):
+        self._value = value
+        self.IsReadOnly = readonly
+        self.SetValue = Mock(side_effect=self.set)
+        self.read_failure = False
+        self.failure_after_set = False
+        self.return_value = True
+        self.set_exception = None
+
+    @property
+    def Value(self):
+        if self.read_failure:
+            raise RuntimeError('provider unavailable')
+        return self._value
+
+    def set(self, value, waitTime):
+        self._value = value
+        self.read_failure = self.failure_after_set
+        if self.set_exception:
+            raise self.set_exception
+        return self.return_value
+
+
+class FakeControl:
+    def __init__(self, node):
+        self.Name, self.HelpText, self.AutomationId = node.name, node.help, node.automation_id
+        self.ControlTypeName, self.role, self.url = node.kind, node.role, node.value
+        self.IsOffscreen, self.IsEnabled = node.offscreen is True, node.enabled is not False
+        box = node.bounds or (0, 0, 1400, 900)
+        self.BoundingRectangle = types.SimpleNamespace(left=box[0], top=box[1], right=box[2], bottom=box[3])
+        self.pattern = FakeValue(node.value, node.read_only is True) if node.value_pattern is True else None
+        self.children = [FakeControl(child) for child in node.children]
+        self.parent = None
+        for child in self.children:
+            child.parent = self
+
+    def GetChildren(self):
+        return self.children
+
+    def GetParentControl(self):
+        return self.parent
+
+    def GetPropertyValue(self, prop):
+        return self.role if prop == 30101 else self.url if prop in (30045, 30093) else ''
+
+    def GetPattern(self, prop):
+        return self.pattern if prop == 10002 else None
+
+    def walk(self):
+        yield self
+        for child in self.children:
+            yield from child.walk()
+
+
+def adapter():
+    tree, _, _, _ = text_tree()
+    document = FakeControl(tree)
+    root = types.SimpleNamespace(GetChildren=lambda: [document], ControlTypeName='WindowControl', Name='browser')
+    reader = BrowserAccessibility(WindowInfo(1, 'test', 'browser', 0, 0, 1400, 900))
+    reader._auto = types.SimpleNamespace(ControlFromHandle=Mock(return_value=root),
+        PropertyId=types.SimpleNamespace(AriaRoleProperty=30101, ValueValueProperty=30045,
+            LegacyIAccessibleValueProperty=30093), PatternId=types.SimpleNamespace(ValuePattern=10002))
+    snapshot = reader.read()
+    question = snapshot.quiz_question_controls[0]
+    target = next(node for node in document.walk() if node.AutomationId == 'answer5-1')
+    kwargs = dict(page_key=snapshot.page_key, question_key=question['key'], question_number=question['number'],
+                  identity=question['identity'])
+    return reader, snapshot, target, document, kwargs
+
+
+class TextQuestionInventoryTests(unittest.TestCase):
+    def test_actual_single_blank_exposes_current_empty_value_instead_of_placeholder(self):
+        root, _, _, _ = text_tree()
+        snapshot = snapshot_from_tree(root)
+        item = snapshot.quiz_question_controls[0]
+        self.assertEqual((item['number'], item['kind'], item['key']), ('5', '填空题', 'question55'))
+        self.assertTrue(item['fields_complete']); self.assertEqual(item['fields_problem'], '')
+        self.assertEqual(len(item['identity']), 64)
+        field = item['fields'][0]
+        self.assertEqual((field['index'], field['label'], field['value']), (1, '第1空', ''))
+        self.assertTrue(field['value_known']); self.assertEqual(field['token'], '1:edit1')
+        self.assertNotIn('enc=', item['identity']); self.assertEqual(item['choices'], [])
+
+    def test_multiple_fields_follow_real_blank_labels_even_if_dom_order_changes(self):
+        root, group, _, fields = text_tree(3)
+        fields[1].value = '已有文本'
+        group.children[-1].children.reverse()
+        item = snapshot_from_tree(root).quiz_question_controls[0]
+        self.assertTrue(item['fields_complete'])
+        self.assertEqual([f['index'] for f in item['fields']], [1, 2, 3])
+        self.assertEqual(item['fields'][1]['value'], '已有文本')
+
+    def test_ambiguous_missing_or_duplicate_blank_labels_do_not_authorize_input(self):
+        for labels in [('空白', '空白'), ('第1空', '第3空'), ('第1空', '第1空')]:
+            with self.subTest(labels=labels):
+                root, _, _, fields = text_tree(2)
+                for field, label in zip(fields, labels): field.name = label
+                item = snapshot_from_tree(root).quiz_question_controls[0]
+                self.assertFalse(item['fields_complete']); self.assertEqual(item['identity'], '')
+
+    def test_a_unique_unlabelled_textarea_is_supported_but_unreadable_controls_are_explicit(self):
+        root, _, _, fields = text_tree(kind='简答题')
+        fields[0].name = ''; fields[0].kind = 'CustomControl'; fields[0].role = 'textarea'
+        self.assertTrue(snapshot_from_tree(root).quiz_question_controls[0]['fields_complete'])
+        fields[0].value_pattern = False; fields[0].value_known = False
+        item = snapshot_from_tree(root).quiz_question_controls[0]
+        self.assertFalse(item['fields_complete']); self.assertIn('ValuePattern', item['fields_problem'])
+
+    def test_another_question_or_search_box_cannot_become_this_questions_blank(self):
+        root, group, _, _ = text_tree()
+        root.children.append(N(name='搜索', kind='EditControl', role='textbox', token='1:search'))
+        other = N(automation_id='question99', children=[N(name='其他题编辑框', kind='EditControl', token='1:other')])
+        group.children.append(other)
+        item = snapshot_from_tree(root).quiz_question_controls[0]
+        self.assertEqual([f['token'] for f in item['fields']], ['1:edit1'])
+
+    def test_bad_geometry_missing_stem_and_unknown_values_remain_incomplete(self):
+        for condition in ('outside', 'bad_bounds', 'missing_stem', 'unknown_value'):
+            with self.subTest(condition=condition):
+                root, group, stem, fields = text_tree()
+                if condition == 'outside': fields[0].bounds = (1201, 340, 1350, 390)
+                elif condition == 'bad_bounds': fields[0].bounds = (200, 340, 200, 390)
+                elif condition == 'missing_stem': stem.children.pop()
+                else: fields[0].value_known = False
+                item = snapshot_from_tree(root).quiz_question_controls[0]
+                self.assertFalse(item['fields_complete']); self.assertEqual(item['identity'], '')
+
+    def test_duplicate_native_question_identity_never_authorizes_fields(self):
+        root, group, _, _ = text_tree()
+        root.children[0].children.append(deepcopy(group))
+        self.assertTrue(all(not q['fields_complete'] for q in snapshot_from_tree(root).quiz_question_controls))
+
+    def test_identity_includes_scope_stem_and_field_contract_but_not_values_or_viewport(self):
+        root, _, stem, fields = text_tree()
+        initial = snapshot_from_tree(root).quiz_question_controls[0]['identity']
+        fields[0].value = '已填答案'; fields[0].offscreen = True
+        self.assertEqual(snapshot_from_tree(root).quiz_question_controls[0]['identity'], initial)
+        stem.children[-1].name = '另一道真实题干'
+        self.assertNotEqual(snapshot_from_tree(root).quiz_question_controls[0]['identity'], initial)
+        root.value = root.value.replace('chapterId=k', 'chapterId=other')
+        self.assertNotEqual(snapshot_from_tree(root).quiz_question_controls[0]['identity'], initial)
+
+
+class TextQuestionActionTests(unittest.TestCase):
+    def test_native_cache_retains_edit_type_pattern_and_real_empty_value(self):
+        reader, _, _, document, _ = adapter()
+        class Cached:
+            def __init__(self, control):
+                self.control = control
+                self.children = [Cached(child) for child in control.children]
+            def GetCachedPropertyValue(self, prop):
+                c = self.control
+                box = c.BoundingRectangle
+                props = {30005:c.Name, 30011:c.AutomationId, 30013:c.HelpText, 30101:c.role,
+                    30003:{'DocumentControl':50030, 'TextControl':50020, 'EditControl':50004}.get(c.ControlTypeName,50033),
+                    30045:c.pattern.Value if c.pattern else c.url, 30093:c.url,
+                    30001:(box.left,box.top,box.right-box.left,box.bottom-box.top),
+                    30022:c.IsOffscreen, 30010:c.IsEnabled,
+                    30043:c.pattern is not None, 30046:c.pattern.IsReadOnly if c.pattern else False}
+                return props.get(prop, '')
+            def GetCachedChildren(self):
+                return types.SimpleNamespace(Length=len(self.children), GetElement=self.children.__getitem__)
+        request = types.SimpleNamespace(AddProperty=Mock())
+        live = types.SimpleNamespace(BuildUpdatedCache=Mock(return_value=Cached(document)))
+        reader._native = types.SimpleNamespace(CreateCacheRequest=Mock(return_value=request), RawViewCondition=object(),
+            ElementFromHandle=Mock(return_value=live))
+        reader._auto.Control = lambda element: element.control
+        snapshot = reader.read()
+        item = snapshot.quiz_question_controls[0]
+        self.assertTrue(item['fields_complete'])
+        self.assertEqual(item['fields'][0]['value'], '')
+        self.assertTrue(item['fields'][0]['value_known'])
+        self.assertTrue(item['fields'][0]['value_pattern'])
+        self.assertFalse(item['fields'][0]['read_only'])
+        request.AddProperty.assert_any_call(30043)
+        request.AddProperty.assert_any_call(30046)
+
+    def test_adapter_reads_and_registers_real_edit_value_then_sets_once_and_reads_back(self):
+        reader, snapshot, target, _, kwargs = adapter()
+        field = snapshot.quiz_question_controls[0]['fields'][0]
+        self.assertTrue(field['value_known']); self.assertEqual(field['value'], '')
+        self.assertEqual(reader.read_exam_text(field['token'], **kwargs), '')
+        self.assertEqual(reader.set_exam_text(field['token'], '实际答案', expected_value='', **kwargs), '实际答案')
+        target.pattern.SetValue.assert_called_once_with('实际答案', waitTime=.1)
+        self.assertTrue(reader.last_action_attempted)
+        self.assertEqual(reader._controls, {})
+        with self.assertRaises(AccessibilityActionError): reader.read_exam_text(field['token'], **kwargs)
+
+    def test_matching_value_is_idempotent_without_any_input(self):
+        reader, snapshot, target, _, kwargs = adapter()
+        token = snapshot.quiz_question_controls[0]['fields'][0]['token']
+        target.pattern._value = '已有答案'
+        self.assertEqual(reader.set_exam_text(token, '已有答案', expected_value='', **kwargs), '已有答案')
+        target.pattern.SetValue.assert_not_called(); self.assertFalse(reader.last_action_attempted)
+
+    def test_fresh_generation_scope_full_identity_and_question_binding_are_required(self):
+        for change in ('generation', 'scope', 'identity', 'key', 'number'):
+            with self.subTest(change=change):
+                reader, snapshot, target, _, kwargs = adapter()
+                token = snapshot.quiz_question_controls[0]['fields'][0]['token']
+                if change == 'generation': reader.read()
+                elif change == 'scope': kwargs['page_key'] = 'c:other@1'
+                elif change == 'identity': kwargs['identity'] = 'f'*64
+                elif change == 'key': kwargs['question_key'] = 'question99'
+                else: kwargs['question_number'] = '4'
+                with self.assertRaises(AccessibilityActionError):
+                    reader.set_exam_text(token, '不应写入', expected_value='', **kwargs)
+                target.pattern.SetValue.assert_not_called()
+
+    def test_live_document_scope_or_question_parent_changes_block_before_input(self):
+        for change in ('document', 'parent'):
+            with self.subTest(change=change):
+                reader, snapshot, target, document, kwargs = adapter()
+                if change == 'document': document.url = document.url.replace('chapterId=k', 'chapterId=other')
+                else: target.parent = types.SimpleNamespace(AutomationId='question99')
+                token = snapshot.quiz_question_controls[0]['fields'][0]['token']
+                with self.assertRaises(AccessibilityActionError):
+                    reader.set_exam_text(token, '不应写入', expected_value='', **kwargs)
+                target.pattern.SetValue.assert_not_called()
+
+    def test_changed_existing_text_is_preserved_instead_of_overwritten(self):
+        reader, snapshot, target, _, kwargs = adapter()
+        target.pattern._value = '用户已修改'
+        with self.assertRaisesRegex(AccessibilityActionError, '内容已变化'):
+            reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'], '模型答案', expected_value='', **kwargs)
+        target.pattern.SetValue.assert_not_called()
+        self.assertEqual(target.pattern.Value, '用户已修改')
+
+    def test_live_editor_type_blank_label_or_control_identity_changes_are_rejected(self):
+        for change in ('kind', 'label', 'id'):
+            with self.subTest(change=change):
+                reader, snapshot, target, _, kwargs = adapter()
+                if change == 'kind': target.ControlTypeName = 'ComboBoxControl'; target.role = 'combobox'
+                elif change == 'label': target.Name = '第2空'
+                else: target.AutomationId = 'other-input'
+                with self.assertRaises(AccessibilityActionError):
+                    reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'], '答案', expected_value='', **kwargs)
+                target.pattern.SetValue.assert_not_called()
+
+    def test_readback_mismatch_revokes_the_issued_token_without_rewriting(self):
+        reader, snapshot, target, _, kwargs = adapter()
+        def changed(value, waitTime):
+            target.pattern._value = '平台显示的另一值'
+            return True
+        target.pattern.SetValue.side_effect = changed
+        token = snapshot.quiz_question_controls[0]['fields'][0]['token']
+        with self.assertRaisesRegex(AccessibilityActionError, '读回不一致'):
+            reader.set_exam_text(token, '答案', expected_value='', **kwargs)
+        with self.assertRaises(AccessibilityActionError):
+            reader.set_exam_text(token, '答案', expected_value='', **kwargs)
+        target.pattern.SetValue.assert_called_once()
+
+    def test_readonly_disabled_offscreen_or_outside_window_never_receives_input(self):
+        for condition in ('readonly', 'disabled', 'offscreen', 'outside'):
+            with self.subTest(condition=condition):
+                reader, snapshot, target, _, kwargs = adapter()
+                if condition == 'readonly': target.pattern.IsReadOnly = True
+                elif condition == 'disabled': target.IsEnabled = False
+                elif condition == 'offscreen': target.IsOffscreen = True
+                else: target.BoundingRectangle.right = 1500
+                with self.assertRaises(AccessibilityActionError):
+                    reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'], '答案', expected_value='', **kwargs)
+                target.pattern.SetValue.assert_not_called()
+
+    def test_unknown_set_result_is_not_sent_twice_with_the_same_token(self):
+        for condition in ('false', 'exception', 'readback'):
+            with self.subTest(condition=condition):
+                reader, snapshot, target, _, kwargs = adapter()
+                if condition == 'false': target.pattern.return_value = False
+                elif condition == 'exception': target.pattern.set_exception = RuntimeError('provider disconnected')
+                else: target.pattern.failure_after_set = True
+                token = snapshot.quiz_question_controls[0]['fields'][0]['token']
+                for _ in range(2):
+                    with self.assertRaises(AccessibilityActionError):
+                        reader.set_exam_text(token, '答案', expected_value='', **kwargs)
+                target.pattern.SetValue.assert_called_once()
+                self.assertEqual(reader._controls, {})
+
+    def test_unreadable_value_and_missing_pattern_do_not_use_focus_or_html_fallback(self):
+        for condition in ('read', 'pattern'):
+            with self.subTest(condition=condition):
+                reader, snapshot, target, _, kwargs = adapter()
+                original = target.pattern
+                if condition == 'read': target.pattern.read_failure = True
+                else: target.pattern = None
+                with self.assertRaises(AccessibilityActionError):
+                    reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'], '答案', expected_value='', **kwargs)
+                original.SetValue.assert_not_called()
+
+
+def ueditor_tree():
+    root, group, stem, _ = text_tree()
+    label = N(name='第1空：', kind='TextControl', token='1:label', bounds=(200, 340, 290, 390))
+    document = N(kind='DocumentControl', role='document', automation_id='ueditor_0', token='1:editor',
+        bounds=(300, 340, 1000, 420), enabled=True, offscreen=False, value_known=True,
+        text_pattern=True, text_value='', read_only=False, focusable=True)
+    holder = N(automation_id='edui1_iframeholder', children=[document])
+    shell = N(automation_id='edui1', children=[holder])
+    row = N(children=[N(children=[label]), shell])
+    group.children[-1] = N(children=[row])
+    return root, document, label, holder
+
+
+class FakeTextPattern:
+    def __init__(self, text='', readonly=False):
+        self.text = text+'\r\n'
+        self.readonly = readonly
+        self.DocumentRange = types.SimpleNamespace(GetText=lambda limit:self.text,
+            GetAttributeValue=lambda prop:self.readonly)
+
+
+class UEControl(FakeControl):
+    def __init__(self, node):
+        super().__init__(node)
+        self.children = [UEControl(child) for child in node.children]
+        for child in self.children: child.parent = self
+        self.IsKeyboardFocusable = node.focusable is True
+        self.text_pattern = FakeTextPattern(node.text_value, node.read_only) if node.text_pattern else None
+        self.SetFocus = Mock(return_value=True)
+
+    def GetPattern(self, prop):
+        return self.text_pattern if prop == 10014 else super().GetPattern(prop)
+
+    def GetRuntimeId(self):
+        return [42, id(self)]
+
+
+def ue_adapter():
+    root, _, _, _ = ueditor_tree()
+    document = UEControl(root)
+    top = types.SimpleNamespace(GetChildren=lambda:[document],ControlTypeName='WindowControl',Name='browser')
+    reader = BrowserAccessibility(WindowInfo(1, 'test', 'browser', 0, 0, 1400, 900))
+    focus = {'target':None}
+    reader._auto = types.SimpleNamespace(ControlFromHandle=Mock(return_value=top),
+        GetFocusedControl=lambda:focus['target'],
+        PropertyId=types.SimpleNamespace(AriaRoleProperty=30101,ValueValueProperty=30045,LegacyIAccessibleValueProperty=30093),
+        PatternId=types.SimpleNamespace(ValuePattern=10002,TextPattern=10014))
+    snapshot = reader.read(); q = snapshot.quiz_question_controls[0]
+    target = next(node for node in document.walk() if node.AutomationId == 'ueditor_0')
+    def set_focus():
+        focus['target'] = target
+        return True
+    target.SetFocus.side_effect = set_focus
+    kwargs = dict(page_key=snapshot.page_key,question_key=q['key'],question_number=q['number'],identity=q['identity'])
+    return reader, snapshot, target, focus, kwargs
+
+
+class UEditorTextQuestionTests(unittest.TestCase):
+    def test_actual_ueditor_iframe_shape_binds_sibling_blank_label(self):
+        root, doc, _, _ = ueditor_tree()
+        q = snapshot_from_tree(root).quiz_question_controls[0]
+        self.assertTrue(q['fields_complete'])
+        field = q['fields'][0]
+        self.assertEqual((field['mode'],field['index'],field['automation_id']), ('ueditor',1,'ueditor_0'))
+        self.assertEqual(field['label_token'],'1:label')
+        self.assertEqual(field['value'],'')
+        self.assertFalse(doc.children)
+
+    def test_unknown_pattern_or_ambiguous_sibling_label_cannot_authorize_editor(self):
+        for change in ('pattern','label','holder'):
+            with self.subTest(change=change):
+                root, doc, label, holder = ueditor_tree()
+                if change == 'pattern': doc.text_pattern=False;doc.value_known=False
+                elif change == 'label': label.name='普通说明'
+                else: holder.automation_id='unrelated_iframeholder'
+                q=snapshot_from_tree(root).quiz_question_controls[0]
+                self.assertFalse(q['fields_complete']);self.assertEqual(q['identity'],'')
+
+    def test_real_textpattern_value_preserves_internal_lines_and_spaces(self):
+        reader,snapshot,target,_,kwargs=ue_adapter()
+        target.text_pattern.text=' 第一行\r\n第二行 \r\n'
+        value=reader.read_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],**kwargs)
+        self.assertEqual(value,' 第一行\r\n第二行 ')
+
+    def test_focused_unicode_input_is_read_back_and_revokes_token_once(self):
+        reader,snapshot,target,_,kwargs=ue_adapter()
+        token=snapshot.quiz_question_controls[0]['fields'][0]['token']
+        def type_value(text, hwnd, *, focus_check):
+            self.assertTrue(focus_check());self.assertEqual(hwnd,1)
+            target.text_pattern.text=text+'\r\n'
+            return True
+        with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.replace_focused_text',side_effect=type_value) as keyboard:
+            self.assertEqual(reader.set_exam_text(token,'模型正文',expected_value='',**kwargs),'模型正文')
+        keyboard.assert_called_once();target.SetFocus.assert_called_once()
+        self.assertEqual(reader._controls,{})
+
+    def test_address_bar_or_other_editor_focus_does_not_receive_text(self):
+        for wrong in ('address','editor'):
+            with self.subTest(wrong=wrong):
+                reader,snapshot,target,focus,kwargs=ue_adapter()
+                if wrong=='address': other=UEControl(N(kind='EditControl',name='地址栏'))
+                else: other=UEControl(N(kind='DocumentControl',role='document',automation_id='ueditor_0'))
+                target.SetFocus.side_effect=lambda:focus.update(target=other) or True
+                token=snapshot.quiz_question_controls[0]['fields'][0]['token']
+                with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker'), patch('coursebot.windows.replace_focused_text') as keyboard:
+                    with self.assertRaises(AccessibilityActionError):reader.set_exam_text(token,'不应输入',expected_value='',**kwargs)
+                keyboard.assert_not_called();self.assertFalse(reader.last_action_attempted)
+
+    def test_nonfocusable_document_uses_only_verified_editor_bounds_then_checks_focus(self):
+        reader,snapshot,target,focus,kwargs=ue_adapter()
+        target.SetFocus.side_effect=None;target.SetFocus.return_value=False;target.IsKeyboardFocusable=False
+        token=snapshot.quiz_question_controls[0]['fields'][0]['token']
+        def type_value(text,hwnd,*,focus_check):
+            self.assertTrue(focus_check());target.text_pattern.text=text+'\r\n';return True
+        with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker') as clicker, patch('coursebot.windows.replace_focused_text',side_effect=type_value):
+            clicker.return_value.click.side_effect=lambda x,y:focus.update(target=target)
+            self.assertEqual(reader.set_exam_text(token,'正文',expected_value='',**kwargs),'正文')
+        clicker.return_value.click.assert_called_once_with(650,380)
+
+    def test_false_or_partial_unicode_input_is_pending_and_never_resent(self):
+        reader,snapshot,target,_,kwargs=ue_adapter()
+        token=snapshot.quiz_question_controls[0]['fields'][0]['token']
+        with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.replace_focused_text',return_value=False) as keyboard:
+            with self.assertRaises(AccessibilityActionError):reader.set_exam_text(token,'正文',expected_value='',**kwargs)
+            self.assertTrue(reader.last_action_attempted)
+            with self.assertRaises(AccessibilityActionError):reader.set_exam_text(token,'正文',expected_value='',**kwargs)
+        keyboard.assert_called_once();self.assertEqual(reader._controls,{})
+
+    def test_setfocus_error_or_true_without_focus_can_recover_once_with_verified_click(self):
+        for condition in ('exception','no_effect'):
+            with self.subTest(condition=condition):
+                reader,snapshot,target,focus,kwargs=ue_adapter()
+                target.SetFocus.side_effect=RuntimeError('not focusable') if condition=='exception' else lambda:True
+                def type_value(text,hwnd,*,focus_check):
+                    self.assertTrue(focus_check());target.text_pattern.text=text+'\r\n';return True
+                with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.Clicker') as clicker, patch('coursebot.windows.replace_focused_text',side_effect=type_value):
+                    clicker.return_value.click.side_effect=lambda x,y:focus.update(target=target)
+                    self.assertEqual(reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'正文',expected_value='',**kwargs),'正文')
+                clicker.return_value.click.assert_called_once()
+
+    def test_text_changed_during_focus_is_preserved_without_keyboard_input(self):
+        reader,snapshot,target,focus,kwargs=ue_adapter()
+        def changed():
+            focus['target']=target;target.text_pattern.text='用户新输入\r\n';return True
+        target.SetFocus.side_effect=changed
+        with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.replace_focused_text') as keyboard:
+            with self.assertRaisesRegex(AccessibilityActionError,'聚焦期间内容已变化'):
+                reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'正文',expected_value='',**kwargs)
+        keyboard.assert_not_called();self.assertFalse(reader.last_action_attempted)
+
+    def test_readonly_editor_and_changed_foreground_never_type(self):
+        for condition in ('readonly','foreground'):
+            with self.subTest(condition=condition):
+                reader,snapshot,target,_,kwargs=ue_adapter()
+                if condition=='readonly':target.text_pattern.readonly=True
+                with patch('coursebot.windows.is_foreground',return_value=condition!='foreground'), patch('coursebot.windows.replace_focused_text') as keyboard:
+                    with self.assertRaises(AccessibilityActionError):reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'正文',expected_value='',**kwargs)
+                keyboard.assert_not_called();self.assertFalse(reader.last_action_attempted)
+
+    def test_changed_focus_during_a_keyboard_batch_stops_without_confirmation(self):
+        reader,snapshot,target,focus,kwargs=ue_adapter()
+        token=snapshot.quiz_question_controls[0]['fields'][0]['token']
+        def incomplete(text,hwnd,*,focus_check):
+            self.assertTrue(focus_check());focus['target']=None
+            self.assertFalse(focus_check());return False
+        with patch('coursebot.windows.is_foreground',return_value=True), patch('coursebot.windows.replace_focused_text',side_effect=incomplete) as keyboard:
+            with self.assertRaises(AccessibilityActionError):reader.set_exam_text(token,'正文',expected_value='',**kwargs)
+        keyboard.assert_called_once();self.assertTrue(reader.last_action_attempted)
+
+
+if __name__ == '__main__': unittest.main()

@@ -1,5 +1,15 @@
 # 本轮验证记录
 
+## exp.35：真实UEditor填空支持与第二题单字漏读
+
+exp.34的run194945已在19:53:18.699确认视频任务完成，随后同节4444@1五题卷只答q1/q3/q4，q2/q5缺失且无章节提交；19:56:10经GUI F8维护停止。用户之后run205045再次缺2/5并20:54:10.816达到两次恢复边界停止，未提交。第五题明确为真实填空单空，旧流程先因complete/options不足跳过，未到文本题分支；第二题并非三选项，完整新PNG中实际有四项。
+
+新PNG205059完整q2中，D实际“水”原/增强置信度0.4997908/0.4997359，均低于普通.5；受限single-Han双读恢复D并使q2完整，旧195329裁切图仍不完整且不触发补读。该离线库存配对按三道题干平移拟合，最大残差2px，仅回放不用于输入。原PNG、数据和SHA见本地release/exp35-diagnostics-20261109/native_single_character_replay.json。
+
+GUI扫描实际q5诊断证明question405804209下为第1空标签与edui1→edui1_iframeholder→ueditor_0 DocumentControl，没有EditControl。旧导出不含读取模式能力，结构回放保留fields_complete=false；新backend只在实际TextPattern可读时才建立可填身份，不能凭结构合成测试宣称实页可写。原生题干存在混淆字体码位，模型改取真实截图OCR完整题干，native原文只作身份隔离。
+
+新增文本控件库存、ValuePattern/UEditor核验输入、严格文本LLM结果、已知正确/真实失败有序文本记忆、逐空读回后已答计数，以及未知输入保留pending只重读。批改缓存恢复只包含本run已核验的空号/标签结构，不带旧值/token/几何；单空短行完整明批才纳入记忆，换行/多空/未知不猜测。710项全回归及compileall/diff通过，新包实页输入仍待验证。用户目标保持从当前位置到课程全部完成，max_sections=0、validation_section_limit=0，旧五节不再验收。
+
 ## 2026-11-09：最新范围改为从当前位置完成整门课程，exp.34修复弹题漏项
 
 exp.34代码c65cc7f2aaadb33113c0fda4d499068cdd074340，625项回归及compileall/diff通过。独立包1100项/三OCR模型、Windows及源码ZIP CRC、AMD64 PE2.0.0.43、PerMonitorV2/asInvoker、干净BUILD_INFO、无私人配置日志归档均通过；Windows SHA256 9FD01F90F25156052CE1AF4203DF21337DA02EF5921FAB0F4DE1126FBD946DEB，源码0C056C4C694BB5DA27536AECA872A20ABA6D8A845D50172BA9162BB684892FC6。封包后才迁移个人本地qwen3:4b配置及root/exp.33共12个不冲突历史scope，旧原件保留。GUI确认max_sections=0并启动run_20261109_194945.log，validation_section_limit=0，不复制旧完成凭证。

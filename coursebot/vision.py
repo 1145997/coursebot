@@ -126,6 +126,9 @@ class ExamQuestion:
     complete: bool = True
     layout_scale: float | None = None
     native_key: str = ''
+    text_fields: list[dict] = field(default_factory=list)
+    text_identity: str = ''
+    native_stem: str = ''
 
     @property
     def key(self) -> str:
@@ -897,6 +900,11 @@ def _build_exam_questions(
     starts = _question_starts(lines, width, height)
     result: list[ExamQuestion] = []
     for i, q in enumerate(starts):
+        if q.kind in {'填空题', '简答题'}:
+            q.options = []
+            q.complete = False
+            result.append(q)
+            continue
         next_y = starts[i + 1].start.y0 if i + 1 < len(starts) else height - 20
         # 批改卡不属于选项区域；卡片边框和“我的答案 A”不能成为新的圆钮/选项。
         cards = [l.y0 for l in lines if q.start.y1 < l.y0 < next_y
@@ -1050,10 +1058,21 @@ def _complete_radio_rows(rows, box, stem, end_y, left, top, width, height, tail_
 def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
                                left: int = 0, top: int = 0,
                                line_reader: Callable[[np.ndarray], str] | None = None,
-                               short_label_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
+                               short_label_reader: Callable[[np.ndarray], str] | None = None,
+                               short_option_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
     """原生控件只提供选项边界和状态；题干/选项文字仍读实际渲染图像。"""
     by_number = {group['number']: group for group in groups}
     recovered = []
+    for group in groups:
+        if (group.get('kind') not in {'填空题', '简答题'} or
+                any(q.number == group['number'] for q in view.exam.questions)):
+            continue
+        bounds = group.get('stem_bounds')
+        if bounds and 0 <= bounds[1]-top < bounds[3]-top <= view.height:
+            view.exam.questions.append(ExamQuestion(group['number'], group['kind'], '',
+                OcrLine(group.get('stem_text', ''), 1.0, int(bounds[0]-left), int(bounds[1]-top),
+                    int(bounds[2]-left), int(bounds[3]-top)), complete=False))
+    view.exam.questions.sort(key=lambda q:q.start.y0)
     for q in view.exam.questions:
         group = by_number.get(q.number)
         if group is None:
@@ -1061,6 +1080,31 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
         choices = group.get('choices', [])
         q.kind = group['kind']
         q.native_key = group.get('key', '')
+        if q.kind in {'填空题', '简答题'}:
+            q.options = []
+            q.text_fields = list(group.get('fields', []))
+            q.text_identity = group.get('identity', '')
+            q.native_stem = group.get('stem_text', '')
+            stem = group.get('stem_bounds')
+            words = []
+            if stem:
+                for word in sorted(view.lines,key=lambda line:(line.y0,line.x0)):
+                    if (stem[0]-left-8 <= word.cx <= stem[2]-left+8 and
+                            stem[1]-top-5 <= word.cy <= stem[3]-top+5):
+                        text = normalize_text(word.text)
+                        match = QUESTION_RE.match(text)
+                        if match:text = match.group(3)
+                        if compact_text(text).strip('[]【】()（）') not in {q.number,q.kind}:
+                            words.append(text)
+            # 平台可能使用混淆字体；模型只读实际渲染OCR，原生正文仅绑定身份。
+            q.text = normalize_text(' '.join(words)) if words else q.text
+            q.complete = bool(group.get('fields_complete') and q.text and q.text_identity
+                and q.text_fields and all(field.get('value_known') and field.get('bounds')
+                    and field.get('offscreen') is False
+                    and 0 <= field['bounds'][0]-left < field['bounds'][2]-left <= view.width
+                    and 0 <= field['bounds'][1]-top < field['bounds'][3]-top <= view.height
+                    for field in q.text_fields))
+            continue
         fallback = False
         stem, box = group.get('stem_bounds'), group.get('bounds')
         option_area = group.get('option_bounds')
@@ -1155,6 +1199,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             words = [line for line in view.lines if y0<=line.cy<y1
                      and c-left+2<=line.x0 and line.x1<view.width*.72]
             text = normalize_text(' '.join(line.text for line in sorted(words,key=lambda l:(l.y0,l.x0))))
+            short_bounds = None
             if q.kind in {'单选题', '多选题'} and stem and box:
                 # CV 恢复的行框只是控件附近窄带；还须检查相邻行之间的完整
                 # 纵向空间，避免将带外续行截掉后两次识别成相同的首行。
@@ -1167,9 +1212,19 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                         (int(c-left+3), int(label_top), int(x1), int(label_bottom)), cy, radius, line_reader)
                     if verified:
                         text = verified
+                    if (all_visible and not any(choice.get('offscreen') is True for choice in choices)
+                            and left <= box[0] < box[2] <= left+view.width
+                            and top <= box[1] < box[3] <= top+view.height
+                            and box[0] <= stem[0] < stem[2] <= box[2]
+                            and box[1] <= stem[1] < stem[3] <= box[3]):
+                        short_bounds = (int(c-left+3), int(label_top), int(x1), int(label_bottom))
             if not text:
                 text = _read_band_text(image,q,max(0,int(cy-radius)),min(view.height,int(cy+radius)),
                                        line_reader,view.lines,left_edge=int(c-left+3))
+            if not text and short_bounds and short_option_reader is not None:
+                a0,b0,c0,d0 = short_bounds
+                if 0 <= a0 < c0 <= int(view.width*.72) and 0 <= b0 < d0 <= view.height:
+                    text = short_option_reader(image[b0:d0, a0:c0])
             if not text and q.kind == '判断题' and short_label_reader is not None:
                 label_left = max(0, int(c-left+3))
                 label_right = min(view.width, int(x1), int(view.width*.72))
@@ -1359,6 +1414,21 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
             continue
         question=next((q for q in reversed(questions) if q.start.y0<anchor.y0),None)
         if question is None:
+            continue
+        if question.kind in {'填空题', '简答题'}:
+            # 单空批改只读取本题明示的已提交正文，不把输入框当前值或参考答案当作批改。
+            values = []
+            if len(question.text_fields) == 1 and question.kind == '填空题':
+                value = _judgment_review_value(anchor, lines, width).strip()
+                below = image[min(image.shape[0],anchor.y1+3):min(image.shape[0],anchor.y1+int(anchor.height*1.7)),
+                    max(0,anchor.x0):min(width,int(width*.62))]
+                # 仅接纳完整可见的短单行；下方还有正文像素时可能是续行或另一批改字段。
+                full_line = (anchor.x1 < width*.62 and anchor.y1+anchor.height*1.7 <= image.shape[0]
+                    and below.size > 0 and np.count_nonzero(cv2.cvtColor(below,cv2.COLOR_BGR2GRAY)<160) < 12)
+                if value and len(value) <= 40 and full_line:
+                    values = [value]
+            verdict, evidence = _answer_feedback_mark(image, anchor, int(width*.72))
+            feedback.append(ExamFeedback(question, values, verdict, evidence))
             continue
         if question.kind == '判断题':
             letters = _judgment_submitted_letters(question, _judgment_review_value(anchor, lines, width))
