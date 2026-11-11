@@ -193,6 +193,7 @@ class AutomationWorker(threading.Thread):
         self.quiz_active = False
         self.exam_active = False
         self._exam_progress: ExamProgress | None = None
+        self._confirmed_text_focus_attempted: set[str] = set()
         self._document_progress: dict[str, DocumentProgress] = {}
         self._document_writeback_at: dict[str, float] = {}
         self._chapter_quiz_done = False
@@ -3205,6 +3206,89 @@ class AutomationWorker(threading.Thread):
             (feedback.question.kind not in SINGLE_KINDS or len(feedback.answer) == 1) and
             feedback.verdict in {'correct', 'wrong', 'partial'})
 
+    def _focus_confirmed_text_for_readback(self, q, progress):
+        """已明确判对的单空仅聚焦一次；是否已答仍由后续全新读回决定。"""
+        if (q.complete or not q.text_review_structure_complete or q.kind != '填空题'
+                or not progress.in_retry or progress.submission_pending
+                or self.settings.dry_run or self.verify_exam_only or self.inspect_review_only
+                or self._browser_reader is None or len(q.text_fields) != 1):
+            return None
+        candidate = replace(q, complete=True, text_fields=[
+            dict(index=field.get('index'), label=field.get('label', '')) for field in q.text_fields])
+        identity = question_identity(candidate)
+        confirmed = progress.memory.confirmed_text(candidate)
+        if (not identity or len(confirmed) != 1
+                or identity in self._confirmed_text_focus_attempted):
+            return None
+        diagnostic = dict(schema=1, phase='confirmed_text_readonly_focus', identity_hash=identity,
+            question_key=q.native_key if re.fullmatch(r'question\d+', str(q.native_key)) else 'unknown',
+            number=q.number if re.fullmatch(r'\d{1,3}', str(q.number)) else 'unknown',
+            focus_attempted=False, keyboard_attempted=False, keyboard_sent=False, status='validating')
+        page_key = ''
+        def save(status):
+            diagnostic['status'] = status
+            self._save_text_diagnostic(deepcopy(diagnostic), page_key=page_key,
+                question_key=diagnostic['question_key'], number=diagnostic['number'],
+                name='text_confirmed_focus_recovery')
+        try:
+            self._check_stop()
+            self._require_input_foreground()
+            snapshot = self._browser_reader.read()
+            if (not isinstance(snapshot, CourseSnapshot) or snapshot.complete is not True
+                    or snapshot.page_kind != 'quiz' or snapshot.videos
+                    or not re.fullmatch(r'[A-Za-z0-9_-]+:[A-Za-z0-9_-]+(?:@\d+)?', str(snapshot.page_key))
+                    or snapshot.page_key.split('@')[0] != progress.scope):
+                save('snapshot_rejected')
+                return None
+            page_key = snapshot.page_key
+            related = [group for group in snapshot.quiz_question_controls if isinstance(group, dict)
+                and (group.get('key') == q.native_key or group.get('number') == q.number)]
+            group = related[0] if len(related) == 1 else None
+            fields = group.get('fields') if group else None
+            if (group is None or group.get('key') != q.native_key or group.get('number') != q.number
+                    or group.get('kind') != q.kind or group.get('identity') != identity
+                    or group.get('fields_structure_complete') is not True
+                    or not isinstance(fields, (list, tuple)) or len(fields) != 1
+                    or not isinstance(fields[0], dict)):
+                save('structure_rejected')
+                return None
+            field = fields[0]; bounds = field.get('bounds')
+            if (type(field.get('index')) is not int or field['index'] != 1
+                    or field.get('mode') not in {'ueditor', 'ueditor_visual'}
+                    or field.get('offscreen') is not False or field.get('enabled') is False
+                    or field.get('read_only') is True or not isinstance(field.get('token'), str)
+                    or not field['token'] or not isinstance(bounds, (list, tuple)) or len(bounds) != 4
+                    or any(type(value) not in (int, float) or not math.isfinite(value) for value in bounds)
+                    or not (self.window.left <= bounds[0] < bounds[2] <= self.window.left+self.window.width
+                        and self.window.top <= bounds[1] < bounds[3] <= self.window.top+self.window.height)):
+                save('editor_rejected')
+                return None
+            self._check_stop()
+            self._require_input_foreground()
+            self._confirmed_text_focus_attempted.add(identity)
+            diagnostic['focus_attempted'] = True
+            probe = self._browser_reader.inspect_exam_text_focus(field['token'], page_key=page_key,
+                question_key=q.native_key, question_number=q.number, identity=identity)
+            diagnostic['probe'] = deepcopy(probe) if isinstance(probe, dict) else dict(result_type=type(probe).__name__)
+            self._check_stop()
+            self._require_input_foreground()
+            success = (isinstance(probe, dict) and probe.get('success') is True
+                and probe.get('inspection_only') is True and not probe.get('error')
+                and probe.get('keyboard_attempted') is False and probe.get('keyboard_sent') is False)
+            diagnostic['focus_verified'] = success
+            save('focus_verified_fresh_read_required' if success else 'focus_unconfirmed')
+            if success:
+                self._log(f'第 {q.number} 题已判对文本只读聚焦完成；重新读取当前值后才可计入已答')
+                return candidate  # inspect 已废弃旧令牌；_answer_exam_text 必须重新 reader.read()。
+            return None
+        except AccessibilityActionError:
+            self._check_stop()
+            save('focus_or_snapshot_unconfirmed')
+            return None
+        except (StopAutomation, ForegroundRecheck):
+            save('stopped_or_foreground_changed')
+            raise
+
     def _fresh_exam_text(self, q, progress):
         if self._browser_reader is None:
             raise NavigationFailed('文本题缺少原生控件清单，未输入')
@@ -3586,8 +3670,9 @@ class AutomationWorker(threading.Thread):
                 for q in visible:
                     progress.seen.add(q.key)
                     if q.kind in ('填空题', '简答题'):
-                        if q.complete:
-                            solved_here += int(self._answer_exam_text(q, progress))
+                        text_question = q if q.complete else self._focus_confirmed_text_for_readback(q, progress)
+                        if text_question is not None:
+                            solved_here += int(self._answer_exam_text(text_question, progress))
                         continue
                     if not q.complete:
                         continue

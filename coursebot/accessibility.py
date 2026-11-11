@@ -636,6 +636,7 @@ class BrowserAccessibility:
         self._offscreen = {}
         self._document_tokens: set[str] = set()
         self._exam_text_fields: dict[str, dict] = {}
+        self._exam_text_focus_fields: dict[str, dict] = {}
         self._snapshot_page_key = ''
         self._text_value_reader = None
         self._text_caret_reader = None
@@ -650,6 +651,7 @@ class BrowserAccessibility:
         self._offscreen.clear()
         self._document_tokens.clear()
         self._exam_text_fields.clear()
+        self._exam_text_focus_fields.clear()
         self._snapshot_page_key = ''
         self._text_value_reader = None
         self._text_caret_reader = None
@@ -679,6 +681,7 @@ class BrowserAccessibility:
         self._offscreen.clear()
         self._document_tokens.clear()
         self._exam_text_fields.clear()
+        self._exam_text_focus_fields.clear()
         self._snapshot_page_key = ''
         self.last_tree = None
         client = self._native
@@ -803,6 +806,7 @@ class BrowserAccessibility:
             self._offscreen.clear()
             self._document_tokens.clear()
             self._exam_text_fields.clear()
+            self._exam_text_focus_fields.clear()
             self._snapshot_page_key = ''
             self.last_tree = None
             started = time.monotonic()
@@ -893,6 +897,7 @@ class BrowserAccessibility:
         except Exception as exc:
             self._controls.clear()
             self._exam_text_fields.clear()
+            self._exam_text_focus_fields.clear()
             self._snapshot_page_key = ''
             return CourseSnapshot("", complete=False, problem=f"整页可访问性读取失败：{type(exc).__name__}")
 
@@ -902,6 +907,7 @@ class BrowserAccessibility:
             raise TypeError('文本截图读取器必须可调用或为None')
         self._text_value_reader = callback
         self._exam_text_fields.clear()
+        self._exam_text_focus_fields.clear()
 
     def set_text_caret_reader(self, callback) -> None:
         """注入新鲜闪烁caret读值；参数和返回值均为物理屏幕LTRB，None为未知。"""
@@ -909,6 +915,7 @@ class BrowserAccessibility:
             raise TypeError('文本光标读取器必须可调用或为None')
         self._text_caret_reader = callback
         self._exam_text_fields.clear()
+        self._exam_text_focus_fields.clear()
 
     def _read_visual_text_value(self, token: str) -> str:
         callback = self._text_value_reader
@@ -928,6 +935,7 @@ class BrowserAccessibility:
 
     def _register_exam_text_fields(self, snapshot: CourseSnapshot) -> None:
         self._exam_text_fields.clear()
+        self._exam_text_focus_fields.clear()
         self._snapshot_page_key = ''
         if not snapshot.complete or not snapshot.page_key or snapshot.page_kind != 'quiz':
             return
@@ -945,7 +953,11 @@ class BrowserAccessibility:
                     course_binding = dict(token=course_node.token, runtime=runtime, bounds=bounds)
             except Exception:
                 pass  # 没有原生课程文档身份时，只保留原有同一编辑器UIA焦点证明。
-        for question in snapshot.quiz_question_controls:
+        questions = snapshot.quiz_question_controls
+        field_tokens = [field.get('token') for q in questions for field in q.get('fields', [])]
+        question_keys = [q.get('key') for q in questions]
+        question_numbers = [q.get('number') for q in questions]
+        for question in questions:
             if (question['kind'] in _TEXT_QUESTION_KINDS and question.get('fields_structure_complete')
                     and question.get('identity')):
                 for field in question['fields']:
@@ -964,6 +976,31 @@ class BrowserAccessibility:
                     for field in question['fields'])
                 question['fields_complete'] = readable
                 question['fields_problem'] = '' if readable else '文本控件当前值或读取模式未确认'
+                # 未读出的值只登记独立聚焦能力，不能提升为可读/可写令牌。
+                if (callable(self._text_value_reader) and question_keys.count(question.get('key')) == 1
+                        and question_numbers.count(question.get('number')) == 1):
+                    for field in question['fields']:
+                        token = field['token']
+                        control = self._controls.get(token)
+                        if (field.get('value_known') or field.get('mode') not in {'ueditor', 'ueditor_visual'}
+                                or field.get('text_pattern') is True or field_tokens.count(token) != 1
+                                or control is None or not token.startswith(f'{self._generation}:')):
+                            continue
+                        try:
+                            bounds = _document_bounds(field.get('bounds'))
+                            runtime = tuple(control.GetRuntimeId())
+                            if (not bounds or cached_bounds(control.BoundingRectangle) != bounds
+                                    or not runtime or not all(type(n) is int for n in runtime)
+                                    or str(control.ControlTypeName) != 'DocumentControl'
+                                    or str(control.AutomationId) != field.get('automation_id')
+                                    or not re.fullmatch(r'ueditor_\d+', str(control.AutomationId))):
+                                continue
+                        except Exception:
+                            continue
+                        self._exam_text_focus_fields[token] = dict(field, mode='ueditor_visual',
+                            focus_only=True, page_key=snapshot.page_key, question_key=question['key'],
+                            question_number=question['number'], identity=question['identity'],
+                            course_focus_binding=course_binding, editor_runtime=runtime)
             if question['kind'] not in _TEXT_QUESTION_KINDS or not question.get('fields_complete'):
                 continue
             for field in question['fields']:
@@ -983,11 +1020,13 @@ class BrowserAccessibility:
                         editor_runtime=editor_runtime)
 
     def _exam_text_target(self, token: str, *, page_key: str, question_key: str,
-                          question_number: str, identity: str, writable: bool = False):
+                          question_number: str, identity: str, writable: bool = False,
+                          allow_focus_only: bool = False):
         self._text_stage = 'validate_binding'
         field = self._exam_text_fields.get(token)
         control = self._controls.get(token)
-        if (control is None or field is None or not token.startswith(f'{self._generation}:')
+        if (control is None or field is None or (field.get('focus_only') and not allow_focus_only)
+                or not token.startswith(f'{self._generation}:')
                 or not identity or identity != field['identity'] or page_key != self._snapshot_page_key
                 or page_key != field['page_key'] or question_key != field['question_key']
                 or question_number != field['question_number']):
@@ -1511,9 +1550,12 @@ class BrowserAccessibility:
             proof.update(reason='caret_proof_unavailable', error_type=type(exc).__name__)
             return False
 
-    def _focus_ueditor_target(self, token, kwargs):
+    def _focus_ueditor_target(self, token, kwargs, *, allow_focus_only=False):
         from . import windows as native_input
         control = self._controls[token]
+        if self._exam_text_fields.get(token, {}).get('focus_only') and not allow_focus_only:
+            raise AccessibilityActionError('只聚焦令牌不能用于普通编辑器操作，先重新读取')
+        kwargs = dict(kwargs, allow_focus_only=allow_focus_only)
         self._text_stage = 'validate_runtime'
         runtime = tuple(control.GetRuntimeId())
         if (not runtime or not all(type(value) is int for value in runtime)
@@ -1619,17 +1661,27 @@ class BrowserAccessibility:
         self._record_text_diagnostic(token,'before')
         kwargs=dict(page_key=page_key,question_key=question_key,question_number=question_number,identity=identity)
         try:
-            self._exam_text_target(token,writable=True,**kwargs)
+            focus_only = token not in self._exam_text_fields and token in self._exam_text_focus_fields
+            if focus_only:
+                # 仅本次只聚焦检查临时绑定；默认读/写入口仍拒绝此能力。
+                self._exam_text_fields[token] = dict(self._exam_text_focus_fields[token])
+            self._exam_text_target(token,writable=True,allow_focus_only=focus_only,**kwargs)
             if self._exam_text_fields[token].get('mode') not in {'ueditor','ueditor_visual'}:
                 raise AccessibilityActionError('聚焦诊断仅支持已确认UEditor，未操作其他控件')
-            self._focus_ueditor_target(token,kwargs)
+            self._focus_ueditor_target(token,kwargs,allow_focus_only=focus_only)
             self.last_text_diagnostic['success'] = True
             self.last_action = 'UIA 编辑器聚焦诊断完成，未填写'
         except Exception as exc:
             self._finish_text_diagnostic_error(token,exc)
         finally:
             self._controls.clear()
+            self._ancestors.clear()
+            self._offscreen.clear()
+            self._document_tokens.clear()
             self._exam_text_fields.clear()
+            self._exam_text_focus_fields.clear()
+            self._snapshot_page_key = ''
+            self.last_tree = None
         return json.loads(json.dumps(self.last_text_diagnostic))
 
     def _replace_ueditor_text(self, token, text, kwargs, expected_value) -> None:
@@ -1658,6 +1710,7 @@ class BrowserAccessibility:
         except Exception as exc:
             self._controls.clear()
             self._exam_text_fields.clear()
+            self._exam_text_focus_fields.clear()
             if isinstance(exc, AccessibilityActionError):
                 raise
             raise AccessibilityActionError(f'文本框读取失效（{type(exc).__name__}），先重新读取') from exc
@@ -1737,6 +1790,7 @@ class BrowserAccessibility:
             if self.last_action_attempted:
                 self._controls.clear()
                 self._exam_text_fields.clear()
+                self._exam_text_focus_fields.clear()
 
     def reveal(self, token: str) -> bool:
         """只滚动目标的祖先，不触发按钮；随后必须重新读取树再决定操作。"""

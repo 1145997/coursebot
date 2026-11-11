@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
 import cv2
@@ -129,6 +129,9 @@ class ExamQuestion:
     text_fields: list[dict] = field(default_factory=list)
     text_identity: str = ''
     native_stem: str = ''
+    text_review_structure_complete: bool = False
+    text_review_question_bounds: tuple[int, int, int, int] | None = None
+    text_review_anchor_bounds: tuple[int, int, int, int] | None = None
 
     @property
     def key(self) -> str:
@@ -1128,6 +1131,32 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                     and 0 <= field['bounds'][0]-left < field['bounds'][2]-left <= view.width
                     and 0 <= field['bounds'][1]-top < field['bounds'][3]-top <= view.height
                     for field in q.text_fields))
+            # 批改卡是独立的已提交正文。编辑器仍在页面但当前值不可读时，
+            # 只登记批改归属结构，不把题目改成可输入/已作答状态。
+            q.text_review_structure_complete = False
+            q.text_review_question_bounds = None
+            q.text_review_anchor_bounds = None
+            box, review = group.get('bounds'), group.get('review_bounds')
+            if (view.exam.review and q.kind == '填空题' and q.text
+                    and group.get('fields_structure_complete') is True
+                    and re.fullmatch(r'[0-9a-fA-F]{64}', q.text_identity or '')
+                    and q.native_key and len(q.text_fields) == 1 and q.text_fields[0].get('index') == 1
+                    and box and stem and review
+                    and left <= box[0] < box[2] <= left+view.width
+                    and top <= box[1] < box[3] <= top+view.height
+                    and box[0] <= stem[0] < stem[2] <= box[2]
+                    and box[1] <= stem[1] < stem[3] <= review[1]
+                    and box[0] <= review[0] < review[2] <= box[2]
+                    and review[1] < review[3] < box[3]
+                    and all(field.get('bounds') and field.get('offscreen') is False
+                        and box[0] <= field['bounds'][0] < field['bounds'][2] <= box[2]
+                        and stem[3] <= field['bounds'][1] < field['bounds'][3] < review[1]
+                        for field in q.text_fields)):
+                q.text_review_structure_complete = True
+                q.text_review_question_bounds = tuple(int(value-(left if i in (0, 2) else top))
+                    for i, value in enumerate(box))
+                q.text_review_anchor_bounds = tuple(int(value-(left if i in (0, 2) else top))
+                    for i, value in enumerate(review))
             continue
         fallback = False
         stem, box = group.get('stem_bounds'), group.get('bounds')
@@ -1333,7 +1362,8 @@ def _find_confirm_submit(lines: list[OcrLine], width: int | None = None) -> tupl
     return submit, cancel, True
 
 
-def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int) -> tuple[str, str]:
+def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int,
+                          *, reject_conflicts: bool = False) -> tuple[str, str]:
     """只看答案卡右侧标记；红框批注、橙色部分得分不当作明确答错。"""
     h,w=image.shape[:2]
     x0=max(anchor.x1+10,int(body_right*.65)); x1=min(w,body_right)
@@ -1347,6 +1377,7 @@ def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int) -
         'correct':(hsv[:,:,0]>38)&(hsv[:,:,0]<95)&(hsv[:,:,1]>90)&(hsv[:,:,2]>110),
         'partial':(hsv[:,:,0]>=9)&(hsv[:,:,0]<38)&(hsv[:,:,1]>100)&(hsv[:,:,2]>130),
     }
+    found = set()
     for verdict in ('wrong','correct','partial'):
         mask=masks[verdict].astype(np.uint8)*255
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
@@ -1365,7 +1396,14 @@ def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int) -
                 d1,d2=np.abs(nx-ny)<.22,np.abs(nx+ny-1)<.22
                 if float((d1|d2).mean())<.72 or float(d1.mean())<.25 or float(d2.mean())<.25:
                     continue
-            return verdict,{'wrong':'red-x','correct':'green-mark','partial':'orange-mark'}[verdict]
+            if not reject_conflicts:
+                return verdict,{'wrong':'red-x','correct':'green-mark','partial':'orange-mark'}[verdict]
+            found.add(verdict)
+    if len(found) == 1:
+        verdict = next(iter(found))
+        return verdict,{'wrong':'red-x','correct':'green-mark','partial':'orange-mark'}[verdict]
+    if len(found) > 1:
+        return 'unknown', 'conflicting-marks'
     return 'unknown',''
 
 
@@ -1463,6 +1501,64 @@ def _text_review_value(anchor: OcrLine, lines: list[OcrLine], width: int) -> str
     return value.strip()
 
 
+def _single_blank_review_block(image: np.ndarray, lines: list[OcrLine], question: ExamQuestion,
+                               anchor: OcrLine, width: int) -> ExamFeedback | None:
+    """仅从本题原生边界内的“我的答案/第一空/正文”读取单空批改。"""
+    if (question.kind != '填空题' or not question.text_review_structure_complete
+            or not re.fullmatch(r'我的答案\s*[:：]\s*', normalize_text(anchor.text))):
+        return None
+    box, native_anchor = question.text_review_question_bounds, question.text_review_anchor_bounds
+    if (not box or not native_anchor or len(question.text_fields) != 1
+            or question.text_fields[0].get('index') != 1):
+        return None
+    tolerance = max(4, int(anchor.height*.35))
+    if (not (box[0] <= anchor.x0 < anchor.x1 <= box[2]
+            and box[1] <= anchor.y0 < anchor.y1 < box[3])
+            or abs(anchor.x0-native_anchor[0]) > tolerance
+            or not native_anchor[1]-tolerance <= anchor.cy <= native_anchor[3]+tolerance):
+        return None
+    text_right = min(box[2], int(width*.62))
+    region = [line for line in lines if line is not anchor
+        and anchor.y1 < line.y0 < box[3] and box[0] <= line.x0 < line.x1 < text_right]
+    blank_pattern = r'第\s*[0-9一二三四五六七八九十]+\s*空\s*[:：]'
+    labels = [line for line in region if re.match(blank_pattern, normalize_text(line.text))]
+    if len(labels) != 1:
+        return None
+    label = labels[0]
+    if (not re.fullmatch(r'第\s*(?:1|一)\s*空\s*[:：]', normalize_text(label.text))
+            or abs(label.x0-anchor.x0) > tolerance
+            or not 0 < label.y0-anchor.y1 <= max(60, anchor.height*3)
+            or label.y1 >= box[3]):
+        return None
+    values = [line for line in region if line is not label and label.y1 <= line.y0
+        and line.y0-label.y1 <= max(12, label.height*.7)
+        and abs(line.x0-label.x0) <= tolerance]
+    if len(values) != 1:
+        return None
+    value_line = values[0]
+    value = value_line.text.strip() if isinstance(value_line.text, str) else ''
+    if (not value or len(value) > 40 or value_line.y1 >= box[3]-2
+            or any(line is not label and line is not value_line for line in region)
+            or re.search(r'(?:正确答案|参考答案|答案解析|批改结果|得分|解析)\s*[:：]', value)
+            or re.search(r'我的答案|'+blank_pattern, value)):
+        return None
+    # 只接受短单行。续行像素、截断正文以及参考字段都不能拼成已提交答案。
+    below = image[value_line.y1+3:min(box[3]-2, value_line.y1+int(value_line.height*1.7)),
+                  anchor.x0:text_right]
+    if (below.size == 0 or np.count_nonzero(cv2.cvtColor(below, cv2.COLOR_BGR2GRAY) < 160) >= 12):
+        return None
+    body_right = min(box[2], int(width*.72))
+    overall, overall_evidence = _answer_feedback_mark(image, anchor, body_right, reject_conflicts=True)
+    individual, individual_evidence = _answer_feedback_mark(image, label, body_right, reject_conflicts=True)
+    if overall not in {'wrong', 'correct', 'partial'} or individual != overall:
+        return None
+    # 反馈副本只保留空号结构，不能把批改卡或旧编辑令牌用于后续输入。
+    graded = replace(question, complete=True, text_fields=[
+        dict(index=field['index'], label=field.get('label', '')) for field in question.text_fields])
+    return ExamFeedback(graded, [value], overall,
+        'single-blank-review-block:'+overall_evidence+'/'+individual_evidence)
+
+
 def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[ExamQuestion], width: int) -> list[ExamFeedback]:
     feedback=[]
     for anchor in lines:
@@ -1473,6 +1569,10 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
         if question is None:
             continue
         if question.kind in {'填空题', '简答题'}:
+            block = _single_blank_review_block(image, lines, question, anchor, width)
+            if block is not None:
+                feedback.append(block)
+                continue
             # 单空批改只读取本题明示的已提交正文，不把输入框当前值或参考答案当作批改。
             values = []
             if len(question.text_fields) == 1 and question.kind == '填空题':
