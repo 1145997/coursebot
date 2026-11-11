@@ -1235,7 +1235,71 @@ class BrowserAccessibility:
         except Exception:
             return False
 
-    def _ueditor_point_relation(self, point, control, expected_runtime: tuple, binding=None) -> str:
+    def _ueditor_container_matches(self, hit, control, expected_runtime: tuple, point, field) -> bool:
+        """只接受本题内真实祖先，矩形重合或外层课程容器不能借用编辑器。"""
+        if not field or str(hit.ControlTypeName) not in {'ListControl','GroupControl','PaneControl','CustomControl'}:
+            return False
+        hit_runtime = tuple(hit.GetRuntimeId())
+        hit_bounds = cached_bounds(hit.BoundingRectangle)
+        bounds = cached_bounds(control.BoundingRectangle)
+        if (not hit_runtime or any(type(n) is not int for n in hit_runtime)
+                or tuple(control.GetRuntimeId()) != expected_runtime or hit_bounds is None or bounds is None
+                or not (hit_bounds[0] <= bounds[0] < bounds[2] <= hit_bounds[2]
+                    and hit_bounds[1] <= bounds[1] < bounds[3] <= hit_bounds[3]
+                    and bounds[0] < point[0] < bounds[2] and bounds[1] < point[1] < bounds[3])
+                or int(hit.GetTopLevelControl().NativeWindowHandle) != self.window.hwnd):
+            return False
+        current, found, question = control.GetParentControl(), False, None
+        for _ in range(40):
+            if current is None:
+                return False
+            native_id = str(current.AutomationId or '')
+            if re.fullmatch(r'question\d+',native_id):
+                question = current
+                break
+            if (tuple(current.GetRuntimeId()) == hit_runtime
+                    and str(current.ControlTypeName) == str(hit.ControlTypeName)
+                    and cached_bounds(current.BoundingRectangle) == hit_bounds):
+                found = True
+            current = current.GetParentControl()
+        if (not found or question is None or str(question.AutomationId) != field['question_key']
+                or self._live_text_question_identity(question,field['page_key']) != field['identity']):
+            return False
+        editors, seen = [], set()
+        def visit(node, depth=0):
+            if depth > 25 or len(seen) >= 300:
+                raise AccessibilityActionError('编辑器命中容器子树未完整核验')
+            runtime = tuple(node.GetRuntimeId())
+            if not runtime or any(type(n) is not int for n in runtime) or runtime in seen:
+                raise AccessibilityActionError('编辑器命中容器身份不唯一')
+            seen.add(runtime)
+            native_id, kind = str(node.AutomationId or ''), str(node.ControlTypeName)
+            if re.fullmatch(r'question\d+',native_id):
+                raise AccessibilityActionError('编辑器命中容器跨越题目')
+            if kind == 'DocumentControl':
+                if not re.fullmatch(r'ueditor_\d+',native_id):
+                    raise AccessibilityActionError('编辑器命中容器含未确认文档')
+                editors.append((native_id,runtime,cached_bounds(node.BoundingRectangle)))
+                return  # 编辑器内部正文不作为第二个输入目标。
+            if kind == 'EditControl' or str(node.GetPropertyValue(30101) or '').lower() in {'textbox','textarea'}:
+                raise AccessibilityActionError('编辑器命中容器含其它输入框')
+            children = node.GetChildren()
+            if not isinstance(children,(tuple,list)):
+                raise AccessibilityActionError('编辑器命中容器子树未知')
+            for child in children:
+                visit(child,depth+1)
+        visit(hit)
+        return editors == [(str(control.AutomationId),expected_runtime,bounds)]
+
+    @staticmethod
+    def _text_hit_signature(hit):
+        runtime, bounds, kind = hit.get('runtime_id'), hit.get('bounds'), hit.get('kind')
+        if (not isinstance(runtime,list) or not runtime or any(type(n) is not int for n in runtime)
+                or _document_bounds(bounds) is None or not isinstance(kind,str)):
+            return None
+        return (tuple(runtime),tuple(bounds),kind)
+
+    def _ueditor_point_relation(self, point, control, expected_runtime: tuple, binding=None, field=None) -> str:
         """Hit ownership is evidence about the click, never keyboard focus by itself."""
         self._last_text_point_hit = {}
         try:
@@ -1243,13 +1307,15 @@ class BrowserAccessibility:
             self._last_text_point_hit = self._text_diagnostic_node(hit)
             hit_bounds = cached_bounds(hit.BoundingRectangle) if hit else None
             if (hit is None or str(hit.ControlTypeName) not in
-                    {'DocumentControl','EditControl','PaneControl','TextControl','GroupControl','CustomControl','ParagraphControl'}
+                    {'DocumentControl','EditControl','PaneControl','TextControl','GroupControl','CustomControl','ParagraphControl','ListControl'}
                     or hit.IsOffscreen is not False or hit.IsEnabled is not True
                     or hit_bounds is None or not (hit_bounds[0] <= point[0] < hit_bounds[2]
                         and hit_bounds[1] <= point[1] < hit_bounds[3])):
                 return 'unknown_or_foreign'
             if self._ueditor_owns_control(hit,control,expected_runtime):
                 return 'editor'
+            if self._ueditor_container_matches(hit,control,expected_runtime,point,field):
+                return 'editor_container'
             # Only the hit object itself can be this exact coarse root. Walking
             # an overlay's ancestors to the course root must never count.
             if (binding and str(hit.ControlTypeName) == 'DocumentControl'
@@ -1416,8 +1482,12 @@ class BrowserAccessibility:
             point = click_proof['point']
             relation = click_proof.get('before_relation')
             visual['hit_relation'] = relation
-            if (relation not in {'editor','course_root'} or click_proof.get('after_relation') != relation
-                    or self._ueditor_point_relation(point,control,expected_runtime,binding) != relation or not stable()):
+            def same_hit():
+                current = self._ueditor_point_relation(point,control,expected_runtime,binding,field)
+                return (current == relation and (relation != 'editor_container'
+                    or self._text_hit_signature(self._last_text_point_hit) == click_proof.get('before_hit_signature')))
+            if (relation not in {'editor','course_root','editor_container'} or click_proof.get('after_relation') != relation
+                    or not same_hit() or not stable()):
                 proof['reason'] = 'visual_click_target_changed'
                 return False
             rect = callback(bounds)
@@ -1430,7 +1500,7 @@ class BrowserAccessibility:
             if not click_proof.get('visual_established') and not near_click:
                 proof['reason'] = 'visual_caret_not_at_this_click'
                 return False
-            if (caret and stable() and self._ueditor_point_relation(point,control,expected_runtime,binding) == relation
+            if (caret and stable() and same_hit()
                     and stable()):
                 click_proof['visual_established'] = True
                 proof.update(accepted=True,source='visual_caret',reason='fresh_caret_after_same_editor_click')
@@ -1497,9 +1567,11 @@ class BrowserAccessibility:
             report = self.last_text_diagnostic['clicker']
             report.update(attempted=True,point=point)
             binding = self._exam_text_fields[token].get('course_focus_binding')
-            before_relation = self._ueditor_point_relation(point,control,runtime,binding)
+            field = self._exam_text_fields[token]
+            before_relation = self._ueditor_point_relation(point,control,runtime,binding,field)
             click_proof = dict(runtime=runtime,bounds=rect,point=point,clicked=False,
-                before=before_relation in {'editor','course_root'},after=False,before_relation=before_relation)
+                before=before_relation in {'editor','course_root','editor_container'},after=False,
+                before_relation=before_relation,before_hit_signature=self._text_hit_signature(self._last_text_point_hit))
             report['hit_before'] = click_proof['before']
             report['hit_before_relation'] = before_relation
             report['hit_before_node'] = self._last_text_point_hit
@@ -1523,8 +1595,11 @@ class BrowserAccessibility:
                 self._record_text_diagnostic(token,'after_focus_click')
             if returned is False:
                 raise AccessibilityActionError('编辑器聚焦点击未确认，未输入')
-            after_relation = self._ueditor_point_relation(point,control,runtime,binding)
-            click_proof.update(clicked=True,after=after_relation in {'editor','course_root'},after_relation=after_relation)
+            after_relation = self._ueditor_point_relation(point,control,runtime,binding,field)
+            same_container = (after_relation != 'editor_container' or
+                self._text_hit_signature(self._last_text_point_hit) == click_proof['before_hit_signature'])
+            click_proof.update(clicked=True,after=after_relation in {'editor','course_root','editor_container'}
+                and same_container,after_relation=after_relation)
             report['hit_after'] = click_proof['after']
             report['hit_after_relation'] = after_relation
             report['hit_after_node'] = self._last_text_point_hit

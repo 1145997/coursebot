@@ -895,6 +895,85 @@ class NativeCaretEditorFocusTests(unittest.TestCase):
                 typed.assert_called_once();self.assertTrue(reader.last_action_attempted)
                 self.assertEqual(reader._controls,{})
 
+    def container_caret_adapter(self, kind='ListControl'):
+        reader,_,target,focus,_,state,course,callback=self.visual_caret_adapter((434,1064,436,1090))
+        reader.window=WindowInfo(1,'test','browser',0,0,2560,1528)
+        course.BoundingRectangle=types.SimpleNamespace(left=113,top=159,right=2555,bottom=1523)
+        target.BoundingRectangle=types.SimpleNamespace(left=430,top=1060,right=1661,bottom=1146)
+        row=target.GetParentControl().GetParentControl().GetParentControl()
+        container=row.GetParentControl();container.ControlTypeName=kind
+        container.BoundingRectangle=types.SimpleNamespace(left=324,top=1041,right=1684,bottom=1162)
+        label=next(node for node in row.walk() if node.Name=='第1空：')
+        label.BoundingRectangle=types.SimpleNamespace(left=324,top=1060,right=420,bottom=1110)
+        question=container.GetParentControl()
+        question.BoundingRectangle=types.SimpleNamespace(left=100,top=80,right=1800,bottom=1200)
+        snapshot=reader.read();q=snapshot.quiz_question_controls[0]
+        kwargs=dict(page_key=snapshot.page_key,question_key=q['key'],question_number=q['number'],identity=q['identity'])
+        reader._auto.ControlFromPoint=Mock(return_value=container)
+        return reader,snapshot,target,kwargs,state,course,callback,container
+
+    def test_actual_answer_container_requires_real_ancestry_unique_editor_and_independent_blink(self):
+        for kind in ('ListControl','GroupControl','PaneControl','CustomControl'):
+            with self.subTest(kind=kind):
+                reader,snapshot,_,kwargs,state,_,callback,_=self.container_caret_adapter(kind)
+                def keyboard(text,hwnd,*,focus_check):
+                    self.assertTrue(focus_check());callback.return_value=(700,1064,702,1090)
+                    self.assertTrue(focus_check());state['value']=text;return True
+                with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.native_caret_snapshot',return_value=None),patch('coursebot.windows.raw_native_caret_snapshot',return_value=None),patch('coursebot.windows.Clicker') as clicker,patch('coursebot.windows.replace_focused_text',side_effect=keyboard) as typed:
+                    clicker.return_value.click.return_value=None
+                    self.assertEqual(reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'模型文字',expected_value='',**kwargs),'模型文字')
+                clicker.return_value.click.assert_called_once_with(446,1076);typed.assert_called_once()
+                self.assertEqual(reader.last_text_diagnostic['caret_proof']['visual']['hit_relation'],'editor_container')
+                self.assertGreaterEqual(callback.call_count,3)
+
+    def test_container_rectangle_alone_multieditor_crossquestion_or_unknown_blink_never_types(self):
+        attacks=('foreign','second_editor','other_input','question_root','partial_bounds','wrong_window','oversize_tree','no_blink','far_blink','overlay_sibling')
+        for attack in attacks:
+            with self.subTest(attack=attack):
+                reader,snapshot,target,kwargs,_,_,callback,container=self.container_caret_adapter()
+                if attack in ('foreign','overlay_sibling'):
+                    foreign=UEControl(N(kind='ListControl',bounds=(324,1041,1684,1162)))
+                    if attack=='overlay_sibling':foreign.parent=container.GetParentControl()
+                    reader._auto.ControlFromPoint.return_value=foreign
+                elif attack in ('second_editor','other_input'):
+                    child=UEControl(N(kind='DocumentControl' if attack=='second_editor' else 'EditControl',
+                        role='document' if attack=='second_editor' else 'textbox',automation_id='ueditor_99' if attack=='second_editor' else 'another-input',bounds=(430,1060,1661,1146)))
+                    child.parent=container;container.children.append(child)
+                elif attack=='question_root':
+                    container.GetParentControl().ControlTypeName='GroupControl'
+                    reader._auto.ControlFromPoint.return_value=container.GetParentControl()
+                elif attack=='partial_bounds':container.BoundingRectangle.right=1650
+                elif attack=='wrong_window':container.owner_hwnd=2
+                elif attack=='oversize_tree':
+                    for _ in range(301):
+                        child=UEControl(N(kind='TextControl'));child.parent=container;container.children.append(child)
+                elif attack=='no_blink':callback.return_value=None
+                else:callback.return_value=(700,1064,702,1090)
+                with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.native_caret_snapshot',return_value=None),patch('coursebot.windows.raw_native_caret_snapshot',return_value=None),patch('coursebot.windows.Clicker') as clicker,patch('coursebot.windows.replace_focused_text') as typed:
+                    clicker.return_value.click.return_value=None
+                    with self.assertRaises(AccessibilityActionError):
+                        reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'不应输入',expected_value='',**kwargs)
+                typed.assert_not_called();self.assertFalse(reader.last_action_attempted)
+
+    def test_container_identity_and_bounds_are_checked_after_click_and_every_keyboard_chunk(self):
+        for phase in ('after_click','chunk_bounds','chunk_runtime','chunk_second_editor'):
+            with self.subTest(phase=phase):
+                reader,snapshot,_,kwargs,_,_,_,container=self.container_caret_adapter()
+                def changed():
+                    if phase=='chunk_runtime':container.GetRuntimeId=Mock(return_value=[42,900001])
+                    elif phase=='chunk_second_editor':
+                        extra=UEControl(N(kind='DocumentControl',role='document',automation_id='ueditor_99',bounds=(430,1060,1661,1146)))
+                        extra.parent=container;container.children.append(extra)
+                    else:container.BoundingRectangle.right+=1
+                def keyboard(text,hwnd,*,focus_check):
+                    self.assertTrue(focus_check());changed();self.assertFalse(focus_check());return False
+                with patch('coursebot.windows.is_foreground',return_value=True),patch('coursebot.windows.native_caret_snapshot',return_value=None),patch('coursebot.windows.raw_native_caret_snapshot',return_value=None),patch('coursebot.windows.Clicker') as clicker,patch('coursebot.windows.replace_focused_text',side_effect=keyboard) as typed:
+                    clicker.return_value.click.side_effect=(lambda x,y:changed()) if phase=='after_click' else lambda x,y:None
+                    with self.assertRaises(AccessibilityActionError):
+                        reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],'模型文字',expected_value='',**kwargs)
+                if phase=='after_click':typed.assert_not_called();self.assertFalse(reader.last_action_attempted)
+                else:typed.assert_called_once();self.assertTrue(reader.last_action_attempted)
+
 
 class NativeTextFocusDiagnosticTests(unittest.TestCase):
     def test_probe_keeps_before_diagnostic_when_original_top_window_gate_fails(self):
