@@ -1235,19 +1235,48 @@ class BrowserAccessibility:
         except Exception:
             return False
 
-    def _ueditor_point_matches(self, point, control, expected_runtime: tuple) -> bool:
+    def _ueditor_point_relation(self, point, control, expected_runtime: tuple, binding=None) -> str:
+        """Hit ownership is evidence about the click, never keyboard focus by itself."""
+        self._last_text_point_hit = {}
         try:
             hit = self._auto.ControlFromPoint(*point)
+            self._last_text_point_hit = self._text_diagnostic_node(hit)
             hit_bounds = cached_bounds(hit.BoundingRectangle) if hit else None
             if (hit is None or str(hit.ControlTypeName) not in
-                    {'DocumentControl','EditControl','PaneControl','TextControl','GroupControl','CustomControl'}
+                    {'DocumentControl','EditControl','PaneControl','TextControl','GroupControl','CustomControl','ParagraphControl'}
                     or hit.IsOffscreen is not False or hit.IsEnabled is not True
                     or hit_bounds is None or not (hit_bounds[0] <= point[0] < hit_bounds[2]
                         and hit_bounds[1] <= point[1] < hit_bounds[3])):
-                return False
-            return self._ueditor_owns_control(hit,control,expected_runtime)
-        except Exception:
-            return False
+                return 'unknown_or_foreign'
+            if self._ueditor_owns_control(hit,control,expected_runtime):
+                return 'editor'
+            # Only the hit object itself can be this exact coarse root. Walking
+            # an overlay's ancestors to the course root must never count.
+            if (binding and str(hit.ControlTypeName) == 'DocumentControl'
+                    and str(hit.AutomationId) == 'RootWebArea'
+                    and tuple(hit.GetRuntimeId()) == binding['runtime']
+                    and hit_bounds == binding['bounds']
+                    and int(hit.GetTopLevelControl().NativeWindowHandle) == self.window.hwnd):
+                return 'course_root'
+            # Some providers prune iframe descendants only in ControlView.
+            current = hit
+            if self._native is not None:
+                for _ in range(32):
+                    if current is None:
+                        break
+                    if (str(current.ControlTypeName) == 'DocumentControl'
+                            and re.fullmatch(r'ueditor_\d+',str(current.AutomationId))):
+                        return 'editor' if (str(current.AutomationId) == str(control.AutomationId)
+                            and tuple(current.GetRuntimeId()) == expected_runtime) else 'unknown_or_foreign'
+                    element = self._native.RawViewWalker.GetParentElement(current.Element)
+                    current = self._auto.Control(element=element) if element else None
+            return 'unknown_or_foreign'
+        except Exception as exc:
+            self._last_text_point_hit['error_type'] = type(exc).__name__
+            return 'unknown_or_foreign'
+
+    def _ueditor_point_matches(self, point, control, expected_runtime: tuple) -> bool:
+        return self._ueditor_point_relation(point,control,expected_runtime) == 'editor'
 
     @staticmethod
     def _editor_caret_bounds(rect, bounds):
@@ -1385,14 +1414,25 @@ class BrowserAccessibility:
                 return False
             visual['click_proven'] = True
             point = click_proof['point']
-            if not self._ueditor_point_matches(point,control,expected_runtime) or not stable():
+            relation = click_proof.get('before_relation')
+            visual['hit_relation'] = relation
+            if (relation not in {'editor','course_root'} or click_proof.get('after_relation') != relation
+                    or self._ueditor_point_relation(point,control,expected_runtime,binding) != relation or not stable()):
                 proof['reason'] = 'visual_click_target_changed'
                 return False
             rect = callback(bounds)
             caret = self._editor_caret_bounds(rect,bounds)
             visual['rect'] = list(caret) if caret else None
-            if (caret and stable() and self._ueditor_point_matches(point,control,expected_runtime)
+            # The first fresh blink must be at this click's first-line insertion point.
+            # Later chunks can move it while typing, but must prove a fresh blink again.
+            near_click = bool(caret and caret[0]-20 <= point[0] <= caret[2]+20
+                and caret[1] <= point[1] <= caret[3])
+            if not click_proof.get('visual_established') and not near_click:
+                proof['reason'] = 'visual_caret_not_at_this_click'
+                return False
+            if (caret and stable() and self._ueditor_point_relation(point,control,expected_runtime,binding) == relation
                     and stable()):
+                click_proof['visual_established'] = True
                 proof.update(accepted=True,source='visual_caret',reason='fresh_caret_after_same_editor_click')
                 return True
             proof['reason'] = 'visual_caret_unknown_or_changed'
@@ -1456,9 +1496,13 @@ class BrowserAccessibility:
             self._text_stage = 'focus_click'
             report = self.last_text_diagnostic['clicker']
             report.update(attempted=True,point=point)
+            binding = self._exam_text_fields[token].get('course_focus_binding')
+            before_relation = self._ueditor_point_relation(point,control,runtime,binding)
             click_proof = dict(runtime=runtime,bounds=rect,point=point,clicked=False,
-                before=self._ueditor_point_matches(point,control,runtime),after=False)
+                before=before_relation in {'editor','course_root'},after=False,before_relation=before_relation)
             report['hit_before'] = click_proof['before']
+            report['hit_before_relation'] = before_relation
+            report['hit_before_node'] = self._last_text_point_hit
             try:
                 returned = clicker.click(*report['point'])
                 report.update(returned_normally=True,returned=returned if isinstance(returned,bool) else None,
@@ -1479,8 +1523,11 @@ class BrowserAccessibility:
                 self._record_text_diagnostic(token,'after_focus_click')
             if returned is False:
                 raise AccessibilityActionError('编辑器聚焦点击未确认，未输入')
-            click_proof.update(clicked=True,after=self._ueditor_point_matches(point,control,runtime))
+            after_relation = self._ueditor_point_relation(point,control,runtime,binding)
+            click_proof.update(clicked=True,after=after_relation in {'editor','course_root'},after_relation=after_relation)
             report['hit_after'] = click_proof['after']
+            report['hit_after_relation'] = after_relation
+            report['hit_after_node'] = self._last_text_point_hit
         confirmed = focus_check()
         self._text_stage = 'verify_focus'
         if not confirmed:

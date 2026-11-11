@@ -3320,6 +3320,7 @@ class AutomationWorker(threading.Thread):
             self._log(f'第 {q.number} 题文本答案已逐空核验，计入已答（{len(observed)} 空）')
             return changed or new
         except AccessibilityActionError as exc:
+            self._check_stop()
             self._save_text_diagnostic(getattr(self._browser_reader,'last_text_diagnostic',None),
                 page_key=kwargs.get('page_key','') if 'kwargs' in locals() else '',
                 question_key=q.native_key,number=q.number)

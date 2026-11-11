@@ -54,6 +54,17 @@ def setup(values=('',)):
 
 
 class ExamTextFlowTests(unittest.TestCase):
+    def test_cancel_swallowed_by_accessibility_still_stops_worker_without_recovery_or_submit(self):
+        w,r,q,p=setup()
+        def cancelled(*args,**kwargs):
+            w.stop_event.set()
+            raise AccessibilityActionError('caret proof unavailable')
+        r.set_exam_text=Mock(side_effect=cancelled)
+        with self.assertRaises(StopAutomation):
+            w._answer_exam_text(q,p)
+        self.assertEqual(p.answered,{})
+        w._submit_exam.assert_not_called()
+
     def test_five_question_sheet_fills_last_text_question_then_submits_once(self):
         w,r,q,p=setup()
         view=page([question(str(index),'A') for index in range(1,5)]+[q],total=5)

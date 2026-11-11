@@ -813,6 +813,52 @@ class NativeCaretEditorFocusTests(unittest.TestCase):
         self.assertEqual(reader.last_text_diagnostic['focus_proof_source'],'visual_caret')
         self.assertNotIn('模型文字',json.dumps(reader.last_text_diagnostic['caret_proof'],ensure_ascii=False))
 
+    def test_exact_coarse_root_needs_this_click_and_new_nearby_blink_then_tracks_input_caret(self):
+        reader,snapshot,_,_,kwargs,state,course,callback=self.visual_caret_adapter()
+        reader._auto.ControlFromPoint.return_value=course
+        def keyboard(text,hwnd,*,focus_check):
+            self.assertTrue(focus_check())
+            callback.return_value=(450,356,452,380)  # Own typing moves the insertion caret.
+            self.assertTrue(focus_check())
+            state['value']=text;return True
+        with patch('coursebot.windows.is_foreground',return_value=True), \
+                patch('coursebot.windows.native_caret_snapshot',return_value=None), \
+                patch('coursebot.windows.raw_native_caret_snapshot',return_value=None), \
+                patch('coursebot.windows.Clicker'), \
+                patch('coursebot.windows.replace_focused_text',side_effect=keyboard) as typed:
+            self.assertEqual(reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],
+                '模型文字',expected_value='',**kwargs),'模型文字')
+        typed.assert_called_once()
+        self.assertEqual(reader.last_text_diagnostic['caret_proof']['visual']['hit_relation'],'course_root')
+        self.assertGreaterEqual(callback.call_count,3)
+
+    def test_coarse_root_without_independent_blink_or_matching_root_cannot_type(self):
+        for attack in ('no_blink','distant_caret','foreign_root','root_viewport','overlay_under_root','hit_error'):
+            with self.subTest(attack=attack):
+                reader,snapshot,_,_,kwargs,_,course,callback=self.visual_caret_adapter()
+                reader._auto.ControlFromPoint.return_value=course
+                if attack=='no_blink':callback.return_value=None
+                elif attack=='distant_caret':callback.return_value=(600,356,602,380)
+                elif attack=='foreign_root':
+                    reader._auto.ControlFromPoint.return_value=UEControl(N(kind='DocumentControl',
+                        automation_id='RootWebArea',bounds=(0,0,1400,900)))
+                elif attack=='root_viewport':
+                    clone=UEControl(N(kind='DocumentControl',automation_id='RootWebArea',bounds=(0,0,1401,900)))
+                    clone.GetRuntimeId=course.GetRuntimeId
+                    reader._auto.ControlFromPoint.return_value=clone
+                elif attack=='overlay_under_root':
+                    overlay=UEControl(N(kind='ButtonControl',bounds=(300,340,1000,420)));overlay.parent=course
+                    reader._auto.ControlFromPoint.return_value=overlay
+                else:reader._auto.ControlFromPoint.side_effect=RuntimeError('unavailable')
+                with patch('coursebot.windows.is_foreground',return_value=True), \
+                        patch('coursebot.windows.native_caret_snapshot',return_value=None), \
+                        patch('coursebot.windows.raw_native_caret_snapshot',return_value=None), \
+                        patch('coursebot.windows.Clicker'),patch('coursebot.windows.replace_focused_text') as typed:
+                    with self.assertRaises(AccessibilityActionError):
+                        reader.set_exam_text(snapshot.quiz_question_controls[0]['fields'][0]['token'],
+                            '不应输入',expected_value='',**kwargs)
+                typed.assert_not_called()
+
     def test_visual_caret_does_not_authorize_root_neighbor_overlay_or_unknown_click(self):
         for attack in ('before_root','after_neighbor','overlay','unknown_caret','outside','false_click'):
             with self.subTest(attack=attack):
