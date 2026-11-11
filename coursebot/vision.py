@@ -1231,6 +1231,17 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                 label_bottom = (choices[row_index+1]['bounds'][1] if row_index+1 < len(choices)
                     else option_area[3] if option_area else group['review_bounds'][1]
                     if group.get('review_bounds') else box[3])-top
+                # Chrome 的相邻原生行框可能因取整重叠 1--2 个物理像素。
+                # 保留当前整行，而不是因此禁用短字补读；只修正邻行边界，
+                # 题干/末端裁剪、较大重叠或伸入相邻真控件仍不放宽。
+                if 0 < label_top-y0 <= 2 and row_index:
+                    previous_control = choices[row_index-1].get('control_bounds')
+                    if previous_control and previous_control[3]-top <= y0:
+                        label_top = y0
+                if 0 < y1-label_bottom <= 2 and row_index+1 < len(choices):
+                    next_control = choices[row_index+1].get('control_bounds')
+                    if next_control and next_control[1]-top >= y1:
+                        label_bottom = y1
                 if label_top <= y0 < y1 <= label_bottom:
                     verified = _native_option_line_text(image,
                         (int(c-left+3), int(label_top), int(x1), int(label_bottom)), cy, radius, line_reader)
