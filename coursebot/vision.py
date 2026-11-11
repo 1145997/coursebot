@@ -111,6 +111,7 @@ class QuizView:
     is_result: bool = False
     multiple_sets: bool = False
     signature: str = ""
+    result_verdict: str = ""
 
     def option_map(self) -> dict[str, QuizOption]:
         return {o.letter: o for o in self.options}
@@ -1836,6 +1837,26 @@ def _popup_marker(lines: list[OcrLine], width: int, submit: OcrLine | None) -> O
     return max(markers, key=lambda line: line.y0) if markers else None
 
 
+def _popup_terminal_failure(text: str) -> bool:
+    return compact_text(text) == '真遗憾再接再厉'
+
+
+def _popup_terminal_failure_lines(lines: list[OcrLine]) -> list[OcrLine]:
+    """仅拼接实际同基线的两个完整短语，不借用题干或远处正文。"""
+    result = [line for line in lines if _popup_terminal_failure(line.text)]
+    for first in lines:
+        if compact_text(first.text) != '真遗憾':
+            continue
+        following = [line for line in lines if compact_text(line.text) == '再接再厉'
+            and 0 <= line.x0-first.x1 <= max(8, min(first.height, line.height))
+            and abs(line.y1-first.y1) <= max(3, min(first.height, line.height)*.25)]
+        if len(following) == 1:
+            second = following[0]
+            result.append(OcrLine(first.text+second.text, min(first.score, second.score),
+                first.x0, min(first.y0, second.y0), second.x1, max(first.y1, second.y1)))
+    return result
+
+
 def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> OcrLine | None:
     """结果短按钮须邻近正文中的明确判对/错，不从讲义参考答案推断弹层。"""
     def in_body(line):
@@ -1844,11 +1865,14 @@ def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> O
     if any(in_body(line) and compact_text(line.text) in
             {'提交答案', '提交试卷', '确认提交', '保存并提交', '提交', '交卷'} for line in lines):
         return None
-    feedback = [line for line in lines if in_body(line) and len(compact_text(line.text)) <= 32
-        and re.fullmatch(r'(?:恭喜[你您]?[,，!！]?)?(?:回答正确|答案正确|答对了|回答错误|答案错误|答错了|不正确)[!！。.,，:：√✓×]*',
-                         compact_text(line.text))]
+    markers = [line for line in lines if in_body(line) and compact_text(line.text) in
+        {'单选题', '多选题', '判断题', '不定项选择题'}]
+    feedback = [line for line in lines+_popup_terminal_failure_lines(lines) if in_body(line) and len(compact_text(line.text)) <= 32
+        and (re.fullmatch(r'(?:恭喜[你您]?[,，!！]?)?(?:回答正确|答案正确|答对了|回答错误|答案错误|答错了|不正确)[!！。.,，:：√✓×]*',
+                         compact_text(line.text))
+            or (_popup_terminal_failure(line.text) and any(marker.y1 < line.y0 for marker in markers)))]
     buttons = [line for line in lines if in_body(line) and compact_text(line.text) in
-        {'下一题', '继续答题', '继续', '关闭', '完成', '确定'}]
+        {'下一题', '继续答题', '继续', '继续学习', '关闭', '完成', '确定'}]
     matched = []
     for button in buttons:
         for result in feedback:
@@ -1874,7 +1898,7 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
     feedback_lines = [
         l
         for l in lines
-        if any(
+        if _popup_terminal_failure(l.text) or any(
             k in compact_text(l.text)
             for k in (
                 "回答正确",
@@ -1892,11 +1916,19 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
         )
     ]
     feedback = " ".join(l.text for l in feedback_lines[:6])
+    terminal_failures = _popup_terminal_failure_lines(lines)
+    for line in terminal_failures:
+        if line not in feedback_lines:
+            feedback_lines.append(line)
+    feedback = " ".join(l.text for l in feedback_lines[:6])
 
     # 结果弹窗：提交后出现对错提示和“下一题/关闭”
     if feedback_lines and not submit:
         nb = find_popup_result_button(lines, width, height)
         if nb:
+            terminal_context = [line for line in lines if compact_text(line.text) in
+                {'单选题', '多选题', '判断题', '不定项选择题'}]
+            terminal_wrong = find_popup_result_button(terminal_context+terminal_failures+[nb], width, height) is nb
             return QuizView(
                 detected=True,
                 kind="结果",
@@ -1905,6 +1937,7 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
                 next_button=nb,
                 is_result=True,
                 signature=hashlib.md5(feedback.encode("utf-8", "ignore")).hexdigest()[:12],
+                result_verdict='wrong' if terminal_wrong else '',
             )
 
     marker = _popup_marker(lines, width, submit)

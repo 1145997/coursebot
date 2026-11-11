@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
+from coursebot.automation import NavigationFailed
 from coursebot.vision import (
     PageView, QuizView, detect_quiz, find_popup_result_button,
 )
@@ -99,7 +100,8 @@ class PopupResultScopeTests(unittest.TestCase):
         q = QuizView(detected=True, is_result=True, kind='结果', feedback='正确答案:', signature='old')
         view = PageView(WIDTH, HEIGHT, lines, quiz=q)
         w, frame = worker(view); w.view = view; w._click_line = Mock()
-        self.assertIsNone(w._popup_after_success(frame, 'old'))
+        with self.assertRaisesRegex(NavigationFailed, '继续操作尚未确认'):
+            w._popup_after_success(frame, 'old')
         w._click_line.assert_not_called()
 
     def test_worker_clicks_exact_local_result_button(self):
@@ -118,7 +120,8 @@ class PopupResultScopeTests(unittest.TestCase):
         view = PageView(WIDTH, HEIGHT, lines, quiz=q)
         w, frame = worker(view); w.view = view; w._click_line = Mock()
         w._click_quiz_continue(q)
-        self.assertIsNone(w._popup_after_success(frame, 'old'))
+        with self.assertRaisesRegex(NavigationFailed, '继续操作尚未确认'):
+            w._popup_after_success(frame, 'old')
         w._click_line.assert_not_called()
 
 

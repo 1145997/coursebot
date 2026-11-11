@@ -204,13 +204,15 @@ class PopupSelectionTests(unittest.TestCase):
         _, result, _ = self.w._submit_popup_answer(self.q)
         self.assertEqual(result, "closed")
 
-    def test_unknown_feedback_retries_the_same_choice_without_consuming_b(self):
+    def test_unknown_feedback_preserves_pending_without_resubmitting_or_consuming_b(self):
         self.w._set_popup_radio = Mock(return_value=(self.frame, True))
         self.w._submit_popup_answer = Mock(side_effect=[(self.frame, "unknown", self.q), (self.frame, "closed", None)])
         self.w._popup_after_success = Mock(return_value=None)
-        self.w._solve_popup_enumeration(self.q, self.frame)
-        self.assertEqual([call.args[1] for call in self.w._set_popup_radio.call_args_list], ["A", "A"])
-        self.assertEqual(self.w.quizzes_solved, 1)
+        with self.assertRaisesRegex(NavigationFailed, "保留 pending"):
+            self.w._solve_popup_enumeration(self.q, self.frame)
+        self.assertEqual([call.args[1] for call in self.w._set_popup_radio.call_args_list], ["A"])
+        self.w._submit_popup_answer.assert_called_once()
+        self.assertEqual(self.w.quizzes_solved, 0)
 
     def test_confirmed_wrong_a_then_closed_b_is_a_completed_question(self):
         self.w._set_popup_radio = Mock(return_value=(self.frame, True))
@@ -220,12 +222,13 @@ class PopupSelectionTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in self.w._set_popup_radio.call_args_list], ["A", "B"])
         self.assertEqual(self.w.quizzes_solved, 1)
 
-    def test_two_unknown_submissions_are_not_reported_as_two_wrong_choices(self):
+    def test_unknown_submission_is_not_repeated_or_reported_as_a_wrong_choice(self):
         self.w._set_popup_radio = Mock(return_value=(self.frame, True))
         self.w._submit_popup_answer = Mock(return_value=(self.frame, "unknown", self.q))
         with self.assertRaisesRegex(NavigationFailed, "反馈仍未确认"):
             self.w._solve_popup_enumeration(self.q, self.frame)
-        self.assertEqual([call.args[1] for call in self.w._set_popup_radio.call_args_list], ["A", "A"])
+        self.assertEqual([call.args[1] for call in self.w._set_popup_radio.call_args_list], ["A"])
+        self.w._submit_popup_answer.assert_called_once()
         self.assertEqual(self.w.quizzes_solved, 0)
 
 

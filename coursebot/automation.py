@@ -191,6 +191,7 @@ class AutomationWorker(threading.Thread):
         self.completion_handled = False
         self.navigating = False
         self.quiz_active = False
+        self._popup_pending_submission: dict | None = None
         self.exam_active = False
         self._exam_progress: ExamProgress | None = None
         self._confirmed_text_focus_attempted: set[str] = set()
@@ -4361,22 +4362,34 @@ class AutomationWorker(threading.Thread):
         return text, positive, negative
 
     def _popup_after_success(self, frame: Frame, old_signature: str) -> QuizView | None:
-        """答对后寻找下一道弹题；没有题就返回 None，让视频继续。"""
+        """结果继续优先于题干/选项变化；点击一次后只查新的关闭或可作答题面。"""
+        continued = False
         for _ in range(4):
             view = self._scan(frame)
             quiz = view.quiz
             if not quiz.detected:
+                self._popup_pending_submission = None
                 return None
-            if quiz.options and quiz.signature != old_signature:
-                return quiz
             button = find_popup_result_button(view.lines, view.width, view.height)
             if button:
-                self._click_line(button, f"弹题继续（{button.text}）")
-                self._sleep(1.2)
+                self._popup_pending_submission = None  # 当前明确批改已解除提交未知。
+                if not continued:
+                    self._click_line(button, f"弹题继续（{button.text}）")
+                    continued = True
+                    self._sleep(1.2)
+                else:
+                    self._sleep(.3)
                 frame = self._grab()
                 continue
-            return None
-        return None
+            # 批改页选项会裁切，OCR行序也可能变化；没有新的提交入口不能
+            # 由 signature 变化推断“下一题”，更不能把它当作弹题关闭。
+            if (not quiz.is_result and quiz.options and quiz.submit
+                    and (continued or quiz.signature != old_signature)):
+                return quiz
+            self._sleep(.3)
+            frame = self._grab()
+        self._save_debug(frame, self.view, "popup_result_unconfirmed")
+        raise NavigationFailed('弹题结果继续操作尚未确认，已保留页面；未重复点击、改选或提交')
 
     def _popup_radio_controls(self, frame: Frame, quiz: QuizView) -> dict:
         """先确认圆形控件，再读圆内颜色，避免蓝色讲义背景被当作选中。"""
@@ -4512,30 +4525,55 @@ class AutomationWorker(threading.Thread):
         return frame, confirmed
 
     def _submit_popup_answer(self, quiz: QuizView) -> tuple[Frame, str, QuizView | None]:
-        """提交后等待新反馈；按钮 OCR 丢失须再确认整张题面，不能直接算答对。"""
+        """只提交一次；明确结果先于题干变化，未知结果保持 pending。"""
+        if self._popup_pending_submission is not None:
+            raise NavigationFailed('上次弹题提交结果尚未确认，保留 pending；未重复提交')
+        self._popup_pending_submission = dict(signature=quiz.signature, status='pending')
+
+        def finish(frame, result, found=None):
+            if result != 'unknown':
+                self._popup_pending_submission = None
+            else:
+                self._popup_pending_submission['status'] = 'unknown'
+            return frame, result, found
+
+        def classify(found):
+            if not found.detected:
+                return 'closed'
+            if found.is_result:
+                return 'result'
+            if (found.submit and found.options
+                    and compact_text(found.question) != compact_text(quiz.question)):
+                return 'next'
+            return None
+
         self._click_line(quiz.submit, "提交弹题答案")
         self._sleep(.6)
         for attempt in range(7):
             frame = self._grab()
+            found = None
             if not self._popup_submit_present(frame, quiz):
                 found = self._scan(frame, track_time=False).quiz
-                if not found.detected:
-                    return frame, "closed", None
-                if found.options and compact_text(found.question) != compact_text(quiz.question):
-                    return frame, "next", found
+                result = classify(found)
+                if result is not None:
+                    return finish(frame, result, found if result in {'result', 'next'} else None)
             feedback, positive, negative = self._read_popup_feedback(frame, quiz)
             if positive:
-                return frame, "correct", None
-            # 切换选项后旧错误提示可能短暂保留，给提交反馈留出更新时间。
+                return finish(frame, 'correct')
+            # 旧错误提示可能短暂保留。新错误只有在仍可作答的同题面上才
+            # 允许枚举下一组；终态结果由上面的独立结果分支处理。
             if negative and attempt >= 3:
-                return frame, "wrong", None
+                found = found or self._scan(frame, track_time=False).quiz
+                result = classify(found)
+                if result is not None:
+                    return finish(frame, result, found if result in {'result', 'next'} else None)
+                if found.submit and found.options and not found.is_result:
+                    return finish(frame, 'wrong')
             self._sleep(.2)
         found = self._scan(frame, track_time=False).quiz
-        if not found.detected:
-            return frame, "closed", None
-        if found.options and compact_text(found.question) != compact_text(quiz.question):
-            return frame, "next", found
-        return frame, "unknown", found
+        result = classify(found)
+        return finish(frame, result or 'unknown',
+            found if result in {'result', 'next', None} else None)
 
     def _set_popup_combo(
         self, quiz: QuizView, combo: list[str], frame: Frame
@@ -4579,13 +4617,13 @@ class AutomationWorker(threading.Thread):
             self._check_stop()
             if current.is_result:
                 self._log(f"题目结果：{current.feedback}")
-                self._click_quiz_continue(current)
-                self._sleep(1.2)
-                frame = self._grab()
-                current = self._scan(frame).quiz
-                if not current.detected:
+                next_quiz = self._popup_after_success(frame, current.signature)
+                if next_quiz is None:
                     return
+                current = next_quiz
                 continue
+            if self._popup_pending_submission is not None:
+                raise NavigationFailed('上次弹题提交结果尚未确认，保留 pending；未改选或重复提交')
             if not current.options:
                 self._log("弹题没有识别到可点击选项，停止自动作答", "error")
                 self._stop_reason = "弹题选项识别失败，需人工处理"
@@ -4651,23 +4689,21 @@ class AutomationWorker(threading.Thread):
                 if not submit:
                     self._stop_reason = "弹题未找到提交按钮"
                     raise NavigationFailed(self._stop_reason)
-                for submission in range(2):
-                    frame, result, found = self._submit_popup_answer(current)
-                    if result != "unknown":
-                        break
-                    self._log(f"组合 {','.join(combo)} 反馈未确认，复核同一组合后重试，不计作错误", "warning")
-                    if submission == 0 and not (found and found.options and found.submit):
-                        break
-                    if submission == 0:
-                        current = found
-                        if current.kind in ("单选题", "判断题"):
-                            frame, state_ok = self._set_popup_radio(current, combo[0], frame)
-                        else:
-                            frame, state_ok = self._set_popup_combo(current, combo, frame)
-                        if not state_ok:
-                            raise NavigationFailed("重试前未确认选项状态，未继续提交")
+                frame, result, found = self._submit_popup_answer(current)
                 if result == "unknown":
-                    raise NavigationFailed(f"组合 {','.join(combo)} 已提交但反馈仍未确认；未认定该答案错误")
+                    if self._popup_pending_submission is None:
+                        self._popup_pending_submission = dict(signature=current.signature, status='unknown')
+                    self._popup_pending_submission['answer'] = list(combo)
+                    self._save_debug(frame, self.view, "popup_submission_pending")
+                    raise NavigationFailed(f"组合 {','.join(combo)} 已提交但反馈仍未确认；保留 pending，未重复提交或认定错误")
+                if result == 'result':
+                    verdict = getattr(found, 'result_verdict', '') if found else ''
+                    if verdict == 'wrong':
+                        self._log(f"组合 {','.join(combo)} 平台判为错误，结果页提供继续入口；未当作答对或下一道题", 'warning')
+                    else:
+                        self._log('平台已显示弹题结果，核验继续入口后处理后续播放')
+                    solved = True
+                    break
                 if result == "correct":
                     self._log(f"组合 {','.join(combo)} 回答正确", "success")
                     solved = True
@@ -4694,10 +4730,10 @@ class AutomationWorker(threading.Thread):
                 self._log(self._stop_reason, "error")
                 raise NavigationFailed(self._stop_reason)
 
-            self.quizzes_solved += 1
-            solved_questions += 1
             if next_quiz is None:
                 next_quiz = self._popup_after_success(frame, old_signature)
+            self.quizzes_solved += 1
+            solved_questions += 1
             if next_quiz is None:
                 self._log("弹题已全部完成", "success")
                 return
