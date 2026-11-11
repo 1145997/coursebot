@@ -3208,23 +3208,98 @@ class AutomationWorker(threading.Thread):
     def _fresh_exam_text(self, q, progress):
         if self._browser_reader is None:
             raise NavigationFailed('文本题缺少原生控件清单，未输入')
-        snapshot = self._browser_reader.read()
-        if (not isinstance(snapshot, CourseSnapshot) or not snapshot.complete
-                or snapshot.page_kind != 'quiz' or snapshot.page_key.split('@')[0] != progress.scope):
-            raise NavigationFailed('文本题当前章节或完整清单未确认，未输入')
-        matches = [group for group in snapshot.quiz_question_controls
-            if group.get('key') == q.native_key and group.get('number') == q.number
-            and group.get('kind') == q.kind and group.get('identity') == q.text_identity
-            and group.get('fields_complete')]
-        if len(matches) != 1 or len(matches[0]['fields']) != len(q.text_fields):
-            raise NavigationFailed('文本题题干或空位身份发生变化，未输入')
-        group = matches[0]
-        kwargs = dict(page_key=snapshot.page_key, question_key=q.native_key,
-            question_number=q.number, identity=q.text_identity)
-        values = []
-        for field in group['fields']:
-            values.append(self._browser_reader.read_exam_text(field['token'], **kwargs))
-        return group, kwargs, tuple(values)
+        safe_scope = progress.scope if re.fullmatch(r'[A-Za-z0-9_-]+:[A-Za-z0-9_-]+',str(progress.scope)) else 'unknown'
+        diagnostic = dict(schema=1, phase='fresh_text_read', scope=safe_scope,
+            question_key=q.native_key if re.fullmatch(r'question\d+',str(q.native_key)) else 'unknown',
+            number=q.number if re.fullmatch(r'\d{1,3}',str(q.number)) else 'unknown',
+            kind=q.kind if q.kind in {'填空题','简答题'} else 'unknown',
+            identity_hash=q.text_identity if re.fullmatch(r'[0-9a-f]{64}',str(q.text_identity)) else 'unknown',
+            field_count=len(q.text_fields), attempts=[])
+        page_key = ''
+        def save(status):
+            diagnostic['status'] = status
+            self._save_text_diagnostic(deepcopy(diagnostic),page_key=page_key,
+                question_key=diagnostic['question_key'],number=diagnostic['number'],name='text_fresh_read_diagnostic')
+        def known(value):
+            return value if type(value) is bool else None
+        last_error = None
+        for attempt in range(1,4):
+            self._check_stop()
+            self._require_input_foreground()
+            record = dict(attempt=attempt, groups=[], values_read=0)
+            diagnostic['attempts'].append(record)
+            try:
+                snapshot = self._browser_reader.read()
+            except AccessibilityActionError as exc:
+                self._check_stop()
+                last_error = exc
+                record.update(result='snapshot_read_exception',error_type=type(exc).__name__)
+            else:
+                valid = isinstance(snapshot,CourseSnapshot)
+                scope_matches = bool(valid and isinstance(snapshot.page_key,str)
+                    and snapshot.page_key.split('@')[0] == progress.scope)
+                page_key_valid = bool(valid and re.fullmatch(r'[A-Za-z0-9_-]+:[A-Za-z0-9_-]+(?:@\d+)?',str(snapshot.page_key)))
+                same_page = bool(valid and (not page_key or snapshot.page_key == page_key))
+                record.update(snapshot_valid=valid, snapshot_complete=known(snapshot.complete) if valid else None,
+                    page_kind_matches=bool(valid and snapshot.page_kind=='quiz'),
+                    scope_matches=scope_matches, page_key_valid=page_key_valid, same_page=same_page)
+                if (not valid or snapshot.complete is not True or snapshot.page_kind!='quiz'
+                        or not scope_matches or not page_key_valid or not same_page):
+                    record['result'] = 'snapshot_scope_or_completeness_unconfirmed'
+                    save('scope_or_snapshot_rejected')
+                    raise NavigationFailed('文本题当前章节或完整清单未确认，未输入')
+                page_key = snapshot.page_key
+                matches = []
+                for group in snapshot.quiz_question_controls:
+                    if not isinstance(group,dict):
+                        continue
+                    fields = group.get('fields')
+                    group_record = dict(key_matches=group.get('key')==q.native_key,
+                        number_matches=group.get('number')==q.number,kind_matches=group.get('kind')==q.kind,
+                        identity_matches=group.get('identity')==q.text_identity,
+                        fields_structure_complete=known(group.get('fields_structure_complete')),
+                        fields_complete=known(group.get('fields_complete')),
+                        field_count=len(fields) if isinstance(fields,(list,tuple)) else None,
+                        value_known=[known(field.get('value_known')) if isinstance(field,dict) else None
+                            for field in fields] if isinstance(fields,(list,tuple)) else [])
+                    record['groups'].append(group_record)
+                    if all(group_record[key] for key in ('key_matches','number_matches','kind_matches','identity_matches')):
+                        matches.append(group)
+                record['matched_count'] = len(matches)
+                group = matches[0] if len(matches)==1 else None
+                fields = group.get('fields') if group else None
+                if (group is None or group.get('fields_structure_complete') is not True
+                        or not isinstance(fields,(list,tuple)) or not fields or len(fields)!=len(q.text_fields)
+                        or any(not isinstance(field,dict) for field in fields)):
+                    record['result'] = 'question_structure_or_identity_changed'
+                    save('structure_rejected')
+                    raise NavigationFailed('文本题题干或空位结构身份发生变化，未输入')
+                kwargs = dict(page_key=snapshot.page_key,question_key=q.native_key,
+                    question_number=q.number,identity=q.text_identity)
+                if group.get('fields_complete') is not True or any(field.get('value_known') is not True for field in fields):
+                    record['result'] = 'current_values_unknown'
+                else:
+                    try:
+                        values = []
+                        for field in fields:
+                            value = self._browser_reader.read_exam_text(field['token'],**kwargs)
+                            if not isinstance(value,str):
+                                raise AccessibilityActionError('文本控件当前值读取未确认')
+                            values.append(value)
+                            record['values_read'] += 1
+                    except AccessibilityActionError as exc:
+                        self._check_stop()
+                        last_error = exc
+                        record.update(result='current_value_read_exception',error_type=type(exc).__name__)
+                    else:
+                        record['result'] = 'current_values_confirmed'
+                        if attempt > 1:
+                            save('recovered')
+                        return group,kwargs,tuple(values)
+            save('retrying' if attempt < 3 else 'values_unconfirmed')
+            if attempt < 3:
+                self._sleep(.15)
+        raise NavigationFailed('文本题当前值读取未确认，已只读重查3次，未输入或提交') from last_error
 
     def _answer_exam_text(self, q, progress) -> bool:
         identity = question_identity(q)
