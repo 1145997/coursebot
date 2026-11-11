@@ -84,6 +84,33 @@ def similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+def _editor_text_color_valid(crop: np.ndarray, signal: np.ndarray) -> bool:
+    """允许黑字的局部亚像素彩边，不把普通彩色字或图案当成灰色正文。"""
+    channels = crop.astype(np.int16)
+    colored = (channels.max(axis=2)-channels.min(axis=2) > 16) & signal
+    if not colored.any():
+        return True
+    # 黑字的 RGB 彩边必须紧靠各通道的实际暗笔画；不能借远端黑字担保。
+    local_min = cv2.erode(crop, np.ones((3, 5), np.uint8))
+    if np.any(colored & np.any(local_min >= 120, axis=2)):
+        return False
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(signal.astype(np.uint8), connectivity=8)
+    if count > 200:
+        return False
+    for label in np.unique(labels[colored]):
+        x, y, width, height, _ = (int(value) for value in stats[label])
+        component = labels[y:y+height, x:x+width] == label
+        region = channels[y:y+height, x:x+width]
+        fringe = colored[y:y+height, x:x+width] & component
+        warm = int(((region[:, :, 2]-region[:, :, 0] > 16) & fringe).sum())
+        cool = int(((region[:, :, 0]-region[:, :, 2] > 16) & fringe).sum())
+        paired = warm+cool
+        if (warm < 2 or cool < 2 or paired < int(fringe.sum())*.8
+                or min(warm, cool) < paired*.2):
+            return False
+    return True
+
+
 class TextOCR:
     """RapidOCR 封装：全文检测 + 单行快速识别。"""
 
@@ -303,10 +330,8 @@ class TextOCR:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
         signal = (crop.min(axis=2) if crop.ndim == 3 else gray) < 255
-        if crop.ndim == 3:
-            channels = crop.astype(np.int16)
-            if np.any((channels.max(axis=2)-channels.min(axis=2) > 16) & signal):
-                return None
+        if crop.ndim == 3 and not _editor_text_color_valid(crop, signal):
+            return None
         # 原生内容框可能恰好包含四个 5px 浅色圆角；只忽略镜像一致的
         # 浅色装饰，不能泛裁四边而隐藏触边文字或单侧遮挡。
         corners = [gray[:5, :5], gray[:5, -5:][:, ::-1],

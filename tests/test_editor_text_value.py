@@ -20,6 +20,16 @@ def rendered(text='SAFE  TEXT', *, color=(40, 40, 40), y=28):
     return image
 
 
+def subpixel_rendered():
+    image=blank()
+    # 明确构造 1px RGB 子像素偏移；不额外叠加宽范围灰度模糊光晕。
+    cv2.putText(image,'SAFE  TEXT',(10,28),cv2.FONT_HERSHEY_SIMPLEX,.6,(40,40,40),2,cv2.LINE_8)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    shifted_left = np.full_like(gray,255); shifted_left[:,:-1] = gray[:,1:]
+    shifted_right = np.full_like(gray,255); shifted_right[:,1:] = gray[:,:-1]
+    return np.stack((shifted_left,gray,shifted_right),axis=2)
+
+
 def response(text, confidence=.99):
     # 当前 RapidOCR 的额外 0 分母项；参数使用换算后的逐字均值。
     score = confidence*len(text)/(len(text)+1) if text else 0
@@ -84,6 +94,50 @@ class EditorTextValueTests(unittest.TestCase):
                 self.assertEqual(ocr.editor_value(original), value)
                 np.testing.assert_array_equal(original, untouched)
                 self.assertEqual(ocr._line.call_count, 2)
+
+    def test_local_balanced_subpixel_black_text_keeps_original_pixels_and_caret(self):
+        image=subpixel_rendered()
+        image[10:40,160:162] = 30
+        for candidate in (image,image[:,:,::-1].copy()):
+            with self.subTest(channel_order=candidate[20,12].tolist()):
+                ocr=reader(response('SAFE  TEXT'),response('SAFE  TEXT'))
+                original=candidate.copy()
+                self.assertEqual(ocr.editor_value(candidate),'SAFE  TEXT')
+                np.testing.assert_array_equal(candidate,original)
+                patch=ocr._line.call_args_list[0].args[0]
+                self.assertTrue(np.any(patch.max(axis=2)-patch.min(axis=2)>16))
+                # 实际竖线仍在完整推理图中；只改变颜色验证，不擦掉 caret 或改字。
+                mask=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)<100
+                _,_,stats,_=cv2.connectedComponentsWithStats(mask.astype(np.uint8),connectivity=8)
+                self.assertTrue(any(s[cv2.CC_STAT_WIDTH]<=3 and s[cv2.CC_STAT_HEIGHT]>=28 for s in stats[1:]))
+
+    def test_colored_fonts_cannot_borrow_opposite_fringe_from_another_component(self):
+        for color in ((0,0,90),(90,0,0),(0,90,0),(0,0,200)):
+            ocr=reader(response('SAFE  TEXT'),response('SAFE  TEXT'))
+            self.assertIsNone(ocr.editor_value(rendered(color=color)))
+            ocr._line.assert_not_called()
+        mixed=rendered('RED',color=(0,0,90))
+        cv2.putText(mixed,'BLUE',(100,28),cv2.FONT_HERSHEY_SIMPLEX,.6,(90,0,0),1,cv2.LINE_AA)
+        ocr=reader(response('RED BLUE'),response('RED BLUE'))
+        self.assertIsNone(ocr.editor_value(mixed));ocr._line.assert_not_called()
+
+    def test_wide_color_halos_and_remote_colored_specks_stay_unknown(self):
+        gray=cv2.cvtColor(rendered(),cv2.COLOR_BGR2GRAY)
+        shifted=np.full_like(gray,255);shifted[:,4:]=gray[:,:-4]
+        halo=np.stack((shifted,gray,gray),axis=2)
+        speck=subpixel_rendered();speck[60,300]=(0,0,180)
+        for image in (halo,speck):
+            ocr=reader(response('SAFE  TEXT'),response('SAFE  TEXT'))
+            self.assertIsNone(ocr.editor_value(image));ocr._line.assert_not_called()
+
+    def test_subpixel_path_keeps_strict_dual_read_whitespace_confidence_and_crop_guards(self):
+        for responses in [(response('SAFE TEXT'),response('SAFE  TEXT')),
+                          (response('SAFE  TEXT',.89),response('SAFE  TEXT')),
+                          ((None,None),)]:
+            self.assertIsNone(reader(*responses).editor_value(subpixel_rendered()))
+        clipped=subpixel_rendered();clipped[16:25,0:2]=30
+        ocr=reader(response('SAFE  TEXT'),response('SAFE  TEXT'))
+        self.assertIsNone(ocr.editor_value(clipped));ocr._line.assert_not_called()
 
     def test_high_confidence_single_and_two_character_values_use_decoder_calibration(self):
         for value, image in [('水', rendered('H')), ('根部', rendered('AB'))]:
