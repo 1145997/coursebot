@@ -48,15 +48,18 @@ class ExamRecoveryBoundTests(unittest.TestCase):
         self.assertEqual(p.recovery_attempts, 1)
         with self.assertRaises(NavigationFailed): w._handle_exam(view, frame, _progress=p)
 
-    def test_unknown_submission_keeps_waiting_for_result_without_scan_or_resubmit(self):
+    def test_unknown_submission_waits_boundedly_without_answer_scan_or_resubmit(self):
         view = page([], total=4)
         w, frame = worker(view); w.settings.exam_enumerate_wrong = True
         p = ExamProgress(total=4, initialized=True, submission_pending=True)
-        for _ in range(4):
+        for _ in range(2):
             with self.assertRaisesRegex(ExamRecoveryWait, '上次提交结果尚未确认'):
                 w._handle_exam(view, frame, _progress=p)
+        with self.assertRaisesRegex(NavigationFailed, '已保留 pending 并停止恢复'):
+            w._handle_exam(view, frame, _progress=p)
         self.assertTrue(p.submission_pending)
         self.assertEqual(p.recovery_attempts, 0)
+        self.assertEqual(p.pending_recovery_attempts, 3)
         w._scroll_exam_to_top.assert_not_called(); w._scroll_exam.assert_not_called()
         w._submit_exam.assert_not_called(); w.llm.solve.assert_not_called()
 

@@ -127,6 +127,9 @@ class ExamProgress:
     recovery_answered: set[str] = field(default_factory=set)
     recovery_feedback: set[tuple] = field(default_factory=set)
     recovery_attempts: int = 0
+    pending_recovery_attempts: int = 0
+    pending_recovery_phase: str = ''
+    pending_recovery_feedback: set[tuple] = field(default_factory=set)
 
     def missing(self) -> list[str]:
         last = self.total or max((int(n) for n in self.seen if n.isdigit()), default=0)
@@ -1156,12 +1159,16 @@ class AutomationWorker(threading.Thread):
 
     def _wait_exam_recovery(self, error: ExamRecoveryWait) -> None:
         message = str(error)
-        if message != getattr(self, '_last_exam_wait', None):
-            self._last_exam_wait = message
+        progress = getattr(self, '_exam_progress', None)
+        phase = ('confirmation-sent' if progress.confirmation_sent else 'submission-sent') if (
+            progress and progress.submission_pending) else 'answering'
+        scope = progress.scope if progress else self._course_controller.page_key.split('@')[0]
+        wait_key = (scope, phase, message)
+        if wait_key != getattr(self, '_last_exam_wait', None):
+            self._last_exam_wait = wait_key
             self._log(f'测验等待恢复：{message}；保留选择和批改，稍后重新核验', 'warning')
         self._stop_reason = '用户停止'
         self._status('waiting_exam', '测验等待恢复，保留当前进度；F8 可停止')
-        progress = getattr(self, '_exam_progress', None)
         if error.model_retry and progress and progress.model_resume_identity and progress.model_resume_context:
             # 只重试模型；没有输入、没有待确认提交。变化由下一张图与完整清单核验。
             self._sleep(min(15, 3 * 2 ** min(3, max(0, progress.model_wait_count - 1))))
@@ -3526,6 +3533,10 @@ class AutomationWorker(threading.Thread):
             if not self.verify_exam_only:
                 progress.memory.load(LOG_DIR / "exam_retry_history.json", progress.scope)
             progress.initialized = True
+        # 已打开的确认框属于正在进行的提交事务，包括新进程从该弹窗恢复。
+        # 后续只允许确认一次和读取结果，不能落回普通作答/正文提交路径。
+        if view.exam.confirm:
+            progress.submission_pending = True
         try:
             if progress.submission_pending:
                 # 上次提交结果未知时只能查结果，不能再进入改选或交卷流程。
@@ -3584,17 +3595,8 @@ class AutomationWorker(threading.Thread):
             self._save_debug(frame, view, "exam_start")
             self._exam_incomplete_rescan = False
             if view.exam.confirm:
-                view = self._confirm_exam(view)
-                if self._exam_incomplete_rescan:
-                    return self._restart_exam_after_incomplete(
-                        view, frame, _rescan_depth, progress
-                    )
-                if self._exam_needs_retry(view, progress):
-                    return self._retry_failed_exam(view, self._grab(), progress)
-                if self._exam_result_ready(view) and not progress.in_retry:
-                    self._log(f"章节测验已提交完成：{self._exam_score(view)}", "success")
-                    self._chapter_quiz_done = True
-                    return True
+                progress.submission_pending = True
+                raise ExamRoundRestart(view, frame, progress)
 
             # 回到测验顶部，拿到题量/标题，并确保从第 1 题开始顺序作答。
             # 不能只固定上滚 24 格：很长的测验可能滚不到顶，会漏掉上半部分题目。
@@ -3619,20 +3621,8 @@ class AutomationWorker(threading.Thread):
                 if self._exam_needs_retry(view, progress):
                     return self._retry_failed_exam(view, frame, progress)
                 if view.exam.confirm:
-                    view = self._confirm_exam(view)
-                    if self._exam_incomplete_rescan:
-                        return self._restart_exam_after_incomplete(
-                            view, frame, _rescan_depth, progress
-                        )
-                    if self._exam_needs_retry(view, progress):
-                        return self._retry_failed_exam(view, self._grab(), progress)
-                    if self._exam_result_ready(view) and not progress.in_retry:
-                        score = self._exam_score(view)
-                        self._log(f"章节测验提交成功{('：' + score) if score else ''}", "success")
-                        self._chapter_quiz_done = True
-                        self._status("exam", "章节测验已完成")
-                        return True
-                    continue
+                    progress.submission_pending = True
+                    raise ExamRoundRestart(view, frame, progress)
                 if self._exam_result_ready(view) and not progress.in_retry:
                     score = self._exam_score(view)
                     if not self._chapter_quiz_done:
@@ -4012,6 +4002,22 @@ class AutomationWorker(threading.Thread):
                             self._stop_reason = ('同一测验进度连续两次恢复失败，'
                                 f'已停止自动滚动并保留选择；原因：{exc}')
                             raise NavigationFailed(self._stop_reason) from exc
+                    else:
+                        phase = 'confirmation-sent' if progress.confirmation_sent else 'submission-sent'
+                        feedback_evidence = {(n, tuple(sorted(answer)), verdict)
+                            for n, (answer, verdict) in progress.review_feedback.items()}
+                        if (phase != progress.pending_recovery_phase
+                                or feedback_evidence - progress.pending_recovery_feedback):
+                            progress.pending_recovery_attempts = 0
+                        progress.pending_recovery_phase = phase
+                        progress.pending_recovery_feedback.update(feedback_evidence)
+                        progress.pending_recovery_attempts += 1
+                        self._log(f'提交状态恢复 {progress.pending_recovery_attempts}/3（{phase}）：{exc}', 'warning')
+                        if progress.pending_recovery_attempts >= 3:
+                            self._save_debug(frame, view, 'exam_pending_recovery_stalled')
+                            self._stop_reason = ('上次提交后连续3次仍未确认新状态，已保留 pending 并停止恢复；'
+                                f'原因：{exc}；未改选、重复提交或重复确认')
+                            raise NavigationFailed(self._stop_reason) from exc
                 raise ExamRecoveryWait(str(exc), model_retry=model_retry) from exc
             raise
         finally:
@@ -4118,6 +4124,12 @@ class AutomationWorker(threading.Thread):
         submit = view.exam.submit
         if not submit:
             return frame, view
+        if progress is not None:
+            if progress.submission_pending:
+                raise NavigationFailed('上次提交结果尚未确认，保留 pending；未重复提交正文')
+            progress.pending_recovery_attempts = 0
+            progress.pending_recovery_phase = ''
+            progress.pending_recovery_feedback.clear()
         origin = self._course_controller.page_key
         if not origin and self._browser_reader is not None:
             before = self._browser_reader.read()

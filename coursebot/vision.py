@@ -1841,6 +1841,12 @@ def _popup_terminal_failure(text: str) -> bool:
     return compact_text(text) == '真遗憾再接再厉'
 
 
+def _popup_terminal_success(text: str) -> bool:
+    text = re.sub(r'[\s,，!！。:：]', '', normalize_text(text))
+    return re.fullmatch(r'恭喜你答对了你的答题水准超过了(?:100|[1-9]?\d)%的同学',
+                        text) is not None
+
+
 def _popup_terminal_failure_lines(lines: list[OcrLine]) -> list[OcrLine]:
     """仅拼接实际同基线的两个完整短语，不借用题干或远处正文。"""
     result = [line for line in lines if _popup_terminal_failure(line.text)]
@@ -1870,17 +1876,23 @@ def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> O
     feedback = [line for line in lines+_popup_terminal_failure_lines(lines) if in_body(line) and len(compact_text(line.text)) <= 32
         and (re.fullmatch(r'(?:恭喜[你您]?[,，!！]?)?(?:回答正确|答案正确|答对了|回答错误|答案错误|答错了|不正确)[!！。.,，:：√✓×]*',
                          compact_text(line.text))
-            or (_popup_terminal_failure(line.text) and any(marker.y1 < line.y0 for marker in markers)))]
+            or ((_popup_terminal_failure(line.text) or _popup_terminal_success(line.text))
+                and any(marker.y1 < line.y0 for marker in markers)))]
     buttons = [line for line in lines if in_body(line) and compact_text(line.text) in
         {'下一题', '继续答题', '继续', '继续学习', '关闭', '完成', '确定'}]
     matched = []
     for button in buttons:
+        paired = []
         for result in feedback:
             gap = max(result.x0-button.x1, button.x0-result.x1, 0)
             if (result.cy-max(result.height, button.height)*.6 <= button.cy
                     and button.cy-result.cy <= height*.28 and gap <= width*.18):
-                matched.append(button)
-                break
+                paired.append(result)
+        if (paired and not (any(_popup_terminal_success(result.text) for result in paired)
+                and any(_popup_terminal_failure(result.text) or re.fullmatch(
+                    r'(?:回答错误|答案错误|答错了|不正确)[√✓×]*', compact_text(result.text))
+                    for result in paired))):
+            matched.append(button)
     return matched[0] if len(matched) == 1 else None
 
 
@@ -1929,6 +1941,8 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
             terminal_context = [line for line in lines if compact_text(line.text) in
                 {'单选题', '多选题', '判断题', '不定项选择题'}]
             terminal_wrong = find_popup_result_button(terminal_context+terminal_failures+[nb], width, height) is nb
+            terminal_successes = [line for line in lines if _popup_terminal_success(line.text)]
+            terminal_correct = find_popup_result_button(terminal_context+terminal_successes+[nb], width, height) is nb
             return QuizView(
                 detected=True,
                 kind="结果",
@@ -1937,7 +1951,7 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
                 next_button=nb,
                 is_result=True,
                 signature=hashlib.md5(feedback.encode("utf-8", "ignore")).hexdigest()[:12],
-                result_verdict='wrong' if terminal_wrong else '',
+                result_verdict='wrong' if terminal_wrong else 'correct' if terminal_correct else '',
             )
 
     marker = _popup_marker(lines, width, submit)
