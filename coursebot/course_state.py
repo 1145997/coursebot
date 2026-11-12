@@ -76,6 +76,9 @@ class CourseSnapshot:
     quiz_submit_enabled: bool | None = None
     quiz_question_controls: list[dict] = field(default_factory=list)
     documents: list[CourseDocument] = field(default_factory=list)
+    content_tab_token: str = ""
+    content_tab_selected: bool | None = None
+    content_tab_label: str = ""
 
     def navigation_block(self, quiz_done: bool = False) -> str:
         """只检查能否离开当前节；看到页尾按钮不等于任务已完成。"""

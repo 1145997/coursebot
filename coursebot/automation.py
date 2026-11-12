@@ -147,6 +147,15 @@ class DocumentProgress:
     end_reached: bool = False
 
 
+@dataclass
+class ContentTabProgress:
+    origin_key: str
+    started_at: float
+    attempts: int = 0
+    attempted: bool = False
+    ready: bool = False
+
+
 class AutomationWorker(threading.Thread):
     def __init__(
         self,
@@ -237,6 +246,7 @@ class AutomationWorker(threading.Thread):
         self._body_seen_at = 0.0
         self._body_changed_at = 0.0
         self._pending_writeback_at = None
+        self._content_tab_progress: dict[str, ContentTabProgress] = {}
         self._last_popup_probe_at = 0.0
         self._popup_unreadable_since = None
         self._focus_generation = 0
@@ -1317,7 +1327,7 @@ class AutomationWorker(threading.Thread):
             temporary.write_text(json.dumps(asdict(snapshot), ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(LOG_DIR / "live_inventory.json")
         signature = (snapshot.page_key, snapshot.page_kind, len(snapshot.videos),
-                     bool(snapshot.video_tab_token), bool(snapshot.quiz_tab_token))
+                     bool(snapshot.video_tab_token), bool(snapshot.quiz_tab_token), bool(snapshot.content_tab_token))
         if signature != self._body_signature:
             if self._body_signature is None or signature[0] != self._body_signature[0]:
                 self._body_seen_at = now
@@ -1347,6 +1357,11 @@ class AutomationWorker(threading.Thread):
             self._video_retry_count = 0
             self._last_video_retry = 0
         self._observe_validation_section(snapshot)
+        # 先登记本次观察的卡片身份；知识标签恢复可能提前返回，下一轮仍须
+        # 能区分同章 @1→@0 与真正换章，避免清掉刚确认的测验完成状态。
+        decision = self._course_controller.decide(snapshot, time.monotonic(), self.settings.auto_resume)
+        if self._recover_accessible_content(snapshot):
+            return True
         if (snapshot.documents and not snapshot.popup_quiz
                 and all(video.finished for video in snapshot.videos)):
             return self._handle_accessible_document(snapshot)
@@ -1363,7 +1378,6 @@ class AutomationWorker(threading.Thread):
                 self._status('waiting_exam', '上次提交结果尚未确认，保留页面等待新结果')
                 self._sleep(0.5)
             return True
-        decision = self._course_controller.decide(snapshot, time.monotonic(), self.settings.auto_resume)
         inventory = f"{snapshot.page_key} {snapshot.inventory_text()}"
         if snapshot.videos and inventory != self._last_inventory_text:
             self._last_inventory_text = inventory
@@ -1493,6 +1507,76 @@ class AutomationWorker(threading.Thread):
         self._last_accessible_action_attempted = True
         self._action_failures.pop(identity, None)
         self._log(f"控件操作：{self._browser_reader.last_action}")
+        return True
+
+    def _recover_accessible_content(self, snapshot: CourseSnapshot) -> bool:
+        """只进入真实学习知识标签后重盘；测验通过不代表其它同节任务完成。"""
+        scope = snapshot.page_key.split('@')[0]
+        pending_exam = self._exam_progress
+        if (not snapshot.complete or not scope or snapshot.popup_quiz
+                or (pending_exam and pending_exam.submission_pending
+                    and (not pending_exam.scope or pending_exam.scope == scope))):
+            return False
+        now = time.monotonic()
+        state = self._content_tab_progress.get(scope)
+        chapter = scope.split(':')[-1]
+        current_pending = any(row.key == f'cur{chapter}' for row in snapshot.pending)
+        quiz_done = self._chapter_quiz_done or snapshot.quiz_completed is True
+        if snapshot.videos or snapshot.documents or snapshot.page_kind in {'intro', 'empty', 'other'}:
+            if state is not None:
+                state.ready = True
+            return False
+        if state is not None and state.ready:
+            if not (snapshot.page_kind == 'quiz' and quiz_done and current_pending
+                    and snapshot.content_tab_token):
+                return False
+            if state.attempts >= 2:
+                self._save_debug(self._grab(), None, 'content_tab_unconfirmed')
+                raise NavigationFailed('学习知识已重盘但本节仍有待办，已停止重复切换；未重答测验或离开当前章节')
+            state.ready = state.attempted = False
+        if state is not None and state.attempted:
+            # Chrome 有时两个标签 selected 都为 False，不能据此反复点击。
+            # 也不能在切到 @0 的加载空档又跳回测验。
+            if now - state.started_at > 30:
+                self._save_debug(self._grab(), None, 'content_tab_unconfirmed')
+                raise NavigationFailed('已请求学习知识标签，但正文类型或任务仍未确认；未重答测验或切换章节')
+            self._status('scanning', '等待学习知识正文加载，重新盘点同节任务；不重答测验')
+            return True
+        eligible = (snapshot.page_kind == 'unknown' or
+                    (snapshot.page_kind == 'quiz' and quiz_done and current_pending))
+        if not eligible or not snapshot.content_tab_token:
+            return False
+        if self.settings.dry_run:
+            self._stop_reason = '试运行不切换学习知识标签；未作答、提交或切节'
+            raise StopAutomation()
+        # 重新读取同一课程卡片的真实入口，撤销旧清单的 token。
+        fresh = self._browser_reader.read()
+        if (not fresh.complete or fresh.page_key != snapshot.page_key
+                or fresh.popup_quiz or not fresh.content_tab_token):
+            self._status('scanning', '知识入口或章节已变化，撤销旧动作后重新盘点')
+            return True
+        if fresh.page_kind == 'quiz' and fresh.quiz_completed is True:
+            self._chapter_quiz_done = True
+        fresh_pending = any(row.key == f'cur{chapter}' for row in fresh.pending)
+        if (fresh.videos or fresh.documents or fresh.page_kind not in {'quiz', 'unknown'}
+                or (fresh.page_kind == 'quiz' and not (
+                    (self._chapter_quiz_done or fresh.quiz_completed is True) and fresh_pending))):
+            return True
+        state = self._content_tab_progress.setdefault(scope, ContentTabProgress(fresh.page_key, now))
+        if state.attempts >= 2:
+            self._save_debug(self._grab(), None, 'content_tab_unconfirmed')
+            raise NavigationFailed('学习知识入口连续未确认可操作，已停止重复定位；未切换其它章节')
+        state.attempts += 1
+        state.origin_key = fresh.page_key
+        success = False
+        try:
+            success = self._activate_accessible(fresh.content_tab_token, '当前章节学习知识')
+        finally:
+            state.attempted = success or self._last_accessible_action_attempted
+            if state.attempted:
+                state.started_at = time.monotonic()
+                self._pending_writeback_at = None
+                self._log('已请求进入本节学习知识，重新核验真实正文；保留已通过测验，不跳过本节待办')
         return True
 
     def _handle_accessible_nonvideo(self, snapshot: CourseSnapshot) -> bool:
@@ -1712,6 +1796,8 @@ class AutomationWorker(threading.Thread):
             raise StopAutomation()
         chapter_id = snapshot.page_key.split(":")[-1].split("@")[0]
         if any(row.key == f'cur{chapter_id}' for row in snapshot.pending):
+            if self._recover_accessible_content(snapshot):
+                return True
             now = time.monotonic()
             if self._pending_writeback_at is None:
                 self._pending_writeback_at = now

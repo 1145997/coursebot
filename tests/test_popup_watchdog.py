@@ -42,7 +42,7 @@ class PopupWatchdogTests(unittest.TestCase):
         w._ensure_foreground = Mock(return_value=True)
         w._status = Mock()
         w._sleep = Mock()
-        w._body_signature = ("course:chapter", "video", 1, False, False)
+        w._body_signature = ("course:chapter", "video", 1, False, False, False)
         self.snapshot = CourseSnapshot("course:chapter",
             [CourseVideo("video1", 1, False, 1299, 1606, False, "pause")], page_kind="video")
 

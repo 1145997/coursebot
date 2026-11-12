@@ -489,6 +489,28 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                 number = next((name for name in names if re.fullmatch(r"\d+(?:\.\d+)+", name)), "")
                 title = f"{number} {title_node.label}".strip()
                 snapshot.pending.append(PendingChapter(node.automation_id, title, title_node.token))
+    # 学习知识是独立内容入口，只登记当前正文唯一真实 dct 标签；
+    # offscreen 只是当前滚动位置，selected=False 也仅保留原生报告。
+    mains = [node for node in ordered if node.automation_id == 'mainid']
+    body_bars = [node for node in mains[0].walk() if node.automation_id == 'prev_tab'] if len(mains) == 1 else []
+    body_tabs = [node for bar in body_bars for node in bar.walk()
+                 if re.fullmatch(r'dct\d+', node.automation_id)]
+    knowledge_tabs = [node for node in body_tabs if re.fullmatch(r'\d*\s*学习知识', node.label.strip())]
+    snapshot.diagnostics['task_tabs'] = [dict(label=node.label, id=node.automation_id,
+        role=node.role, token=node.token, selected=node.selected, bounds=node.bounds,
+        offscreen=node.offscreen, enabled=node.enabled) for node in body_tabs]
+    if (snapshot.complete and len(body_bars) == 1 and body_bars[0].token
+            and body_bars[0].enabled is True and len(knowledge_tabs) == 1
+            and len({node.automation_id for node in body_tabs}) == len(body_tabs)
+            and all(node.token for node in body_tabs)
+            and len({node.token for node in body_tabs}) == len(body_tabs)):
+        content_tab = knowledge_tabs[0]
+        if (content_tab.enabled is True and _document_bounds(content_tab.bounds) is not None
+                and (content_tab.role in {'tab', 'option', 'listitem'}
+                     or content_tab.kind in {'TabItemControl', 'ListItemControl'})):
+            snapshot.content_tab_token = content_tab.token
+            snapshot.content_tab_selected = content_tab.selected if type(content_tab.selected) is bool else None
+            snapshot.content_tab_label = content_tab.label.strip()
     tab_bar = next((node for node in ordered if node.automation_id == "prev_tab"), None)
     tab_nodes = [node for node in ordered if node.role in {"option", "tab"}]
     if tab_bar:
@@ -533,7 +555,7 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
           or (any(label in text for label in ("章节测验","学习测验")) and any(cue in text for cue in ("得分", "成绩", "已提交")))):
         snapshot.page_kind = "quiz"
     elif (snapshot.complete and main is not root and snapshot.next_token and snapshot.next_enabled is not False
-          and not markers and not snapshot.video_tab_token and not snapshot.quiz_tab_token
+          and not markers and not snapshot.video_tab_token and not snapshot.quiz_tab_token and not knowledge_tabs
           and snapshot.diagnostics.get('page_title')):
         # 图片导览不会暴露“本章学习目标”等正文。只认可正文 pageDiv 内
         # 已显示的大图，并保留同章节任务、页尾和完整性门槛；目录图标不参与。
@@ -780,9 +802,11 @@ class BrowserAccessibility:
         self._register_exam_text_fields(result)
         tab_candidates = []
         def inspect_tabs(node, parents=()):
-            if re.fullmatch(r"\d*\s*(?:视频|学习视频|章节测验|学习测验)", node.label):
+            if re.fullmatch(r"\d*\s*(?:视频|学习视频|章节测验|学习测验|学习知识)", node.label):
                 tab_candidates.append({"label": node.label, "id": node.automation_id, "role": node.role,
-                                       "parents": list(parents[-5:])})
+                                       "token": node.token, "selected": node.selected,
+                                       "bounds": node.bounds, "offscreen": node.offscreen,
+                                       "enabled": node.enabled, "parents": list(parents[-5:])})
             label = node.label.split("?")[0][:60]
             for child in node.children:
                 inspect_tabs(child, parents + (f"{node.automation_id}|{node.role}|{label}",))
