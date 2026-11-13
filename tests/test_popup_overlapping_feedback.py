@@ -80,6 +80,49 @@ class PopupOverlappingFeedbackTests(unittest.TestCase):
         self.assertIs(find_popup_result_button(lines, WIDTH, HEIGHT), lines[-1])
         self.assertEqual(detect_quiz(lines, WIDTH, HEIGHT).result_verdict, 'wrong')
 
+    def test_new_actual_overlap_without_a_repeated_character_keeps_both_complete_phrases(self):
+        # 20261113_185446: 检测框重叠10px，文字本身没有重复“再”。
+        lines = actual_layout()
+        lines[-3] = line('真遗憾,', 1286, 1260, 117, 30)
+        merged = _popup_terminal_failure_lines(lines)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].text, '真遗憾,再接再厉!')
+        self.assertEqual((merged[0].x0, merged[0].x1), (1286, 1514))
+        result = detect_quiz(lines, WIDTH, HEIGHT)
+        self.assertTrue(result.is_result)
+        self.assertEqual(result.result_verdict, 'wrong')
+        self.assertEqual(result.options, [])
+        self.assertIs(result.next_button, lines[-1])
+
+    def test_complete_phrase_pair_accepts_only_bounded_overlap_or_original_small_gap(self):
+        for gap in (-20, -10, -1, 0, 10, 27):
+            with self.subTest(gap=gap):
+                lines = actual_layout()
+                lines[-3] = line('真遗憾,', 1286, 1260, 117, 30)
+                lines[-2] = line('再接再厉!', 1403+gap, 1263, 121, 27)
+                self.assertEqual(len(_popup_terminal_failure_lines(lines)), 1)
+        for gap in (-21, -30, 28, 60):
+            with self.subTest(rejected_gap=gap):
+                lines = actual_layout()
+                lines[-3] = line('真遗憾,', 1286, 1260, 117, 30)
+                lines[-2] = line('再接再厉!', 1403+gap, 1263, 121, 27)
+                self.assertEqual(_popup_terminal_failure_lines(lines), [])
+                self.assertFalse(detect_quiz(lines, WIDTH, HEIGHT).is_result)
+
+    def test_nonduplicate_overlap_still_rejects_baseline_direction_and_phrase_changes(self):
+        for change in ('baseline', 'reverse_start', 'reverse_end', 'prefix', 'suffix', 'ambiguous'):
+            with self.subTest(change=change):
+                lines = actual_layout()
+                lines[-3] = line('真遗憾,', 1286, 1260, 117, 30)
+                if change == 'baseline': lines[-2].y0 += 15; lines[-2].y1 += 15
+                elif change == 'reverse_start': lines[-2].x0 = 1280
+                elif change == 'reverse_end': lines[-2].x1 = 1400
+                elif change == 'prefix': lines[-3].text = '遗憾'
+                elif change == 'suffix': lines[-2].text = '再接再励!'
+                else: lines.append(line('再接再厉!', 1393, 1263, 121, 27))
+                self.assertEqual(_popup_terminal_failure_lines(lines), [])
+                self.assertIsNone(find_popup_result_button(lines, WIDTH, HEIGHT))
+
 
 if __name__ == '__main__':
     unittest.main()

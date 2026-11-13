@@ -1848,14 +1848,16 @@ def _popup_terminal_success(text: str) -> bool:
 
 
 def _popup_terminal_failure_lines(lines: list[OcrLine]) -> list[OcrLine]:
-    """仅拼接实际同基线的两个完整短语，不借用题干或远处正文。"""
+    """固定短语同基线补接；允许检测框边缘小幅重叠，不借用远处正文。"""
     result = [line for line in lines if _popup_terminal_failure(line.text)]
     for first in lines:
         prefix = compact_text(first.text)
         if prefix not in {'真遗憾', '真遗憾再'}:
             continue
         following = [line for line in lines if compact_text(line.text) == '再接再厉'
-            and ((prefix == '真遗憾' and 0 <= line.x0-first.x1 <= max(8, min(first.height, line.height)))
+            and first.x0 < line.x0 and first.x1 < line.x1
+            and ((prefix == '真遗憾' and -min(first.height, line.height)*.75
+                    <= line.x0-first.x1 <= max(8, min(first.height, line.height)))
                 or (prefix == '真遗憾再' and first.x0 < line.x0 < first.x1 < line.x1
                     and 0 < first.x1-line.x0 <= min(first.height, line.height)*.75))
             and abs(line.y1-first.y1) <= max(3, min(first.height, line.height)*.25)]
