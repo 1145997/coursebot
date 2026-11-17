@@ -50,6 +50,12 @@ def question_identity(question) -> str:
         return ''
     native_key = getattr(question, 'native_key', '')
     identity = ['native', native_key] if native_key else text_identity(question.text)
+    if getattr(question, 'parent_number', '') or getattr(question, 'child_number', ''):
+        case_identity = getattr(question, 'case_identity', '')
+        if (not native_key or not isinstance(case_identity, str) or not re.fullmatch(r'[0-9a-f]{64}', case_identity)
+                or question.number != f'{question.parent_number}.{question.child_number}'):
+            return ''
+        identity = ['case', case_identity, native_key, question.number, text_identity(question.text)]
     raw=json.dumps([question.kind,identity,sorted(texts)],ensure_ascii=False)
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
@@ -217,7 +223,12 @@ class ExamRetryMemory:
         """单选排除错项、多选跳过失败整组；各题同轮推进，正确题固定。"""
         answers = {}
         targets = {}
-        for item in sorted(feedback, key=lambda f: int(f.question.number)):
+        def order(item):
+            number = item.question.number
+            if not isinstance(number, str) or not re.fullmatch(r'[1-9]\d*(?:\.[1-9]\d*)?', number):
+                raise ValueError('批改题号或案例子题路径无效，等待重新盘点')
+            return tuple(map(int, number.split('.')))
+        for item in sorted(feedback, key=order):
             q = item.question
             key = question_identity(q)
             if q.kind in TEXT_KINDS:

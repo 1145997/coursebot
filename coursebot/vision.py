@@ -133,6 +133,11 @@ class ExamQuestion:
     text_review_structure_complete: bool = False
     text_review_question_bounds: tuple[int, int, int, int] | None = None
     text_review_anchor_bounds: tuple[int, int, int, int] | None = None
+    case_identity: str = ''
+    parent_number: str = ''
+    child_number: str = ''
+    case_question_bounds: tuple[int, int, int, int] | None = None
+    case_review_bounds: tuple[int, int, int, int] | None = None
 
     @property
     def key(self) -> str:
@@ -173,6 +178,10 @@ class ExamPage:
     retry_confirm: OcrLine | None = None
     retry_button: OcrLine | None = None
     feedback: list[ExamFeedback] = field(default_factory=list)
+    compound: bool = False
+    expected_question_keys: tuple[str, ...] = ()
+    structure_complete: bool = False
+    parent_total: int | None = None
 
     @property
     def answered_count(self) -> int:
@@ -1082,6 +1091,96 @@ def _visual_text_lines(lines: list[OcrLine]) -> list[OcrLine]:
     return [word for row in rows for word in sorted(row, key=lambda part: (part.x0, part.y0, part.x1))]
 
 
+def _case_bounds(value) -> tuple[float, float, float, float] | None:
+    if (not isinstance(value, (tuple, list)) or len(value) != 4
+            or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not np.isfinite(n) for n in value)
+            or value[0] >= value[2] or value[1] >= value[3]):
+        return None
+    return tuple(value)
+
+
+def _inside_case_bounds(inner, outer) -> bool:
+    return bool(inner and outer and outer[0] <= inner[0] < inner[2] <= outer[2]
+        and outer[1] <= inner[1] < inner[3] <= outer[3])
+
+
+def _native_case_identity(group: dict) -> str:
+    """父原生文字仅隔离身份；不是可供答题的题干或父材料。"""
+    parent, child = group.get('parent_number'), group.get('child_number')
+    key, context = group.get('key'), group.get('parent_context')
+    if (group.get('case_structure_complete') is not True
+            or not isinstance(parent, str) or not re.fullmatch(r'[1-9]\d{0,2}', parent)
+            or not isinstance(child, str) or not re.fullmatch(r'[1-9]\d{0,2}', child)
+            or group.get('number') != f'{parent}.{child}'
+            or not isinstance(key, str) or not re.fullmatch(r'question\d+/sub/'+child, key)
+            or (group.get('parent_key') is not None and group['parent_key'] != key.split('/sub/')[0])
+            or (group.get('question_path') is not None and group['question_path'] != [parent, child])
+            or not isinstance(context, str) or not normalize_text(context)):
+        return ''
+    return hashlib.sha256('\0'.join((key, parent, child, normalize_text(context))).encode('utf-8')).hexdigest()
+
+
+def _native_case_question(group: dict, view: PageView, left: int, top: int) -> ExamQuestion | None:
+    """只在完整父子拓扑提供的本叶边界内，恢复实际可见的子题 OCR。"""
+    identity = _native_case_identity(group)
+    box, stem, header, options = (_case_bounds(group.get(key))
+        for key in ('bounds', 'stem_bounds', 'type_bounds', 'option_bounds'))
+    if (not identity or group.get('kind') not in {'单选题', '多选题', '判断题'}
+            or not all(_inside_case_bounds(part, box) for part in (stem, header, options))
+            or not _inside_case_bounds(header, stem) or stem[3]-options[1] > 2):
+        return None
+    choices = group.get('choices', [])
+    if (not isinstance(choices, list) or not 2 <= len(choices) <= 8
+            or [row.get('letter') for row in choices] != [chr(65+i) for i in range(len(choices))]
+            or any(not _inside_case_bounds(_case_bounds(row.get('bounds')), options)
+                or not _inside_case_bounds(_case_bounds(row.get('control_bounds')), _case_bounds(row.get('bounds')))
+                for row in choices)
+            or _case_bounds(choices[0].get('control_bounds'))[1] < stem[3]):
+        return None
+    local = lambda part: tuple(int(value-(left if i in (0, 2) else top)) for i, value in enumerate(part))
+    visible = (0, 0, view.width, view.height)
+    header_box, stem_box = local(header), local(stem)
+    if not _inside_case_bounds(header_box, visible):
+        return None
+    # 不能把孤立的 (1)、父案例标题或邻题行恢复成一道子题；编号和题型
+    # 必须同时来自本叶真实标题区域的 OCR，并与完整原生拓扑一致。
+    pattern = re.compile(r'^\s*\(\s*(\d{1,3})\s*\)\s*[【\[(]\s*'
+        r'(单选题|多选题|判断题)\s*[】\])]\s*(.*)$')
+    tolerance = 5
+    header_lines = [line for line in view.lines
+        if header_box[0]-tolerance <= line.x0 < line.x1 <= header_box[2]+tolerance
+        and header_box[1]-tolerance <= line.y0 < line.y1 <= header_box[3]+tolerance]
+    matches = [(line, pattern.fullmatch(normalize_text(line.text))) for line in header_lines]
+    matches = [(line, match) for line, match in matches if match]
+    if (len(matches) != 1 or matches[0][1].group(1) != group['child_number']
+            or matches[0][1].group(2) != group['kind']):
+        return None
+    start, match = matches[0]
+    words = []
+    if match.group(3).strip():
+        words.append(match.group(3).strip())
+    stem_lines = [line for line in view.lines if line is not start
+        and stem_box[0]-tolerance <= line.x0 < line.x1 <= stem_box[2]+tolerance
+        and header_box[3]-tolerance <= line.y0 < line.y1 <= stem_box[3]+tolerance]
+    if any(pattern.fullmatch(normalize_text(line.text)) or QUESTION_RE.match(normalize_text(line.text))
+            for line in stem_lines):
+        return None
+    for line in _visual_text_lines(stem_lines):
+        text = normalize_text(line.text)
+        if text and not pattern.fullmatch(text) and not QUESTION_RE.match(text):
+            words.append(text)
+    text = normalize_text(' '.join(words))
+    question = ExamQuestion(group['number'], group['kind'], text, start,
+        complete=False, native_key=group['key'], case_identity=identity,
+        parent_number=group['parent_number'], child_number=group['child_number'],
+        case_question_bounds=local(box))
+    review = _case_bounds(group.get('review_bounds'))
+    if (review and _inside_case_bounds(review, box) and options[3] <= review[1]
+            and _inside_case_bounds(local(review), visible)):
+        question.case_review_bounds = local(review)
+    return question
+
+
 def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[dict],
                                left: int = 0, top: int = 0,
                                line_reader: Callable[[np.ndarray], str] | None = None,
@@ -1089,6 +1188,23 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                                short_option_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
     """原生控件只提供选项边界和状态；题干/选项文字仍读实际渲染图像。"""
     by_number = {group['number']: group for group in groups}
+    case_numbers = {group['number'] for group in groups
+        if 'case_structure_complete' in group or group.get('parent_number') or group.get('child_number')}
+    duplicate_numbers = {number for number in case_numbers
+        if sum(group.get('number') == number for group in groups) != 1}
+    # 可见子题每次都从这一次真实 OCR 和原生边界重建，旧视图不能跨代次沿用。
+    view.exam.questions = [q for q in view.exam.questions if q.number not in case_numbers]
+    case_stems_complete = {}
+    for group in groups:
+        if group['number'] not in case_numbers or group['number'] in duplicate_numbers:
+            continue
+        question = _native_case_question(group, view, left, top)
+        if question is not None:
+            view.exam.questions.append(question)
+            stem = _case_bounds(group.get('stem_bounds'))
+            case_stems_complete[question.number] = bool(question.text and stem
+                and left <= stem[0] < stem[2] <= left+view.width
+                and top <= stem[1] < stem[3] <= top+view.height)
     recovered = []
     for group in groups:
         if (group.get('kind') not in {'填空题', '简答题'} or
@@ -1231,7 +1347,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
         all_visible = not fallback or (box is not None and visible_end is not None
             and 0<=box[1]-top<visible_end-top<=view.height)
         first_y = min(row['bounds'][1]-top for row in choices)
-        paragraphs = [normalize_text(line.text) for line in view.lines
+        paragraphs = [] if q.case_identity else [normalize_text(line.text) for line in view.lines
             if q.start.y1<=line.y0<first_y and q.start.x0-15<=line.x0 and line.x1<view.width*.72
             and not QUESTION_RE.match(normalize_text(line.text))]
         for text in paragraphs:
@@ -1309,9 +1425,11 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                 selected=selected,control_center=(cx,cy),control_radius=radius))
         q.options = options
         q.complete = all_visible and len(options)==len(choices) and all(option.text for option in options)
+        if q.case_identity:
+            q.complete = q.complete and case_stems_complete.get(q.number, False)
         if used_short_label and (len(options) != 2 or len({option.text for option in options}) != 2):
             q.complete = False
-        if fallback and q.complete:
+        if (fallback or q.case_identity) and q.complete:
             recovered.append(q.number)
     return recovered
 
@@ -1364,12 +1482,15 @@ def _find_confirm_submit(lines: list[OcrLine], width: int | None = None) -> tupl
 
 
 def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int,
-                          *, reject_conflicts: bool = False) -> tuple[str, str]:
+                          *, reject_conflicts: bool = False,
+                          vertical_bounds: tuple[int, int] | None = None) -> tuple[str, str]:
     """只看答案卡右侧标记；红框批注、橙色部分得分不当作明确答错。"""
     h,w=image.shape[:2]
     x0=max(anchor.x1+10,int(body_right*.65)); x1=min(w,body_right)
     pad=max(18,int(anchor.height*1.1))
     y0,y1=max(0,anchor.cy-pad),min(h,anchor.cy+pad)
+    if vertical_bounds is not None:
+        y0, y1 = max(y0, vertical_bounds[0]), min(y1, vertical_bounds[1])
     if x1<=x0 or y1<=y0:
         return 'unknown',''
     hsv=cv2.cvtColor(image[y0:y1,x0:x1],cv2.COLOR_BGR2HSV)
@@ -1567,17 +1688,46 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
         if '我的答案' not in compact_text(text) or anchor.x0>=width*.72:
             continue
         question=next((q for q in reversed(questions) if q.start.y0<anchor.y0),None)
+        case_matches = []
+        for candidate in questions:
+            box, review = candidate.case_question_bounds, candidate.case_review_bounds
+            if not candidate.case_identity or not box or not review:
+                continue
+            tolerance = max(4, int(anchor.height*.35))
+            if (_inside_case_bounds(box, (0, 0, width, image.shape[0]))
+                    and _inside_case_bounds(review, box)
+                    and box[0] <= anchor.x0 < anchor.x1 <= box[2]
+                    and box[1] <= anchor.y0 < anchor.y1 <= box[3]
+                    and review[0]-tolerance <= anchor.x0 < anchor.x1 <= review[2]+tolerance
+                    and review[1]-tolerance <= anchor.y0 < anchor.y1 <= review[3]+tolerance):
+                case_matches.append(candidate)
+        if len(case_matches) > 1:
+            continue
+        if case_matches:
+            question = case_matches[0]
+        elif question is not None and question.case_identity:
+            # 父总批改、邻叶批改或离屏的未知批改不能按“最近一题”分给子题。
+            continue
         if question is None:
             continue
+        review_lines = lines
+        body_right = int(width*.72)
+        mark_options = {}
+        if question.case_identity:
+            box = question.case_question_bounds
+            review_lines = [line for line in lines
+                if box[0] <= line.x0 < line.x1 <= box[2] and box[1] <= line.y0 < line.y1 <= box[3]]
+            body_right = min(body_right, box[2])
+            mark_options = dict(reject_conflicts=True, vertical_bounds=(box[1], box[3]))
         if question.kind in {'填空题', '简答题'}:
-            block = _single_blank_review_block(image, lines, question, anchor, width)
+            block = _single_blank_review_block(image, review_lines, question, anchor, width)
             if block is not None:
                 feedback.append(block)
                 continue
             # 单空批改只读取本题明示的已提交正文，不把输入框当前值或参考答案当作批改。
             values = []
             if len(question.text_fields) == 1 and question.kind == '填空题':
-                value = _text_review_value(anchor, lines, width)
+                value = _text_review_value(anchor, review_lines, width)
                 below = image[min(image.shape[0],anchor.y1+3):min(image.shape[0],anchor.y1+int(anchor.height*1.7)),
                     max(0,anchor.x0):min(width,int(width*.62))]
                 # 仅接纳完整可见的短单行；下方还有正文像素时可能是续行或另一批改字段。
@@ -1585,24 +1735,24 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
                     and below.size > 0 and np.count_nonzero(cv2.cvtColor(below,cv2.COLOR_BGR2GRAY)<160) < 12)
                 if value and len(value) <= 40 and full_line:
                     values = [value]
-            verdict, evidence = _answer_feedback_mark(image, anchor, int(width*.72))
+            verdict, evidence = _answer_feedback_mark(image, anchor, body_right, **mark_options)
             feedback.append(ExamFeedback(question, values, verdict, evidence))
             continue
         if question.kind == '判断题':
-            letters = _judgment_submitted_letters(question, _judgment_review_value(anchor, lines, width))
-            verdict,evidence=_answer_feedback_mark(image,anchor,int(width*.72))
+            letters = _judgment_submitted_letters(question, _judgment_review_value(anchor, review_lines, width))
+            verdict,evidence=_answer_feedback_mark(image,anchor,body_right,**mark_options)
             feedback.append(ExamFeedback(question,letters,verdict,evidence))
             continue
         match=re.search(r'我的答案\s*[:：]?\s*([A-H](?:[\s,，、]*[A-H])*)',text,re.I)
         if not match:
-            following=[l for l in lines if l is not anchor and l.x0>=anchor.x1-2 and
+            following=[l for l in review_lines if l is not anchor and l.x0>=anchor.x1-2 and
                        l.x1<width*.6 and abs(l.cy-anchor.cy)<max(12,anchor.height*.6) and
                        re.fullmatch(r'[A-H](?:[\s,，、]*[A-H])*',normalize_text(l.text),re.I)]
             if following:
                 text+=' '+min(following,key=lambda l:l.x0).text
                 match=re.search(r'我的答案\s*[:：]?\s*([A-H](?:[\s,，、]*[A-H])*)',text,re.I)
         letters=sorted(set(re.findall(r'[A-H]',match.group(1).upper()))) if match else []
-        verdict,evidence=_answer_feedback_mark(image,anchor,int(width*.72))
+        verdict,evidence=_answer_feedback_mark(image,anchor,body_right,**mark_options)
         feedback.append(ExamFeedback(question,letters,verdict,evidence))
     return feedback
 

@@ -243,6 +243,184 @@ def _document_inventory(main: AccessibleNode, page_key: str, complete: bool) -> 
 
 _QUESTION_KIND_RE = re.compile(r'[【\[]?(单选题|多选题|判断题|填空题|简答题)[】\]]?')
 _TEXT_QUESTION_KINDS = {'填空题', '简答题'}
+_CASE_KIND_RE = re.compile(r'[【\[]共用案例题[】\]]')
+_CASE_CHILD_RE = re.compile(r'[(（]([1-9]\d{0,2})[)）]\s*[\[【](单选题|多选题|判断题)[\]】]')
+
+
+def _exam_top_groups(main: AccessibleNode) -> list[AccessibleNode]:
+    groups = []
+    def visit(node):
+        if re.fullmatch(r'question\d+', node.automation_id):
+            groups.append(node)
+            return
+        for child in node.children:
+            visit(child)
+    visit(main)
+    return groups
+
+
+def _case_choice_rows(area: AccessibleNode) -> list[dict] | None:
+    """案例子题暴露的是 listitem；只登记真实字母及其祖先控件几何。"""
+    if area.role != 'list' or not 2 <= len(area.children) <= 8:
+        return None
+    rows = []
+    for order, row in enumerate(area.children):
+        if row.role != 'listitem' or row.enabled is False or not row.token or not _document_bounds(row.bounds):
+            return None
+        letters = [node for node in row.walk() if re.fullmatch(r'[A-H]', node.label.strip())]
+        if len(letters) != 1 or letters[0].label.strip() != chr(65+order):
+            return None
+        letter = letters[0]
+        candidates = [node.bounds for node in row.walk() if node is not row and _document_bounds(node.bounds)
+            and any(part is letter for part in node.walk())
+            and abs(node.bounds[0]-row.bounds[0]) < 5
+            and 8 < node.bounds[2]-node.bounds[0] < 100
+            and .65 < (node.bounds[2]-node.bounds[0])/(node.bounds[3]-node.bounds[1]) < 1.5]
+        if not candidates or not _inside_bounds(row.bounds, area.bounds):
+            return None
+        control = min(candidates, key=lambda box: abs((box[2]-box[0])/(box[3]-box[1])-1))
+        if not _inside_bounds(control, row.bounds):
+            return None
+        # listitem SelectionItem=False 并不证明实际复选框未选。
+        rows.append(dict(letter=letter.label.strip(), token=row.token, bounds=row.bounds,
+            control_bounds=control, selected=None, offscreen=row.offscreen, enabled=row.enabled))
+    if any(a['bounds'][1] >= b['bounds'][1] or a['bounds'][3] > b['bounds'][1]+2
+           for a, b in zip(rows, rows[1:])):
+        return None
+    return rows
+
+
+def _inside_bounds(inner, outer) -> bool:
+    return bool(_document_bounds(inner) and _document_bounds(outer)
+        and outer[0] <= inner[0] < inner[2] <= outer[2]
+        and outer[1] <= inner[1] < inner[3] <= outer[3])
+
+
+def _case_question_groups(group: AccessibleNode, parent_number: str) -> list[dict] | None:
+    """只接受已观察到的 header/stem/list 同父兄弟结构，不合并相邻子题。"""
+    children = group.children
+    headers = [(i, _CASE_CHILD_RE.fullmatch(node.label.strip())) for i, node in enumerate(children)
+        if re.match(r'^[(（]\d+[)）]\s*[\[【]', node.label.strip())]
+    if (not _document_bounds(group.bounds) or group.enabled is False or not headers
+            or any(match is None for _, match in headers)
+            or [match.group(1) for _, match in headers] != [str(i) for i in range(1, len(headers)+1)]):
+        return None
+    first = headers[0][0]
+    if first != 2 or len(children[0].children) != 1 or children[0].children[0].label.strip() != parent_number:
+        return None
+    context = children[1]
+    context_nodes = list(context.walk())
+    if (sum(bool(_CASE_KIND_RE.fullmatch(node.label.strip())) for node in context_nodes) != 1
+            or not _inside_bounds(context.bounds, group.bounds)):
+        return None
+    pieces = [node.label.strip() for node in context_nodes
+        if node.kind == 'TextControl' and node.label.strip()
+        and not _CASE_KIND_RE.fullmatch(node.label.strip())]
+    parent_context = '\n'.join(dict.fromkeys(pieces))
+    if not parent_context:
+        return None
+    entries, review_shapes = [], []
+    for order, (index, match) in enumerate(headers):
+        end = headers[order+1][0] if order+1 < len(headers) else len(children)
+        segment = children[index:end]
+        if len(segment) < 3:
+            return None
+        header, stem, area, *tail = segment
+        if (header.enabled is False or stem.enabled is False or not header.token
+                or not _inside_bounds(header.bounds, group.bounds)
+                or not _inside_bounds(stem.bounds, group.bounds)
+                or not _inside_bounds(area.bounds, group.bounds)
+                or header.bounds[3] > stem.bounds[1] or stem.bounds[3] > area.bounds[1]+2
+                or not any(node.kind == 'TextControl' and node.label.strip() for node in stem.walk())):
+            return None
+        rows = _case_choice_rows(area)
+        if rows is None or match.group(2) == '判断题' and len(rows) != 2:
+            return None
+        review = [node for child in tail for node in child.walk()
+            if re.fullmatch(r'我的答案\s*[:：]?', node.label.strip())]
+        if (tail and (len(tail) != 1 or len(review) != 1 or any(not _inside_bounds(node.bounds, group.bounds)
+                or node.bounds[1] < area.bounds[3] for node in tail))):
+            return None
+        if tail:
+            def anchor_path(node):
+                if node is review[0]:
+                    return ((node.role, node.kind),)
+                paths = [path for child in node.children if (path := anchor_path(child))]
+                return ((node.role, node.kind),)+paths[0] if len(paths) == 1 else ()
+            review_shapes.append(anchor_path(tail[0]))
+        else:
+            review_shapes.append(None)
+        bottom = max(node.bounds[3] for node in segment if node.bounds)
+        if review and (not _inside_bounds(review[0].bounds, (group.bounds[0], area.bounds[3], group.bounds[2], bottom))):
+            return None
+        if order+1 < len(headers) and bottom > children[headers[order+1][0]].bounds[1]:
+            return None
+        child_number = match.group(1)
+        entries.append(dict(number=f'{parent_number}.{child_number}', kind=match.group(2),
+            key=f'{group.automation_id}/sub/{child_number}', header_token=header.token,
+            parent_number=parent_number, child_number=child_number,
+            question_path=(parent_number, child_number), parent_key=group.automation_id,
+            parent_context=parent_context, case_context_bounds=context.bounds,
+            case_structure_complete=True,
+            bounds=(group.bounds[0], header.bounds[1], group.bounds[2], bottom),
+            stem_bounds=(min(header.bounds[0], stem.bounds[0]), header.bounds[1],
+                max(header.bounds[2], stem.bounds[2]), stem.bounds[3]),
+            type_bounds=header.bounds, option_bounds=area.bounds,
+            review_bounds=review[0].bounds if review else None, choices=rows))
+    # 末叶之后可能是父题总体反馈。只有各叶都具备同构的独立局部答案卡，
+    # 才登记批改归属；不把末尾唯一父级答案/评分借给最后一个子题。
+    if any(review_shapes) and (not all(review_shapes) or len(set(review_shapes)) != 1):
+        return None
+    return entries
+
+
+def _extend_exam_case_inventory(main: AccessibleNode, snapshot: CourseSnapshot) -> None:
+    groups = _exam_top_groups(main)
+    compound = any(_CASE_KIND_RE.fullmatch(node.label.strip())
+        or any(re.match(r'^[(（]\d+[)）]\s*[\[【]', child.label.strip()) for child in group.children)
+        for group in groups for node in group.walk())
+    totals = [int(match.group(1)) for node in main.walk()
+        if (match := re.fullmatch(r'题量\s*[:：]\s*([1-9]\d{0,2})', node.label.strip()))]
+    valid = bool(snapshot.complete and len(totals) == 1 and len(groups) == totals[0]
+        and len({group.automation_id for group in groups}) == len(groups))
+    expected, cases, numbers = [], [], []
+    for group in groups:
+        direct = [part.label.strip() for child in group.children[:2] for part in child.walk()
+            if re.fullmatch(r'[1-9]\d{0,2}', part.label.strip())]
+        if len(direct) != 1 or any(re.fullmatch(r'question\d+', node.automation_id)
+                for node in list(group.walk())[1:]):
+            valid = False
+            continue
+        number = direct[0]
+        numbers.append(number)
+        is_case = any(_CASE_KIND_RE.fullmatch(node.label.strip()) for node in group.walk())
+        if is_case:
+            entries = _case_question_groups(group, number)
+            if entries is None:
+                valid = False
+                continue
+            cases.extend(entries)
+            expected.extend(entry['number'] for entry in entries)
+        else:
+            if any(re.match(r'^[(（]\d+[)）]\s*[\[【]', child.label.strip()) for child in group.children):
+                valid = False
+                continue
+            entries = [entry for entry in snapshot.quiz_question_controls
+                if entry['key'] == group.automation_id and entry['number'] == number]
+            if len(entries) != 1:
+                valid = False
+                continue
+            expected.append(number)
+    if numbers != [str(i) for i in range(1, len(groups)+1)] or len(set(expected)) != len(expected):
+        valid = False
+    snapshot.diagnostics.update(exam_compound_detected=compound,
+        exam_top_level_total=totals[0] if len(totals) == 1 else None,
+        exam_structure_complete=valid,
+        exam_expected_question_keys=expected if valid else [])
+    if valid:
+        for entry in cases:
+            entry.update(parent_count=len(groups), leaf_count=len(expected))
+        snapshot.quiz_question_controls.extend(cases)
 
 
 def _is_text_input(node: AccessibleNode) -> bool:
@@ -632,6 +810,7 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
                     fields_structure_complete=False,
                     fields_structure_problem='文本题原生身份或题号重复，未确认输入归属',
                     fields_problem='文本题原生身份或题号重复，未确认输入归属')
+        _extend_exam_case_inventory(main, snapshot)
         submits = [node for node in main_nodes if node.label.strip() in {'提交', '提交试卷', '交卷'}
                    and (node.kind == 'ButtonControl' or node.role == 'button') and node.token]
         snapshot.diagnostics['quiz_submit_candidates'] = len(submits)

@@ -130,10 +130,47 @@ class ExamProgress:
     pending_recovery_attempts: int = 0
     pending_recovery_phase: str = ''
     pending_recovery_feedback: set[tuple] = field(default_factory=set)
+    expected_keys: tuple[str, ...] = ()
+    compound: bool = False
+
+    def bind_structure(self, exam) -> int | None:
+        """平台题量计算父题；完整原生拓扑单独列出必须作答的叶子。"""
+        if getattr(exam, 'compound', False) or self.compound:
+            self.compound = True
+            keys = getattr(exam, 'expected_question_keys', ())
+            parent_total = getattr(exam, 'parent_total', None)
+            if (not getattr(exam, 'compound', False)
+                    or not getattr(exam, 'structure_complete', False)
+                    or not isinstance(keys, (tuple, list)) or not keys
+                    or any(not isinstance(key, str) or not re.fullmatch(r'[1-9]\d*(?:\.[1-9]\d*)?', key)
+                           for key in keys)
+                    or len(set(keys)) != len(keys)
+                    or tuple(keys) != tuple(sorted(keys, key=lambda key: tuple(map(int, key.split('.')))))
+                    or type(parent_total) is not int or parent_total <= 0
+                    or {int(key.split('.')[0]) for key in keys} != set(range(1, parent_total + 1))
+                    or (exam.total is not None and exam.total != parent_total)):
+                raise NavigationFailed('共用案例题父子结构或题量未完整核验，未改选或提交')
+            for parent in range(1, parent_total + 1):
+                children = [key for key in keys if key.startswith(f'{parent}.')]
+                if children and (str(parent) in keys or
+                        [int(key.split('.')[1]) for key in children] != list(range(1, len(children) + 1))):
+                    raise NavigationFailed('共用案例题子题序号不完整或父叶冲突，未改选或提交')
+            if (self.expected_keys and self.expected_keys != tuple(keys)) or (self.total and self.total != parent_total):
+                raise NavigationFailed('同次测验父子题目清单发生变化，保留记录等待重新核验')
+            self.expected_keys = tuple(keys)
+            self.total = parent_total
+            return len(keys)
+        self.total = exam.total or self.total
+        return self.total
+
+    def expected_numbers(self, seen=None) -> list[str]:
+        if self.expected_keys:
+            return list(self.expected_keys)
+        last = self.total or max((int(n) for n in (self.seen if seen is None else seen) if n.isdigit()), default=0)
+        return [str(n) for n in range(1, last + 1)]
 
     def missing(self) -> list[str]:
-        last = self.total or max((int(n) for n in self.seen if n.isdigit()), default=0)
-        return [str(n) for n in range(1, last + 1) if str(n) not in self.answered]
+        return [number for number in self.expected_numbers() if number not in self.answered]
 
 
 @dataclass
@@ -2313,6 +2350,13 @@ class AutomationWorker(threading.Thread):
         restored = not view.exam.detected
         view.exam.detected = True
         view.quiz.detected = False
+        diagnostics = snapshot.diagnostics if isinstance(snapshot.diagnostics, dict) else {}
+        if diagnostics.get('exam_compound_detected') is True:
+            view.exam.compound = True
+            view.exam.structure_complete = diagnostics.get('exam_structure_complete') is True
+            keys = diagnostics.get('exam_expected_question_keys', ())
+            view.exam.expected_question_keys = tuple(keys) if isinstance(keys, (list, tuple)) else ()
+            view.exam.parent_total = diagnostics.get('exam_top_level_total')
         if view.exam.confirm or view.exam.retry_dialog:
             view.exam.submit = None
             return view
@@ -3193,8 +3237,8 @@ class AutomationWorker(threading.Thread):
             saw_review |= view.exam.review
             if view.exam.total and progress.total and view.exam.total != progress.total:
                 raise NavigationFailed('同次批改盘点题量发生变化，保留旧记忆等待核验')
-            progress.total = view.exam.total or progress.total
-            seen_numbers.update(q.number for q in view.exam.questions if q.number.isdigit())
+            progress.bind_structure(view.exam)
+            seen_numbers.update(q.number for q in view.exam.questions)
             diagnostic = dict(step=step, questions=[dict(number=q.number, kind=q.kind, complete=q.complete,
                 native_key=q.native_key, identity=question_identity(q),
                 text=q.text, options=[(o.letter, o.text) for o in q.options]) for q in view.exam.questions],
@@ -3240,9 +3284,10 @@ class AutomationWorker(threading.Thread):
         if self.settings.save_debug_frames:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             (LOG_DIR / 'exam_review_latest.json').write_text(json.dumps(diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
-        last = progress.total or max((int(n) for n in seen_numbers), default=0)
-        missing = [str(n) for n in range(1, last+1) if str(n) not in graded]
-        expected = {str(n) for n in range(1, last+1)}
+        expected_numbers = progress.expected_numbers(seen_numbers)
+        last = len(expected_numbers)
+        missing = [number for number in expected_numbers if number not in graded]
+        expected = set(expected_numbers)
         if graded - expected:
             raise NavigationFailed('批改题号超出当前题量，保留旧记忆等待核验')
         if missing or not graded:
@@ -3253,7 +3298,7 @@ class AutomationWorker(threading.Thread):
         # 完整且无同次冲突后一次提交记忆。任何历史冲突都不得留下前半卷的写入。
         staged_memory = deepcopy(progress.memory)
         try:
-            for number in sorted(expected, key=int):
+            for number in expected_numbers:
                 staged_memory.observe(progress.review_items[number])
         except ValueError as exc:
             raise NavigationFailed(str(exc)) from exc
@@ -3692,8 +3737,7 @@ class AutomationWorker(threading.Thread):
             else:
                 frame = self._scroll_exam_to_top()
                 view = self._scan(frame)
-            total = view.exam.total or progress.total
-            progress.total = total
+            total = progress.bind_structure(view.exam)
             answered = progress.answered
             self._log(
                 f"章节测验开始：识别到题量 {total if total is not None else '未知'}"
@@ -3739,12 +3783,13 @@ class AutomationWorker(threading.Thread):
                         frame = self._grab()
                         view = self._scan(frame)
                         continue
-                total = view.exam.total or total
-                progress.total = total
+                total = progress.bind_structure(view.exam)
                 visible = view.exam.questions
                 solved_here = 0
                 selection_retry = False
                 for q in visible:
+                    if progress.compound and q.number not in progress.expected_keys:
+                        raise NavigationFailed('题目不属于已核验的案例叶子清单，未改选或提交')
                     progress.seen.add(q.key)
                     if q.kind in ('填空题', '简答题'):
                         text_question = q if q.complete else self._focus_confirmed_text_for_readback(q, progress)
@@ -3840,8 +3885,8 @@ class AutomationWorker(threading.Thread):
                         if self.settings.exam_enumerate_wrong and q.kind == '多选题' and identity:
                             # 两轮有效模型复核仍重复旧组，切换策略；不伪造一轮平台批改。
                             try:
-                                if (not progress.total or set(progress.review_items) !=
-                                        {str(n) for n in range(1, progress.total + 1)}):
+                                if (not progress.expected_numbers() or set(progress.review_items) !=
+                                        set(progress.expected_numbers())):
                                     raise ValueError('整卷批改不完整，不能切换多选枚举')
                                 plan = progress.memory.wrong_answer_plan(progress.review_items.values(),
                                     enable_multi=True, force_multi=progress.force_multi_enumeration | {identity})
@@ -4234,6 +4279,17 @@ class AutomationWorker(threading.Thread):
                 view.exam.result_evidence = 'current-chapter-task-completed'
                 self._log('提交前复核发现当前测验已完成，保留结果，不重复提交', 'success')
                 return frame, view
+            diagnostics = native.diagnostics if isinstance(native.diagnostics, dict) else {}
+            if (view.exam.compound or (progress is not None and progress.compound)
+                    or diagnostics.get('exam_compound_detected') is True):
+                guard = deepcopy(progress) if progress is not None else ExamProgress()
+                guard.bind_structure(view.exam)
+                fresh = replace(view.exam,
+                    compound=diagnostics.get('exam_compound_detected') is True,
+                    structure_complete=diagnostics.get('exam_structure_complete') is True,
+                    expected_question_keys=diagnostics.get('exam_expected_question_keys', ()),
+                    parent_total=diagnostics.get('exam_top_level_total'))
+                guard.bind_structure(fresh)
             if native.quiz_submit_token:
                 if native.quiz_submit_enabled is False:
                     raise NavigationFailed('当前测验提交按钮不可用，未提交')
@@ -4250,6 +4306,8 @@ class AutomationWorker(threading.Thread):
             else:
                 self._click_exam_submission(submit, "提交章节测验", progress)
         else:
+            if view.exam.compound or (progress is not None and progress.compound):
+                raise NavigationFailed('共用案例题提交前缺少新鲜原生结构，未提交')
             self._click_exam_submission(submit, "提交章节测验", progress)
         self._sleep(0.8)
         frame = self._grab()
