@@ -164,6 +164,24 @@ class CompoundCaseQuestionTests(unittest.TestCase):
         self.assertEqual(identities[0], identities[1])
         self.assertEqual(len(set(identities)), 3)
 
+    def test_in_memory_native_tuple_and_serialized_list_paths_have_identical_identity(self):
+        identities = []
+        for path in (('1', '1'), ['1', '1']):
+            group, words = case(); group['question_path'] = path
+            image, view = view_for((group, words))
+            apply_native_exam_controls(image, view, [group])
+            self.assertEqual([q.key for q in view.exam.questions if q.complete], ['1.1'])
+            identities.append(view.exam.questions[0].case_identity)
+        self.assertEqual(identities[0], identities[1])
+
+    def test_native_path_requires_exact_sequence_type_length_and_string_members(self):
+        for path in ('1.1', {'1': '1'}, {'1'}, iter(['1', '1']),
+                     ('1',), ['1', '1', '2'], ('1', '2'), (1, 1), np.array(['1', '1'])):
+            group, words = case(); group['question_path'] = path
+            image, view = view_for((group, words))
+            apply_native_exam_controls(image, view, [group])
+            self.assertEqual(view.exam.questions, [], type(path).__name__)
+
     def test_previous_view_leaf_is_revoked_when_current_group_no_longer_binds(self):
         group, words = case(); image, view = view_for((group, words))
         apply_native_exam_controls(image, view, [group])

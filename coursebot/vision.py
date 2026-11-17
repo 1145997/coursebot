@@ -1108,13 +1108,14 @@ def _native_case_identity(group: dict) -> str:
     """父原生文字仅隔离身份；不是可供答题的题干或父材料。"""
     parent, child = group.get('parent_number'), group.get('child_number')
     key, context = group.get('key'), group.get('parent_context')
+    path = group.get('question_path')
     if (group.get('case_structure_complete') is not True
             or not isinstance(parent, str) or not re.fullmatch(r'[1-9]\d{0,2}', parent)
             or not isinstance(child, str) or not re.fullmatch(r'[1-9]\d{0,2}', child)
             or group.get('number') != f'{parent}.{child}'
             or not isinstance(key, str) or not re.fullmatch(r'question\d+/sub/'+child, key)
             or (group.get('parent_key') is not None and group['parent_key'] != key.split('/sub/')[0])
-            or (group.get('question_path') is not None and group['question_path'] != [parent, child])
+            or (path is not None and (not isinstance(path, (list, tuple)) or tuple(path) != (parent, child)))
             or not isinstance(context, str) or not normalize_text(context)):
         return ''
     return hashlib.sha256('\0'.join((key, parent, child, normalize_text(context))).encode('utf-8')).hexdigest()
