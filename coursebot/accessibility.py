@@ -355,6 +355,16 @@ def _case_question_groups(group: AccessibleNode, parent_number: str) -> list[dic
             return None
         if order+1 < len(headers) and bottom > children[headers[order+1][0]].bounds[1]:
             return None
+        review_region = None
+        if review:
+            # CSS 的答案行 wrapper 只高一行，批改图标可真实溢出 wrapper；
+            # 归属上限来自下一叶标题/末叶父容器，不用任意像素 padding 扩张。
+            bottom = children[headers[order+1][0]].bounds[1] if order+1 < len(headers) else group.bounds[3]
+            review_region = (group.bounds[0], area.bounds[3], group.bounds[2], bottom)
+            if not _document_bounds(review_region) or any(node.bounds
+                    and not _inside_bounds(node.bounds, review_region)
+                    for child in tail for node in child.walk()):
+                return None
         child_number = match.group(1)
         entries.append(dict(number=f'{parent_number}.{child_number}', kind=match.group(2),
             key=f'{group.automation_id}/sub/{child_number}', header_token=header.token,
@@ -366,7 +376,8 @@ def _case_question_groups(group: AccessibleNode, parent_number: str) -> list[dic
             stem_bounds=(min(header.bounds[0], stem.bounds[0]), header.bounds[1],
                 max(header.bounds[2], stem.bounds[2]), stem.bounds[3]),
             type_bounds=header.bounds, option_bounds=area.bounds,
-            review_bounds=review[0].bounds if review else None, choices=rows))
+            review_bounds=review[0].bounds if review else None,
+            review_region_bounds=review_region, choices=rows))
     # 末叶之后可能是父题总体反馈。只有各叶都具备同构的独立局部答案卡，
     # 才登记批改归属；不把末尾唯一父级答案/评分借给最后一个子题。
     if any(review_shapes) and (not all(review_shapes) or len(set(review_shapes)) != 1):

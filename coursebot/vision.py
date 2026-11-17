@@ -138,6 +138,7 @@ class ExamQuestion:
     child_number: str = ''
     case_question_bounds: tuple[int, int, int, int] | None = None
     case_review_bounds: tuple[int, int, int, int] | None = None
+    case_review_region_bounds: tuple[int, int, int, int] | None = None
 
     @property
     def key(self) -> str:
@@ -1176,9 +1177,12 @@ def _native_case_question(group: dict, view: PageView, left: int, top: int) -> E
         parent_number=group['parent_number'], child_number=group['child_number'],
         case_question_bounds=local(box))
     review = _case_bounds(group.get('review_bounds'))
-    if (review and _inside_case_bounds(review, box) and options[3] <= review[1]
+    review_region = _case_bounds(group.get('review_region_bounds'))
+    if (review and review_region and _inside_case_bounds(review_region, box)
+            and _inside_case_bounds(review, review_region) and options[3] <= review_region[1]
             and _inside_case_bounds(local(review), visible)):
         question.case_review_bounds = local(review)
+        question.case_review_region_bounds = local(review_region)
     return question
 
 
@@ -1501,6 +1505,8 @@ def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int,
         'partial':(hsv[:,:,0]>=9)&(hsv[:,:,0]<38)&(hsv[:,:,1]>100)&(hsv[:,:,2]>130),
     }
     found = set()
+    components = {'wrong': [], 'correct': [], 'partial': []}
+    rejected_red = []
     for verdict in ('wrong','correct','partial'):
         mask=masks[verdict].astype(np.uint8)*255
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
@@ -1514,14 +1520,42 @@ def _answer_feedback_mark(image: np.ndarray, anchor: OcrLine, body_right: int,
             yy,xx=np.where(labels[y:y+bh,x:x+bw]==component)
             if len(xx)<12:
                 continue
+            component_data = (int(x), int(y), int(bw), int(bh), len(xx),
+                labels[y:y+bh,x:x+bw] == component)
             if verdict=='wrong':
                 nx,ny=xx/max(1,bw-1),yy/max(1,bh-1)
                 d1,d2=np.abs(nx-ny)<.22,np.abs(nx+ny-1)<.22
                 if float((d1|d2).mean())<.72 or float(d1.mean())<.25 or float(d2.mean())<.25:
+                    if reject_conflicts:
+                        rejected_red.append(component_data)
                     continue
             if not reject_conflicts:
                 return verdict,{'wrong':'red-x','correct':'green-mark','partial':'orange-mark'}[verdict]
             found.add(verdict)
+            components[verdict].append(component_data)
+    if reject_conflicts and components['partial']:
+        def same_glyph_edge(orange, red):
+            ox, oy, ow, oh, area, pixels = orange
+            rx, ry, rw, rh, red_area, red_pixels = red
+            roi_height, roi_width = hsv.shape[:2]
+            if any(x <= 0 or y <= 0 or x+cw >= roi_width or y+ch >= roi_height
+                   for x, y, cw, ch in ((ox, oy, ow, oh), (rx, ry, rw, rh))):
+                return False
+            if (not (rx <= ox and ry <= oy and ox+ow <= rx+rw and oy+oh <= ry+rh)
+                    or area > red_area/4):
+                return False
+            # 只担保同一个已核验 X：橙色每个像素都须紧邻这个红色连通域，
+            # 不能吞掉 X 包围框空隙中的独立标记，也不能合并多个红色主体。
+            adjacent = cv2.dilate(red_pixels.astype(np.uint8), np.ones((3, 3), np.uint8))
+            local = adjacent[oy-ry:oy-ry+oh, ox-rx:ox-rx+ow]
+            return bool(np.all(local[pixels]))
+        remaining_orange = [orange for orange in components['partial']
+            if not any(same_glyph_edge(orange, red) for red in components['wrong'])]
+        if not remaining_orange:
+            found.discard('partial')
+        elif any(same_glyph_edge(orange, red) for orange in remaining_orange for red in rejected_red):
+            # 红色主体没有通过 X 形核验时，同局部彩边仍不能解释为明确批改。
+            return 'unknown', 'unverified-red-mark'
     if len(found) == 1:
         verdict = next(iter(found))
         return verdict,{'wrong':'red-x','correct':'green-mark','partial':'orange-mark'}[verdict]
@@ -1691,16 +1725,18 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
         question=next((q for q in reversed(questions) if q.start.y0<anchor.y0),None)
         case_matches = []
         for candidate in questions:
-            box, review = candidate.case_question_bounds, candidate.case_review_bounds
-            if not candidate.case_identity or not box or not review:
+            box, review, region = (candidate.case_question_bounds, candidate.case_review_bounds,
+                candidate.case_review_region_bounds)
+            if not candidate.case_identity or not box or not review or not region:
                 continue
-            tolerance = max(4, int(anchor.height*.35))
+            tolerance = max(4, int(min(anchor.height, review[3]-review[1])*.35))
             if (_inside_case_bounds(box, (0, 0, width, image.shape[0]))
-                    and _inside_case_bounds(review, box)
-                    and box[0] <= anchor.x0 < anchor.x1 <= box[2]
-                    and box[1] <= anchor.y0 < anchor.y1 <= box[3]
-                    and review[0]-tolerance <= anchor.x0 < anchor.x1 <= review[2]+tolerance
-                    and review[1]-tolerance <= anchor.y0 < anchor.y1 <= review[3]+tolerance):
+                    and _inside_case_bounds(region, box) and _inside_case_bounds(review, region)
+                    and _inside_case_bounds((anchor.x0, anchor.y0, anchor.x1, anchor.y1), region)
+                    and abs(anchor.x0-review[0]) <= tolerance
+                    and review[1]-tolerance <= anchor.y0 < anchor.y1 <= review[3]+tolerance
+                    and re.match(r'^我的答案\s*[:：]', text)
+                    and not re.search(r'(?:正确答案|参考答案|答案解析|批改结果|得分|解析)\s*[:：]', text)):
                 case_matches.append(candidate)
         if len(case_matches) > 1:
             continue
@@ -1715,11 +1751,11 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
         body_right = int(width*.72)
         mark_options = {}
         if question.case_identity:
-            box = question.case_question_bounds
+            region = question.case_review_region_bounds
             review_lines = [line for line in lines
-                if box[0] <= line.x0 < line.x1 <= box[2] and box[1] <= line.y0 < line.y1 <= box[3]]
-            body_right = min(body_right, box[2])
-            mark_options = dict(reject_conflicts=True, vertical_bounds=(box[1], box[3]))
+                if region[0] <= line.x0 < line.x1 <= region[2] and region[1] <= line.y0 < line.y1 <= region[3]]
+            body_right = min(body_right, region[2])
+            mark_options = dict(reject_conflicts=True, vertical_bounds=(region[1], region[3]))
         if question.kind in {'填空题', '简答题'}:
             block = _single_blank_review_block(image, review_lines, question, anchor, width)
             if block is not None:

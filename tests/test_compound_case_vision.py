@@ -20,7 +20,7 @@ def case(number='1.1', y=100, kind='多选题', parent='1', child='1', review=Fa
         header_token='1:header'+child, case_structure_complete=True,
         bounds=(100, y, 950, y+300 if review else y+240),
         stem_bounds=(100, y, 950, y+70), type_bounds=(100, y, 430, y+24),
-        option_bounds=(100, y+90, 950, y+240), review_bounds=None, choices=[])
+        option_bounds=(100, y+90, 950, y+240), review_bounds=None, review_region_bounds=None, choices=[])
     lines = [line('('+child+') ['+kind+']', 100, y), line('实际渲染题干'+child, 120, y+40)]
     for index, text in enumerate(('视觉正文甲', '视觉正文乙')):
         cy = y+115+index*80
@@ -29,6 +29,7 @@ def case(number='1.1', y=100, kind='多选题', parent='1', child='1', review=Fa
         lines.append(line(text, 160, cy-12))
     if review:
         group['review_bounds'] = (120, y+260, 470, y+284)
+        group['review_region_bounds'] = (100, y+240, 950, y+300)
         lines.append(line('我的答案：A', 120, y+260))
     return group, lines
 
@@ -201,6 +202,59 @@ class CompoundCaseQuestionTests(unittest.TestCase):
 
 
 class CompoundCaseFeedbackTests(unittest.TestCase):
+    def test_merged_ocr_answer_may_extend_label_but_stays_in_leaf_review_region(self):
+        group, words = case(review=True)
+        group['review_bounds'] = (120, 360, 220, 384)
+        words[-1] = line('我的答案：AB', 120, 360, width=230)
+        image, view = view_for((group, words))
+        cv2.rectangle(image, (820, 362), (835, 378), (0, 190, 0), -1)
+        apply_native_exam_controls(image, view, [group])
+        feedback = read_exam_feedback(image, view.lines, view.exam.questions, 1400)
+        self.assertEqual([(f.question.key, f.answer, f.verdict) for f in feedback],
+                         [('1.1', ['A', 'B'], 'correct')])
+        self.assertEqual(view.exam.questions[0].case_review_bounds, group['review_bounds'])
+        self.assertEqual(view.exam.questions[0].case_review_region_bounds, group['review_region_bounds'])
+
+    def test_mark_can_overflow_native_label_row_but_not_true_leaf_review_region(self):
+        group, words = case(review=True)
+        group['review_bounds'] = (120, 360, 220, 384)
+        words[-1] = line('我的答案：A', 120, 360, width=150)
+        image, view = view_for((group, words))
+        cv2.rectangle(image, (820, 379), (835, 391), (0, 190, 0), -1)
+        apply_native_exam_controls(image, view, [group])
+        self.assertEqual(read_exam_feedback(image, view.lines, view.exam.questions, 1400)[0].verdict, 'correct')
+        image[:] = 255
+        cv2.rectangle(image, (820, 401), (835, 414), (0, 190, 0), -1)
+        self.assertEqual(read_exam_feedback(image, view.lines, view.exam.questions, 1400)[0].verdict, 'unknown')
+
+    def test_answer_requires_prefix_native_left_start_and_same_row(self):
+        group, words = case(review=True)
+        group['review_bounds'] = (120, 360, 220, 384)
+        for text, x, y in [('引用我的答案：A', 120, 360), ('我的答案A', 120, 360),
+                           ('我的答案：A 参考答案：B', 120, 360),
+                           ('我的答案：A', 155, 360), ('我的答案：A', 120, 379)]:
+            modified = words[:-1]+[line(text, x, y, width=250)]
+            image, view = view_for((group, modified))
+            cv2.rectangle(image, (820, 362), (835, 378), (0, 190, 0), -1)
+            apply_native_exam_controls(image, view, [group])
+            self.assertEqual(read_exam_feedback(image, view.lines, view.exam.questions, 1400), [], text)
+
+    def test_region_is_required_bounded_to_leaf_and_after_option_list(self):
+        original, words = case(review=True)
+        for region in (None, (90, 340, 950, 400), (100, 339, 950, 400),
+                       (100, 340, 950, 401), (100, 370, 950, 400)):
+            group = copy.deepcopy(original); group['review_region_bounds'] = region
+            image, view = view_for((group, words))
+            apply_native_exam_controls(image, view, [group])
+            self.assertEqual(read_exam_feedback(image, view.lines, view.exam.questions, 1400), [], region)
+
+    def test_merged_answer_crossing_leaf_region_is_not_shortened_into_a_valid_value(self):
+        group, words = case(review=True)
+        words[-1] = line('我的答案：A', 120, 360, width=840)
+        image, view = view_for((group, words))
+        apply_native_exam_controls(image, view, [group])
+        self.assertEqual(read_exam_feedback(image, view.lines, view.exam.questions, 1400), [])
+
     def test_leaf_local_reviews_are_independent_and_parent_review_is_not_inherited(self):
         first, second = case(review=True), case('1.2', y=460, child='2', review=True)
         image, view = view_for(first, second)

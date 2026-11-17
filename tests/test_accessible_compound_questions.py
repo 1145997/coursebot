@@ -83,6 +83,8 @@ class AccessibleCompoundQuestionsTests(unittest.TestCase):
             self.assertNotIn('原生混淆选项正文', str(item))
             self.assertNotIn('子题', str(item))
             self.assertLessEqual(item['stem_bounds'][3], item['option_bounds'][1]+2)
+            self.assertEqual(item['bounds'][3], item['option_bounds'][3])
+            self.assertIsNone(item['review_region_bounds'])
 
     def test_same_child_numbers_under_two_real_parents_are_distinct(self):
         snapshot = snapshot_from_tree(tree(case_group(), case_group('2', 'question901', 1000)))
@@ -171,6 +173,40 @@ class AccessibleCompoundQuestionsTests(unittest.TestCase):
 
     def test_parent_footer_only_after_last_leaf_is_not_last_child_review(self):
         group = case_group(); group.children.append(review_card(group.children[-1]))
+        self.assert_rejected(tree(group))
+
+    def test_grade_child_can_overflow_line_wrapper_within_structural_leaf_region(self):
+        group = all_leaf_reviews(case_group())
+        cards = [node for node in group.children if node.children
+            and node.children[0].label == '我的答案：']
+        for card in cards:
+            x0, y0, x1, y1 = card.bounds
+            # 实页 grade group 比单行答案 wrapper 底部溢出 12px。
+            card.children.append(N(role='group', bounds=(900, y0, 940, y1+12)))
+        snapshot = snapshot_from_tree(tree(group))
+        self.assertTrue(snapshot.diagnostics['exam_structure_complete'])
+        first, last = snapshot.quiz_question_controls
+        next_header = next(node for node in group.children if node.label == '(2) [单选题]')
+        self.assertEqual(first['bounds'][3], next_header.bounds[1])
+        self.assertEqual(first['review_region_bounds'],
+            (100, first['option_bounds'][3], 1000, next_header.bounds[1]))
+        self.assertEqual(last['bounds'][3], group.bounds[3])
+        self.assertEqual(last['review_region_bounds'],
+            (100, last['option_bounds'][3], 1000, group.bounds[3]))
+        self.assertEqual(last['review_bounds'], cards[-1].children[0].bounds)
+        self.assertGreater(last['review_region_bounds'][3], cards[-1].children[-1].bounds[3])
+
+    def test_grade_overflow_cannot_cross_next_child_header(self):
+        group = all_leaf_reviews(case_group()); first_card = group.children[5]
+        next_header = group.children[6]
+        first_card.children.append(N(role='group',
+            bounds=(900, first_card.bounds[1], 940, next_header.bounds[1]+1)))
+        self.assert_rejected(tree(group))
+
+    def test_last_child_cannot_extend_review_into_parent_external_footer(self):
+        group = all_leaf_reviews(case_group()); last_card = group.children[-1]
+        last_card.children.append(N(role='group',
+            bounds=(900, last_card.bounds[1], 940, group.bounds[3]+1)))
         self.assert_rejected(tree(group))
 
     def test_last_leaf_extra_parent_footer_or_second_anchor_rejects_all_reviews(self):

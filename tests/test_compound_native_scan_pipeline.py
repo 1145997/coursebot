@@ -2,9 +2,11 @@
 from unittest.mock import Mock
 import unittest
 
+import cv2
+
 from coursebot.accessibility import snapshot_from_tree
 from coursebot.ocr import OcrLine
-from test_accessible_compound_questions import case_group, tree
+from test_accessible_compound_questions import all_leaf_reviews, case_group, tree
 from test_exam_recovery import page, worker
 
 
@@ -35,6 +37,38 @@ class CompoundNativeScanPipelineTests(unittest.TestCase):
         self.assertEqual(view.exam.questions[0].text, '实际像素中的子题正文')
         self.assertEqual([o.text for o in view.exam.questions[0].options],
                          ['像素选项A', '像素选项B', '像素选项C'])
+        w._browser_reader.read.assert_called_once()
+        w.llm.solve.assert_not_called()
+
+    def test_native_review_tree_to_complete_scan_keeps_label_region_and_merged_answer_separate(self):
+        snapshot = snapshot_from_tree(tree(all_leaf_reviews(case_group())))
+        group = snapshot.quiz_question_controls[0]
+        self.assertIs(type(group['question_path']), tuple)
+        self.assertIs(type(group['review_bounds']), tuple)
+        self.assertIs(type(group['review_region_bounds']), tuple)
+        self.assertEqual(group['review_bounds'], (120, 462, 220, 473))
+        self.assertEqual(group['review_region_bounds'], (100, 461, 1000, 490))
+        w, frame = worker(page([], total=1))
+        cv2.rectangle(frame.image, (820, 464), (835, 479), (0, 190, 0), -1)
+        w.exam_active = True
+        w._browser_reader = Mock(); w._browser_reader.read.return_value = snapshot
+        w._course_controller.page_key = snapshot.page_key
+        w.ocr = Mock()
+        w.ocr.full.return_value = [
+            OcrLine('题量:1', .99, 100, 50, 220, 75),
+            OcrLine('(1) [多选题]', .99, 105, 200, 235, 224),
+            OcrLine('实际渲染子题正文', .99, 120, 240, 700, 270),
+            *[OcrLine('实际选项'+letter, .99, 160, 295+i*60, 650, 320+i*60)
+              for i, letter in enumerate('ABC')],
+            OcrLine('我的答案:ABC', .99, 120, 462, 350, 473),
+        ]
+        w.ocr.line.return_value = ''
+        w._emit_preview = Mock()
+        view = type(w)._scan_frame(w, frame, track_time=False)
+        self.assertEqual([(item.question.key, item.answer, item.verdict) for item in view.exam.feedback],
+                         [('1.1', ['A', 'B', 'C'], 'correct')])
+        self.assertEqual(view.exam.questions[0].case_review_bounds, (120, 462, 220, 473))
+        self.assertEqual(view.exam.questions[0].case_review_region_bounds, (100, 461, 1000, 490))
         w._browser_reader.read.assert_called_once()
         w.llm.solve.assert_not_called()
 
