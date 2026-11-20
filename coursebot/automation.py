@@ -243,6 +243,8 @@ class AutomationWorker(threading.Thread):
         self._popup_pending_submission: dict | None = None
         self.exam_active = False
         self._exam_progress: ExamProgress | None = None
+        self._multiline_exam_text_scope = ''
+        self._multiline_exam_text_cache: dict[tuple[str, str, str], str] = {}
         self._confirmed_text_focus_attempted: set[str] = set()
         self._document_progress: dict[str, DocumentProgress] = {}
         self._document_writeback_at: dict[str, float] = {}
@@ -2346,6 +2348,9 @@ class AutomationWorker(threading.Thread):
         origin = expected.page_key if expected is not None else self._course_controller.page_key
         if origin and snapshot.page_key.split('@')[0] != origin.split('@')[0]:
             raise NavigationFailed('恢复测验识别时章节已变化，未接受旧题面或按钮')
+        if snapshot.page_key != self._multiline_exam_text_scope:
+            self._multiline_exam_text_scope = snapshot.page_key
+            self._multiline_exam_text_cache.clear()
         self._exam_scan_context = self._exam_context_signature(snapshot, frame)
         restored = not view.exam.detected
         view.exam.detected = True
@@ -2364,7 +2369,8 @@ class AutomationWorker(threading.Thread):
             recovered = apply_native_exam_controls(frame.image, view, snapshot.quiz_question_controls,
                                        frame.left, frame.top, self.ocr.line if self.ocr else None,
                                        short_label_reader=getattr(self.ocr, 'short_label', None),
-                                       short_option_reader=getattr(self.ocr, 'short_option', None))
+                                       short_option_reader=getattr(self.ocr, 'short_option', None),
+                                       multiline_text_cache=self._multiline_exam_text_cache)
             recovery_key = (snapshot.page_key.split('@')[0],tuple(recovered))
             if recovered and recovery_key != getattr(self,'_last_exam_cv_recovery',None):
                 self._last_exam_cv_recovery = recovery_key

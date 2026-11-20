@@ -162,6 +162,28 @@ class AccessibleCompoundQuestionsTests(unittest.TestCase):
             else: row.bounds = area.children[0].bounds
             with self.subTest(change=change): self.assert_rejected(tree(group))
 
+    def test_selected_choice_can_repeat_its_letter_on_the_same_control_chain(self):
+        group = all_leaf_reviews(case_group(kinds=('多选题', '多选题', '单选题', '单选题')))
+        baseline = snapshot_from_tree(tree(group))
+        area = [node for node in group.children if node.role == 'list'][2]
+        marker = area.children[1].children[0]
+        marker.name = 'B'
+        current = snapshot_from_tree(tree(group))
+        self.assertTrue(current.diagnostics['exam_structure_complete'])
+        self.assertEqual(current.diagnostics['exam_expected_question_keys'], ['1.1', '1.2', '1.3', '1.4'])
+        self.assertEqual(current.quiz_question_controls, baseline.quiz_question_controls)
+
+    def test_same_letter_in_independent_control_branch_and_conflicting_ancestor_are_rejected(self):
+        for mode in ('independent', 'conflicting'):
+            group = all_leaf_reviews(case_group())
+            row = group.children[4].children[1]
+            if mode == 'independent':
+                row.children.append(deepcopy(row.children[0]))
+            else:
+                row.children[0].name = 'C'
+            with self.subTest(mode=mode):
+                self.assert_rejected(tree(group))
+
     def test_review_anchor_is_leaf_local_and_cannot_be_borrowed_from_neighbor(self):
         group = all_leaf_reviews(case_group()); card = group.children[5]
         snapshot = snapshot_from_tree(tree(group))

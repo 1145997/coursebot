@@ -268,9 +268,14 @@ def _case_choice_rows(area: AccessibleNode) -> list[dict] | None:
         if row.role != 'listitem' or row.enabled is False or not row.token or not _document_bounds(row.bounds):
             return None
         letters = [node for node in row.walk() if re.fullmatch(r'[A-H]', node.label.strip())]
-        if len(letters) != 1 or letters[0].label.strip() != chr(65+order):
+        expected_letter = chr(65 + order)
+        if not letters or any(node.label.strip() != expected_letter for node in letters):
             return None
-        letter = letters[0]
+        # 选中后控件组可能聚合出与其子文字相同的字母。只接受同一祖先链，
+        # 独立分支上的重复标记仍无法证明选项归属。
+        letter = letters[-1]
+        if any(not any(descendant is letter for descendant in node.walk()) for node in letters[:-1]):
+            return None
         candidates = [node.bounds for node in row.walk() if node is not row and _document_bounds(node.bounds)
             and any(part is letter for part in node.walk())
             and abs(node.bounds[0]-row.bounds[0]) < 5

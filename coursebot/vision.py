@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import MutableMapping
 from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
@@ -812,6 +813,68 @@ def _native_option_line_text(image: np.ndarray, bounds: tuple[int, int, int, int
     return _clean_option_text(texts[0]) if texts[0] == texts[1] else ''
 
 
+def _memoized_multiline_option_text(image: np.ndarray, bounds: tuple[int, int, int, int],
+                                   center_y: int, radius: int, lines: list[OcrLine],
+                                   text: str, native_key: str, letter: str,
+                                   cache: MutableMapping[tuple[str, str, str], str]) -> str:
+    """完整隔离的多行文字像素完全相同时，保持本次测验的 OCR 正文一致。"""
+    if (not text or normalize_text(text) != text or len(text) > 300
+            or not re.fullmatch(r'question\d+(?:/sub/[1-9]\d*)?', native_key)
+            or not re.fullmatch(r'[A-H]', letter) or radius < 4
+            or image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3):
+        return text
+    left, top, right, bottom = bounds
+    height, width = image.shape[:2]
+    if not (0 <= left < right <= int(width*.72) and 0 <= top < bottom <= height):
+        return text
+    roi = image[top:bottom, left:right]
+    ink = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) < 185
+    ys, xs = np.where(ink)
+    if len(xs) < 24:
+        return text
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max())+1, int(ys.min()), int(ys.max())+1
+    # 截断字、边框或伸入邻行的内容均不能登记。原像素四边留白必须存在，
+    # 不能靠 clamp 补成一个看似完整的 crop。
+    if min(x0, y0, right-left-x1, bottom-top-y1) < 3:
+        return text
+    active = np.flatnonzero(ink.sum(axis=1) >= 2)
+    if not len(active):
+        return text
+    bands = []
+    start = previous = int(active[0])
+    for value in active[1:]:
+        row = int(value)
+        if row-previous > 3:
+            bands.append((top+start, top+previous+1))
+            start = row
+        previous = row
+    bands.append((top+start, top+previous+1))
+    if (not 2 <= len(bands) <= 6 or any(not 6 <= end-start <= radius*2 for start, end in bands)
+            or not center_y-radius <= (bands[0][0]+bands[0][1])/2 <= center_y+radius):
+        return text
+    words = [line for line in lines if top <= line.cy < bottom and left <= line.cx < right]
+    if (not words or any(not (left <= line.x0 < line.x1 <= right and top <= line.y0 < line.y1 <= bottom)
+                         for line in words)
+            or len({(line.x0, line.y0, line.x1, line.y1, line.text) for line in words}) != len(words)
+            or any(not any(start <= line.cy < end for line in words) for start, end in bands)
+            or any(not any(start <= line.cy < end for start, end in bands) for line in words)
+            or _clean_option_text(' '.join(line.text for line in _visual_text_lines(words))) != text):
+        return text
+    # 不缩放、不二值化、不去标点；指纹只使用紧裁后原始 BGR 与形状。
+    pixels = roi[y0-2:y1+2, x0-2:x1+2]
+    digest = hashlib.sha256(np.asarray(pixels.shape, dtype=np.int32).tobytes()+pixels.tobytes()).hexdigest()
+    key = (native_key, letter, digest)
+    while len(cache) > 256:
+        del cache[next(iter(cache))]
+    previous_text = cache.get(key)
+    if isinstance(previous_text, str) and previous_text and normalize_text(previous_text) == previous_text and len(previous_text) <= 300:
+        return previous_text
+    cache[key] = text
+    while len(cache) > 256:
+        del cache[next(iter(cache))]
+    return text
+
+
 def _option_selected(image: np.ndarray, q: ExamQuestion, center_y: int,
                      center_x: int | None = None, radius: int | None = None) -> bool:
     h, w = image.shape[:2]
@@ -1190,7 +1253,8 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                                left: int = 0, top: int = 0,
                                line_reader: Callable[[np.ndarray], str] | None = None,
                                short_label_reader: Callable[[np.ndarray], str] | None = None,
-                               short_option_reader: Callable[[np.ndarray], str] | None = None) -> list[str]:
+                               short_option_reader: Callable[[np.ndarray], str] | None = None,
+                               *, multiline_text_cache: MutableMapping[tuple[str, str, str], str] | None = None) -> list[str]:
     """原生控件只提供选项边界和状态；题干/选项文字仍读实际渲染图像。"""
     by_number = {group['number']: group for group in groups}
     case_numbers = {group['number'] for group in groups
@@ -1347,6 +1411,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             q.complete = False
             continue
         options = []
+        memo_regions = {}
         used_short_label = False
         visible_end = option_area[3] if option_area and q.kind=='多选题' else box[3] if box else None
         all_visible = not fallback or (box is not None and visible_end is not None
@@ -1418,6 +1483,8 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                     text = short_label_reader(image[int(y0):int(y1), label_left:label_right])
                     used_short_label |= bool(text)
             text = _clean_option_text(text)
+            if short_bounds:
+                memo_regions[row['letter']] = (short_bounds, cy, radius)
             selected = row.get('selected')
             if q.kind == '多选题' and selected is not True:
                 # 已显示的实心蓝方框是选中的正面证据，不能被不支持的原生
@@ -1434,6 +1501,26 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
             q.complete = q.complete and case_stems_complete.get(q.number, False)
         if used_short_label and (len(options) != 2 or len({option.text for option in options}) != 2):
             q.complete = False
+        if (q.complete and isinstance(multiline_text_cache, MutableMapping) and option_area and stem and box
+                and len(options) == len(choices) == len(memo_regions)
+                and len({normalize_text(option.text) for option in options}) == len(options)
+                and sum(other.get('key') == q.native_key for other in groups) == 1
+                and sum(other.get('number') == q.number for other in groups) == 1
+                and _inside_case_bounds(_case_bounds(option_area), _case_bounds(box))
+                and option_area[1] >= stem[3]-2
+                and all(_inside_case_bounds(_case_bounds(row.get('control_bounds')), _case_bounds(option_area))
+                    and option_area[1] <= row['bounds'][1] < row['bounds'][3] <= option_area[3]
+                    for row in choices)):
+            for option in options:
+                region, cy, radius = memo_regions[option.letter]
+                # 原生区域给出完整选项范围，既有控件核验给出行序；即使控件
+                # 来自有界 CV 恢复，也只在完整像素和 OCR 行覆盖均吻合后缓存。
+                if (option_area[0]-left <= region[0] < region[2] <= option_area[2]-left
+                        and option_area[1]-top <= region[1] < region[3] <= option_area[3]-top):
+                    canonical = _memoized_multiline_option_text(image, region, cy, radius, view.lines,
+                        option.text, q.native_key, option.letter, multiline_text_cache)
+                    option.text = canonical
+                    option.line = replace(option.line, text=canonical)
         if (fallback or q.case_identity) and q.complete:
             recovered.append(q.number)
     return recovered
@@ -2275,6 +2362,64 @@ def _quiz_signature(question: str, options: list[QuizOption]) -> str:
     return hashlib.md5(payload.encode("utf-8", "ignore")).hexdigest()[:12]
 
 
+def _read_missing_dark_popup_options(
+    image: np.ndarray,
+    quiz: QuizView,
+    marker: OcrLine,
+    bounds: tuple[int, int, int, int],
+    reader: Callable[[np.ndarray], list[OcrLine]],
+) -> list[OcrLine]:
+    options = sorted(quiz.options, key=lambda option: option.letter)
+    letters = {option.letter for option in options}
+    missing = {chr(code) for code in range(ord("A"), ord(options[-1].letter))} - letters
+    if not missing:
+        return []
+
+    x0, y0, x1, y1 = bounds
+    margin = max(20, marker.height + 1)
+    x1 = min(int(image.shape[1] * .72), max(x1, max(o.line.x1 for o in options) + margin))
+    if x1 <= x0:
+        return []
+    crop = image[y0:y1, x0:x1]
+    lightest = crop.min(axis=2)
+    white = lightest >= 155
+    if np.median(lightest) >= 115:
+        return []
+
+    for option in options:
+        line = option.line
+        ink = white[max(0, line.y0-y0):line.y1-y0, max(0, line.x0-x0):line.x1-x0]
+        if not ink.size or float(ink.mean()) < .03:
+            return []
+
+    pitches = [(right.line.cy - left.line.cy) / (ord(right.letter) - ord(left.letter))
+               for left, right in zip(options, options[1:])]
+    if min(pitches) <= marker.height:
+        return []
+    pitch = float(np.median(pitches))
+    column = float(np.median([option.line.x0 for option in options]))
+    first = options[0]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    isolated = np.where(white, 255-gray, 255).astype(np.uint8)
+    focused = reader(cv2.cvtColor(isolated, cv2.COLOR_GRAY2BGR))
+    candidates: dict[str, list[OcrLine]] = {}
+    for line in focused:
+        value = normalize_text(line.text)
+        match = OPTION_RE.match(value) or OPTION_SPACE_RE.match(value)
+        if not match or match.group(1) not in missing:
+            continue
+        if not (1 < line.x0 < line.x1 < x1-x0-1 and 1 < line.y0 < line.y1 < y1-y0-1):
+            continue
+        letter = match.group(1)
+        row = first.line.cy + pitch * (ord(letter) - ord(first.letter))
+        if abs(line.x0 + x0 - column) > margin or abs(line.cy + y0 - row) > pitch * .4:
+            continue
+        candidates.setdefault(letter, []).append(
+            OcrLine(line.text, line.score, line.x0+x0, line.y0+y0, line.x1+x0, line.y1+y0)
+        )
+    return [matches[0] for matches in candidates.values() if len(matches) == 1]
+
+
 def analyze_page(
     image: np.ndarray,
     lines: list[OcrLine],
@@ -2338,8 +2483,15 @@ def analyze_page(
                             OPTION_LETTER_RE.match(normalize_text(line.text)) or
                             compact_text(line.text) in {"正确", "对", "错误", "错"})]
                 lines = lines + rebased
-                view.lines = lines
                 view.quiz = detect_quiz(lines, w, h)
+                if choice_gap and len(view.quiz.options) >= 2:
+                    recovered = _read_missing_dark_popup_options(
+                        image, view.quiz, marker, (x0, y0, x1, y1), popup_reader
+                    )
+                    if recovered:
+                        lines += recovered
+                        view.quiz = detect_quiz(lines, w, h)
+                view.lines = lines
     view.next_button = find_next_button(lines)
     view.resume_button = find_resume_button(lines)
     view.start_button = find_start_button(lines)

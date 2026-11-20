@@ -1,4 +1,4 @@
-"""缺项仅触发一次局部像素补读；须真实读到完整字母和正文，不能补造。"""
+"""弹题缺项须从实际像素恢复完整字母和正文。"""
 import unittest
 from unittest.mock import Mock
 
@@ -62,6 +62,40 @@ class PopupChoiceGapRecoveryTests(unittest.TestCase):
                 found = analyze_page(self.image, full_lines(), popup_reader=reader).quiz
                 self.assertEqual([o.letter for o in found.options], list('BCD'))
                 reader.assert_called_once()
+
+    def test_dark_popup_recovers_letter_from_isolated_white_text_in_wider_crop(self):
+        lines = full_lines('ABD')
+        self.image[:] = 45
+        for option in lines[2:-1]:
+            self.image[option.y0+5:option.y0+12, option.x0:option.x0+45] = 238
+        reader = Mock(side_effect=[
+            [local('C、裁切正文', 876, x1=620)],
+            [local('C、完整正文', 876, x1=641), local('D、错误改写', 968)],
+        ])
+        found = analyze_page(self.image, lines, popup_reader=reader).quiz
+        self.assertEqual([(o.letter, o.text) for o in found.options], [
+            ('A', '1'), ('B', '2~3'), ('C', '完整正文'), ('D', '完整的较长正文'),
+        ])
+        narrow, isolated = [call.args[0] for call in reader.call_args_list]
+        self.assertGreater(isolated.shape[1], narrow.shape[1])
+        self.assertEqual(isolated[0, 0, 0], 255)
+        self.assertEqual(isolated[692+5-562, 413-257, 0], 17)
+
+    def test_white_text_recovery_rejects_wrong_row_column_duplicate_and_trailing_letter(self):
+        lines = full_lines('ABD')
+        for option in lines[2:-1]:
+            self.image[option.y0+5:option.y0+12, option.x0:option.x0+45] = 238
+        for enhanced in (
+            [local('C、错误行', 651)],
+            [local('C、错误列', 876, x0=550, x1=615)],
+            [local('C、重叠甲', 876), local('C、重叠乙', 876)],
+            [local('E、尾部误识别', 1060)],
+        ):
+            with self.subTest(enhanced=enhanced):
+                reader = Mock(side_effect=[[], enhanced])
+                found = analyze_page(self.image, lines, popup_reader=reader).quiz
+                self.assertEqual([o.letter for o in found.options], list('ABD'))
+                self.assertEqual(reader.call_count, 2)
 
     def test_cropped_or_outside_missing_option_is_not_accepted(self):
         for option in [local('A、截断正文', x1=620), local('A、1', x0=257),
