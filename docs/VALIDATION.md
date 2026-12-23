@@ -6,7 +6,7 @@
 
 `coursebot/vision.py` 将 `_single_blank_review_block` 与 `read_exam_feedback` 的 `body_right` 由 `int(width*.72)` 放宽为 `int(width*.79)`；`coursebot/repair_event.py` 从 `_EXPECTED_NAVIGATION_STOPS` 移除「批改仍未读齐」，使外层「同一测验进度连续两次恢复失败」的终止原因重新进入 `navigation_stopped` 排障；外层仍保留，单独等待和提交后等待不会触发。新增/调整 `tests/test_exam_retry.py` 与 `tests/test_repair_event.py` 覆盖宽屏批改勾叉与终止故障转交。`tests/test_repair_event.py` 13 项、`tests/test_exam_retry.py` 63 项、`tests/test_single_blank_review_block.py` 10 项通过；完整回归 1070 项通过，compileall 与 `git diff --check` 通过。
 
-20:18 的视频弹题由 DSH 修复并写入 `fixed` 回执后，自动继续在 20:24 重新打包并启动了 `release/auto/auto-20261223-202358`；自动继续在真实课程窗口上的链路已实际执行。本次故障发生在该新版本进程中，批改勾叉的修复仍需在启动新版本后于真实页面验证。
+20:18 的视频弹题由 DSH 修复并写入 `fixed` 回执后，自动继续在 20:24 重新打包并启动了 `release/auto/auto-20261223-202358`；本次故障发生在该新版本进程中。新版本 `release/auto/exp62-grading-fix` 已构建，并于 21:00 以 `--continue-after-repair` 启动、自动选择课程窗口开始运行；`run_20261223_210040.log` 于 21:01:55–21:02:39 读取第 1、3、4 题为 `correct`、第 2 题为 `wrong`，四题均标记“题面完整”，宽屏批改勾叉修复已在真实页面验证。
 
 ## 2026-12-23 视频弹题着色提交按钮漏识别
 
