@@ -75,6 +75,28 @@ class PopupSuccessRankRuntimeTests(unittest.TestCase):
         self.assertEqual(w.quizzes_solved, 0)
         self.assertEqual(w._save_debug.call_args.args[-1], 'popup_result_unconfirmed')
 
+    def test_observed_edge_continue_success_continues_without_missing_submit_stop(self):
+        lines = [line('判断题', 245, 438, 66, 25),
+                 line('正确答案:A', 282, 1269, 107, 24),
+                 line('恭喜你,答对了!你的答题水准超过了99%的同学', 1340, 1331, 448, 23),
+                 line('继续学习', 1840, 1331, 66, 21)]
+        result = PageView(2560, 1528, lines, quiz=detect_quiz(lines, 2560, 1528))
+        self.assertTrue(result.quiz.is_result)
+        self.assertEqual(result.quiz.result_verdict, 'correct')
+        w, frame = worker(result)
+        w._click_line = Mock()
+        w._set_popup_combo = Mock(return_value=(frame, True))
+        w._set_popup_radio = Mock(return_value=(frame, True))
+        w._submit_popup_answer = Mock()
+        w._scan.side_effect = [result, PageView(2560, 1528, [])]
+        w._solve_popup_enumeration(result.quiz, frame)
+        w._set_popup_combo.assert_not_called()
+        w._set_popup_radio.assert_not_called()
+        w._submit_popup_answer.assert_not_called()
+        w._click_line.assert_called_once()
+        self.assertEqual(w._click_line.call_args.args[0].text, '继续学习')
+        self.assertEqual(w.quizzes_solved, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

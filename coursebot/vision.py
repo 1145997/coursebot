@@ -2172,7 +2172,8 @@ def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> O
         paired = []
         for result in feedback:
             if edge_continue(button) and not (
-                _popup_terminal_failure(result.text) and abs(result.cy-button.cy) <= max(result.height, button.height)*.6
+                (_popup_terminal_failure(result.text) or _popup_terminal_success(result.text))
+                and abs(result.cy-button.cy) <= max(result.height, button.height)*.6
                 and result.x1 < button.x0
                 and any(label.x1 < result.x0 and 0 <= result.cy-label.cy <= height*.1 for label in answer_labels)
             ):

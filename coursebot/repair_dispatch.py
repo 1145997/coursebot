@@ -48,6 +48,7 @@ class RepairDelivery:
     state: str
     receipt: Path | None = None
     evidence_dir: Path | None = None
+    attempt: str | None = None
 
 
 @contextmanager
@@ -106,9 +107,18 @@ def _repair_directory(log_dir: Path, thread_id: str, provider: str = "codex") ->
     return log_dir / "repairs"
 
 
+def repair_outcome(receipt: Path, attempt: str) -> str | None:
+    if not isinstance(attempt, str) or not _ATTEMPT.fullmatch(attempt):
+        return None
+    result = _read_receipt(receipt.with_suffix(".result.json"))
+    outcome = result.get("outcome")
+    if result.get("attempt") == attempt and outcome in _OUTCOMES:
+        return outcome
+    return None
+
+
 def _resolved(path: Path, attempt: str) -> bool:
-    result = _read_receipt(path.with_suffix(".result.json"))
-    return result.get("attempt") == attempt and result.get("outcome") in _OUTCOMES
+    return repair_outcome(path, attempt) is not None
 
 
 def _repair_prompt(job: dict, artifacts: dict[str, Path], directory: Path) -> str:
@@ -157,7 +167,7 @@ def _codex_command(configured: str) -> str | None:
     return shutil.which(name)
 
 
-def _source_directory(configured: str) -> Path | None:
+def source_directory(configured: str) -> Path | None:
     if configured:
         candidates = (Path(configured).expanduser().resolve(),)
     else:
@@ -260,15 +270,15 @@ def dispatch_repair(event: dict, thread_id: str, directory: Path, *, smoke: bool
             elapsed = time.time() - updated
             if _resolved(receipt, attempt):
                 if elapsed < _DUPLICATE_WINDOW:
-                    return RepairDelivery("duplicate", receipt)
+                    return RepairDelivery("duplicate", receipt, None, attempt)
             elif state in _RECENT_STATES or elapsed < _FAILED_RETRY_DELAY:
-                return RepairDelivery("duplicate", receipt)
+                return RepairDelivery("duplicate", receipt, None, attempt)
             else:
                 job["attempt"] = attempt
 
         evidence_dir = directory.resolve() / job["attempt"]
         artifacts = write_fault_artifacts(evidence_dir, event, screenshot=screenshot, run_log=run_log)
-        workspace = _source_directory(workspace_path)
+        workspace = source_directory(workspace_path)
         prompt = _repair_prompt(job, artifacts, directory.resolve())
         state = "workspace_missing"
         if workspace is not None:
@@ -301,7 +311,7 @@ def dispatch_repair(event: dict, thread_id: str, directory: Path, *, smoke: bool
                         command.extend([target, prompt])
                         state = _launch_agent(command, workspace, evidence_dir / "codex-output.log", "codex_started")
         _write_receipt(receipt, job, state)
-        return RepairDelivery(state, receipt, evidence_dir)
+        return RepairDelivery(state, receipt, evidence_dir, job["attempt"])
 
 
 def report_failure(settings, log_dir: Path, error: BaseException, *, view=None, navigation=False,

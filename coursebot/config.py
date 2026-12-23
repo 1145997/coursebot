@@ -72,6 +72,7 @@ class Settings:
     experimental_navigation: bool = True
     save_debug_frames: bool = True
     auto_repair: bool = False
+    auto_continue_after_repair: bool = True
     repair_provider: str = "codex"  # codex | dsh
     repair_thread_id: str = ""
     repair_codex_path: str = ""  # Optional absolute path when Explorer does not inherit the Codex CLI PATH.

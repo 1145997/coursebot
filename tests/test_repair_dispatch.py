@@ -55,10 +55,14 @@ class RepairDispatchTests(unittest.TestCase):
         run_log.write_text("2026-11-01 07:08:09,001 [ERROR] unknown error\n", encoding="utf-8")
         screenshot = np.full((32, 32, 3), 220, np.uint8)
         with patch("coursebot.repair_dispatch.subprocess.run", side_effect=queue_event) as run:
-            self.assertEqual(dispatch_repair(self.event, THREAD, self.directory, screenshot=screenshot,
-                                             run_log=run_log).state, "queued")
+            first = dispatch_repair(self.event, THREAD, self.directory, screenshot=screenshot,
+                                    run_log=run_log)
+            self.assertEqual(first.state, "queued")
+            self.assertRegex(first.attempt, r"[0-9a-f]{32}")
             with patch("coursebot.repair_dispatch.time.time", return_value=10**11):
-                self.assertEqual(dispatch_repair(self.event, THREAD, self.directory).state, "duplicate")
+                duplicate = dispatch_repair(self.event, THREAD, self.directory)
+                self.assertEqual(duplicate.state, "duplicate")
+                self.assertEqual(duplicate.attempt, first.attempt)
             run.assert_called_once()
         self.assertEqual(pending_repairs(self.directory)[0]["event"], self.event)
 
@@ -155,6 +159,14 @@ class RepairDispatchTests(unittest.TestCase):
         self.assertEqual(recorded["event"]["frames"][-1], self.event["frames"][-1])
         self.assertEqual(worker.queue.get_nowait()["type"], "stopped")
         self.assertEqual(worker.queue.get_nowait()["type"], "log")
+        repair = worker.queue.get_nowait()
+        self.assertEqual(repair["type"], "repair")
+        self.assertEqual(repair["state"], "queued")
+        self.assertEqual(repair["attempt"], recorded["attempt"])
+        self.assertEqual(repair["receipt"],
+                         str(self.directory / "CourseBot" / "repairs" / THREAD /
+                             f"{self.event['signature']}.json"))
+        self.assertEqual(repair["provider"], "codex")
 
     def test_normal_stop_and_pending_submission_do_not_dispatch(self):
         worker = AutomationWorker(Settings(auto_repair=True, repair_thread_id=THREAD),

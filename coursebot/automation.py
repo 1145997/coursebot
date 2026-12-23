@@ -524,9 +524,15 @@ class AutomationWorker(threading.Thread):
             pending = bool(self._popup_pending_submission is not None or
                            self._exam_progress and self._exam_progress.submission_pending)
             screenshot = self._repair_frame.image if self._repair_frame is not None else None
-            report_failure(self.settings, LOG_DIR, failure, view=self.view, navigation=navigation_failure,
-                           pending_submission=pending, screenshot=screenshot, run_log=self.log_file,
-                           notify=lambda message, level: self._emit("log", text=message, level=level))
+            delivery = report_failure(self.settings, LOG_DIR, failure, view=self.view, navigation=navigation_failure,
+                                      pending_submission=pending, screenshot=screenshot, run_log=self.log_file,
+                                      notify=lambda message, level: self._emit("log", text=message, level=level))
+            if delivery is not None:
+                self._emit("repair", state=delivery.state,
+                           receipt=str(delivery.receipt or ""),
+                           evidence_dir=str(delivery.evidence_dir or ""),
+                           attempt=delivery.attempt or "",
+                           provider=self.settings.repair_provider)
         self._repair_frame = None
 
     def _save_text_diagnostic(self, diagnostic, *, page_key='', question_key='', number='', name='text_input_diagnostic'):

@@ -32,6 +32,7 @@ def main() -> int:
 
     from coursebot.config import LOG_DIR, Settings, ensure_dirs
     from coursebot.repair_dispatch import report_failure
+    from coursebot.repair_resume import AUTO_CONTINUE_FLAG
 
     ensure_dirs()
     try:
@@ -43,7 +44,7 @@ def main() -> int:
     try:
         from coursebot.gui import run_app
 
-        run_app(settings)
+        run_app(settings, continue_after_repair=AUTO_CONTINUE_FLAG in sys.argv[1:])
         return 0
     except Exception as exc:
         LOG_DIR.mkdir(parents=True, exist_ok=True)

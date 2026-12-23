@@ -24,6 +24,12 @@ from .config import CONFIG_PATH, LOG_DIR, Settings, masked_key
 from .llm import LLMClient
 from .ocr import TextOCR
 from .progress_overlay import ProgressOverlay
+from .repair_resume import (
+    WATCHABLE_REPAIR_STATES,
+    launch_repaired_app,
+    prepare_auto_continue,
+    wait_for_repair_result,
+)
 from .vision import analyze_page, annotate_frame, ocr_debug_text, preview_jpeg
 from .windows import (
     Clicker,
@@ -83,6 +89,9 @@ class CourseBotApp:
         self.window_infos: list[WindowInfo] = []
         self.selected_window: WindowInfo | None = None
         self.queue_ok = True
+        self._closing = threading.Event()
+        self._auto_continue_busy = False
+        self._repair_watches: set[tuple[str, str]] = set()
         self._preview_photo: ImageTk.PhotoImage | None = None
         self._preview_image: Image.Image | None = None
         self._preview_ocr: TextOCR | None = None
@@ -221,6 +230,7 @@ class CourseBotApp:
         self.var_preview = tk.BooleanVar(value=s.preview_enabled)
         self.var_debug = tk.BooleanVar(value=s.save_debug_frames)
         self.var_auto_repair = tk.BooleanVar(value=s.auto_repair)
+        self.var_auto_continue = tk.BooleanVar(value=getattr(s, "auto_continue_after_repair", True))
         self.var_repair_provider = tk.StringVar(value=getattr(s, "repair_provider", "codex"))
         self.var_repair_workspace = tk.StringVar(value=getattr(s, "repair_workspace", ""))
         self.var_repair_thread = tk.StringVar(value=getattr(s, "repair_thread_id", ""))
@@ -787,6 +797,16 @@ class CourseBotApp:
                    font=self.font_tiny, fg=MUTED, wraplength=self.px(360), justify="left").grid(
                        row=2, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
         self._toggle_repair_provider()
+        tk.Checkbutton(
+            f, text="修复成功后自动重新打包并继续运行", variable=self.var_auto_continue, font=self.font_small,
+            bg=CARD, fg=TEXT, activebackground=CARD, activeforeground=TEXT, selectcolor=INPUT_BG,
+            highlightthickness=0, bd=0, anchor="w",
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(self.px(10), 0))
+        self.label(
+            f, "需要源码目录和本机 Python。修复成功后会先重新运行全量测试，再自动打包并启动新版本；"
+               "测试或打包失败时保留当前程序，不自动继续。",
+            font=self.font_tiny, fg=MUTED, wraplength=self.px(360), justify="left",
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
 
     def _repair_path_row(self, parent: tk.Widget, row: int, label: str, variable: tk.StringVar,
                          *, directory: bool = False) -> None:
@@ -924,6 +944,7 @@ class CourseBotApp:
         self.var_preview.set(s.preview_enabled)
         self.var_debug.set(s.save_debug_frames)
         self.var_auto_repair.set(s.auto_repair)
+        self.var_auto_continue.set(getattr(s, "auto_continue_after_repair", True))
         self.var_repair_provider.set(getattr(s, "repair_provider", "codex"))
         self.var_repair_workspace.set(getattr(s, "repair_workspace", ""))
         self.var_repair_thread.set(getattr(s, "repair_thread_id", ""))
@@ -980,6 +1001,7 @@ class CourseBotApp:
         s.preview_enabled = bool(self.var_preview.get())
         s.save_debug_frames = bool(self.var_debug.get())
         s.auto_repair = bool(self.var_auto_repair.get())
+        s.auto_continue_after_repair = bool(self.var_auto_continue.get())
         s.repair_provider = self.var_repair_provider.get()
         s.repair_workspace = self.var_repair_workspace.get().strip()
         s.repair_thread_id = self.var_repair_thread.get().strip()
@@ -1391,21 +1413,26 @@ class CourseBotApp:
 
     # ------------------------------------------------------------------ 运行控制
     def start(self, *, verify_exam_only: bool = False, inspect_footer_only: bool = False, inspect_review_only: bool = False,
-              inspect_text_focus_only: bool = False) -> None:
-        if self.running:
+              inspect_text_focus_only: bool = False, automatic: bool = False) -> None:
+        if self.running or self._auto_continue_busy:
             return
         win = self.selected_window
         if not win:
+            if automatic:
+                self._append_log("warning", "自动继续需要目标浏览器窗口，但当前没有可用窗口。")
+                return
             messagebox.showwarning("没有窗口", "请先选择目标浏览器窗口，建议先扫描预览。", parent=self.root)
             return
-        if not self._collect_settings(strict=True):
+        if not self._collect_settings(strict=not automatic):
             return
         if (
             not verify_exam_only and not inspect_footer_only and not inspect_review_only and not inspect_text_focus_only and self.settings.auto_quiz
             and self.settings.llm_mode != "local"
             and not self.settings.api_key
         ):
-            if not messagebox.askyesno(
+            if automatic:
+                self._append_log("warning", "自动继续时未配置 LLM API Key，遇到题目后会停止。")
+            elif not messagebox.askyesno(
                 "未配置 API Key",
                 "自动答题需要 LLM API Key，当前为空。是否仍要开始（遇到题目会停止）？",
                 parent=self.root,
@@ -1483,15 +1510,26 @@ class CourseBotApp:
         self.state_text.configure(text="正在停止…")
         self._sync_progress_overlay()
 
-    def _on_worker_stopped(self, reason: str) -> None:
-        self.running = False
-        self._last_error_reason = reason
+    def _restore_idle_controls(self) -> None:
         self.start_btn.configure(state="normal", bg=ACCENT, text="开始自动学习")
         self.verify_exam_btn.configure(state="normal")
         self.footer_check_btn.configure(state="normal")
         self.review_check_btn.configure(state="normal")
         self.text_focus_check_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled", text="停止  F8")
+
+    def _disable_start_controls(self, text: str = "正在重新打包…") -> None:
+        self.start_btn.configure(state="disabled", bg="#244b36", text=text)
+        self.verify_exam_btn.configure(state="disabled")
+        self.footer_check_btn.configure(state="disabled")
+        self.review_check_btn.configure(state="disabled")
+        self.text_focus_check_btn.configure(state="disabled")
+        self.stop_btn.configure(state="disabled", text="停止  F8")
+
+    def _on_worker_stopped(self, reason: str) -> None:
+        self.running = False
+        self._last_error_reason = reason
+        self._restore_idle_controls()
         self.header_status.configure(text="已停止" if "出错" not in reason else "异常停止", fg=MUTED)
         self.state_text.configure(text="已停止" if "出错" not in reason else "异常停止")
         self.status_dot.configure(fg=MUTED)
@@ -1503,6 +1541,147 @@ class CourseBotApp:
             pass
         self._append_log("warning" if reason else "info", f"自动化结束：{reason}")
         self.worker = None
+
+    # ------------------------------------------------------------------ 自动继续
+    def _resume_after_repair(self, attempts: int = 3) -> None:
+        if self.running or self._auto_continue_busy:
+            return
+        if not getattr(self.settings, "auto_continue_after_repair", True):
+            self._append_log("info", "自动继续功能已关闭，未自动开始学习。")
+            return
+        if not self.selected_window:
+            self.refresh_windows(initial=True)
+        if self.selected_window:
+            self._append_log("success", "修复后的版本已启动，正在自动继续学习。")
+            self.start(automatic=True)
+            return
+        if attempts > 1:
+            self.root.after(1500, lambda: self._resume_after_repair(attempts - 1))
+            return
+        self._append_log("warning", "自动继续失败：未找到目标课程窗口，请手动选择后开始。")
+
+    def _watch_repair(self, msg: dict) -> None:
+        state = str(msg.get("state") or "")
+        receipt = str(msg.get("receipt") or "")
+        attempt = str(msg.get("attempt") or "")
+        if state not in WATCHABLE_REPAIR_STATES or not receipt or not attempt:
+            return
+        key = (receipt, attempt)
+        if key in self._repair_watches:
+            return
+        self._repair_watches.add(key)
+        self._append_log("info", "排障任务已启动，正在等待修复结果；修复成功后会自动重新打包并继续学习。")
+
+        def watch() -> None:
+            error = ""
+            try:
+                outcome = wait_for_repair_result(Path(receipt), attempt, stop_event=self._closing)
+            except Exception as exc:
+                outcome = None
+                error = str(exc)
+            if self._closing.is_set():
+                return
+            self.queue.put({"type": "repair_result", "receipt": receipt, "attempt": attempt,
+                            "outcome": outcome or "", "error": error})
+
+        threading.Thread(target=watch, name="coursebot-repair-watch", daemon=True).start()
+
+    def _on_repair_result(self, msg: dict) -> None:
+        receipt = str(msg.get("receipt") or "")
+        attempt = str(msg.get("attempt") or "")
+        self._repair_watches.discard((receipt, attempt))
+        error = str(msg.get("error") or "")
+        if error:
+            self._append_log("error", f"等待排障结果时出错：{error}")
+            return
+        outcome = str(msg.get("outcome") or "")
+        if not outcome:
+            self._append_log("warning", "等待排障结果超时；自动化未自动继续，请查看排障资料或手动启动。")
+            return
+        labels = {"fixed": "已修复", "unreproduced": "未能复现", "blocked": "排障受阻",
+                  "smoke_received": "冒烟测试已收到"}
+        if outcome != "fixed":
+            self._append_log("warning", f"排障结束：{labels.get(outcome, outcome)}。未自动继续运行。")
+            return
+        self._append_log("success", "排障完成：已修复。")
+        if self.running:
+            self._append_log("warning", "修复结果到达时自动化仍在运行；本次不自动重新打包，修复会在下次启动时生效。")
+            return
+        if not self.var_auto_continue.get():
+            self._append_log("info", "已关闭“修复成功后自动重新打包并继续运行”，未自动继续。")
+            return
+        if self._auto_continue_busy:
+            return
+        self._start_auto_continue()
+
+    def _abort_auto_continue(self, text: str, level: str = "error") -> None:
+        self._auto_continue_busy = False
+        self._restore_idle_controls()
+        if level == "error":
+            self.header_status.configure(text="自动继续失败", fg=DANGER)
+            self.state_text.configure(text="已停止")
+            self.status_dot.configure(fg=DANGER)
+        else:
+            self.header_status.configure(text="已停止", fg=MUTED)
+            self.state_text.configure(text="已停止")
+            self.status_dot.configure(fg=MUTED)
+        self._append_log(level, text)
+
+    def _start_auto_continue(self) -> None:
+        if not self._collect_settings(strict=False):
+            return
+        if not self.settings.auto_continue_after_repair:
+            self._append_log("info", "自动继续设置已关闭，未重新打包。")
+            return
+        try:
+            self.settings.save()
+        except Exception as exc:
+            self._abort_auto_continue(f"保存配置失败，无法自动继续：{exc}")
+            return
+        self._auto_continue_busy = True
+        self._disable_start_controls()
+        self.header_status.configure(text="正在重新打包", fg=WARN)
+        self.state_text.configure(text="正在重新打包…")
+        self.status_dot.configure(fg=WARN)
+        self._append_log("success", "修复成功，正在重新验证并打包新版本，完成后会自动继续学习……")
+        snapshot = copy.copy(self.settings)
+
+        def build() -> None:
+            def log(text: str) -> None:
+                self.queue.put({"type": "log", "level": "info", "text": text})
+
+            try:
+                result = prepare_auto_continue(snapshot, log=log)
+            except Exception as exc:
+                self.queue.put({"type": "auto_continue_done", "ok": False, "error": str(exc)})
+            else:
+                self.queue.put({"type": "auto_continue_done", "ok": True, "build": result})
+
+        threading.Thread(target=build, name="coursebot-auto-build", daemon=True).start()
+
+    def _on_auto_continue_done(self, msg: dict) -> None:
+        if not msg.get("ok"):
+            self._abort_auto_continue("自动重新打包失败：" + str(msg.get("error") or "未知错误"))
+            return
+        build = msg.get("build")
+        if not self.var_auto_continue.get():
+            path = getattr(build, "app_dir", "")
+            self._abort_auto_continue(f"已取消自动继续。修复后的版本保存在 {path or '自动打包目录'}。", "info")
+            return
+        self._collect_settings(strict=False)
+        try:
+            self.settings.save()
+        except Exception as exc:
+            self._abort_auto_continue(f"保存配置失败，无法自动继续：{exc}")
+            return
+        try:
+            launch_repaired_app(build, CONFIG_PATH)
+        except Exception as exc:
+            self._abort_auto_continue(f"启动修复后的版本失败：{exc}")
+            return
+        self._append_log("success", "修复后的版本已启动，正在自动继续学习。")
+        self._auto_continue_busy = False
+        self.on_close()
 
     def _setup_hotkey(self) -> None:
         try:
@@ -1617,6 +1796,12 @@ class CourseBotApp:
                     self.root.lift()
                 except Exception:
                     pass
+        elif kind == "repair":
+            self._watch_repair(msg)
+        elif kind == "repair_result":
+            self._on_repair_result(msg)
+        elif kind == "auto_continue_done":
+            self._on_auto_continue_done(msg)
         elif kind == "stopped":
             self._on_worker_stopped(str(msg.get("reason", "")))
         if kind in {"status", "stats"}:
@@ -1719,6 +1904,7 @@ class CourseBotApp:
             if not messagebox.askyesno("退出", "自动化正在运行，确定停止并退出？", parent=self.root):
                 return
             self.stop_event.set()
+        self._closing.set()
         self.queue_ok = False
         try:
             if self.hotkey:
@@ -1751,7 +1937,9 @@ def cv2_imwrite(path: Path, image) -> bool:
     return bool(cv2.imwrite(str(path), image))
 
 
-def run_app(settings: Settings) -> None:
+def run_app(settings: Settings, *, continue_after_repair: bool = False) -> None:
     root = tk.Tk()
     app = CourseBotApp(root, settings)
+    if continue_after_repair:
+        root.after(800, app._resume_after_repair)
     root.mainloop()

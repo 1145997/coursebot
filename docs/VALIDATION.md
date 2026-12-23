@@ -1,5 +1,13 @@
 # 本轮验证记录
 
+## exp.61 修复后自动继续
+
+弹题成功结果页的「继续学习」按钮右缘略跨正文 72% 边界时，旧版仅按失败结果配对，页面因此被误判为缺少提交按钮。`coursebot/vision.py` 的 `find_popup_result_button` 在 `edge_continue` 配对中同时接受 `_popup_terminal_success`，仍核验局部题型、正确答案、成功短语、按钮位置和无提交入口证据。真实 2560×1528 截图的回归位于 `tests/test_popup_success_rank_result.py` 与 `tests/test_popup_success_rank_runtime.py`。
+
+自动继续在 `coursebot/repair_resume.py` 中实现。排障回执写入 `fixed` 且尝试号匹配后，若当前空闲并勾选「修复成功后自动重新打包并继续运行」，先重跑 `python -m unittest discover -s tests -q`，再调用 `build_auto.ps1` 打包到 `release/auto/<label>`，复制当前 `config.json` 并以 `--continue-after-repair` 启动新程序并关闭旧程序。新程序以无对话框模式自动选择课程窗口并继续；测试、打包或启动失败时保留当前程序。合成 `fixed` 回执的 Tk 测试实际完成了等待、1063 项回归、打包、启动新程序与关闭旧程序，新进程命令行确认含 `--continue-after-repair`。启动时当前浏览器未停留在可识别的课程页，因此真实课程窗口上的自动继续仍未实测。
+
+1063 项 Python 回归、compileall 及 `git diff --check` 通过。手动执行 `build_auto.ps1 -Label exp61-manual` 成功生成 2.0.0-exp.61 本地程序目录（262 MB，无个人配置或日志）。本版未公开推送，公开预发布版仍为 exp.59。
+
 ## exp.60 终止故障筛选补全
 
 实页 `run_20261223_185442.log` 在 18:55:09 选中视频弹题选项 A 后因「弹题未找到提交按钮」终止。exp.59 的标记表未覆盖这一消息，未写入排障回执。exp.60 在保留原有明确标记与 pending 类别的同时，接收来自 `coursebot.automation` 运行时函数的未列出 `NavigationFailed` 终止故障；正常等待、F8/试运行、窗口关闭、LLM 作答失败、上限与旧标记继续不触发。

@@ -1,4 +1,4 @@
-CourseBot v2.0.0-exp.60  Windows 本地实验修复版
+CourseBot v2.0.0-exp.61  Windows 本地实验修复版
 =================================
 
 一、怎么启动
@@ -7,7 +7,7 @@ CourseBot v2.0.0-exp.60  Windows 本地实验修复版
 2. 必须保留 CourseBot.exe 和 _internal 文件夹在同一目录，不要只复制 exe；
 3. 双击 CourseBot.exe。
 
-不需要安装 Python、OpenCV 或 PyInstaller。
+正常运行不需要安装 Python、OpenCV 或 PyInstaller；只有使用「修复成功后自动重新打包并继续运行」时才需要本机 Python 与 PyInstaller。
 
 二、首次使用
 ------------
@@ -18,7 +18,7 @@ CourseBot v2.0.0-exp.60  Windows 本地实验修复版
 5. 运行时本窗口会自动最小化，按 F8 可紧急停止。
 6. 如需查看实时进度，勾选「运行」页的「显示运行进度悬浮窗」；开关即时生效并保存。
    悬浮窗标题可拖动，「主窗口」恢复主界面，「停止 F8」停止学习；右上角 × 仅关闭悬浮窗。
-7. 需要自动排障时打开「排障」页，勾选「故障时自动排障」并选择 Codex 或 DeepSeek Harness。Codex 需填写会话 ID；DeepSeek Harness 默认使用 headless，需先配置该模式可用的模型凭据。排障证据保存到 %LOCALAPPDATA%\CourseBot\repairs，截图可能包含页面信息。
+7. 需要自动排障时打开「排障」页，勾选「故障时自动排障」并选择 Codex 或 DeepSeek Harness。Codex 需填写会话 ID；DeepSeek Harness 默认使用 headless，需先配置该模式可用的模型凭据。如需修复成功后自动继续，勾选「修复成功后自动重新打包并继续运行」，填写源码目录并确保本机有 Python/PyInstaller。排障证据保存到 %LOCALAPPDATA%\CourseBot\repairs，截图可能包含页面信息。
 
 首次运行会在 CourseBot.exe 同级目录生成：
 - config.json：设置和 API Key（明文，不要外传）
@@ -43,7 +43,7 @@ CourseBot v2.0.0-exp.60  Windows 本地实验修复版
 4. F8 失效：可能被其他软件占用，用界面“停止”按钮。
 5. 换电脑：整个文件夹一起复制，config.json 和 logs 会跟随。
 
-版本：2.0.0-exp.60
+版本：2.0.0-exp.61
 构建日期：2026-12-23
 
 

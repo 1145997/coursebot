@@ -71,6 +71,42 @@ class PopupSuccessRankResultTests(unittest.TestCase):
                 self.assertIsNone(find_popup_result_button(lines, 1400, 1000))
                 self.assertFalse(detect_quiz(lines, 1400, 1000).is_result)
 
+    def test_observed_edge_continue_success_is_a_correct_result(self):
+        # 实际 2560×1528 截图的 OCR 几何：继续学习按钮右半跨过正文 72% 边界。
+        marker = line('判断题', 245, 438, 66, 25)
+        answer = line('正确答案:A', 282, 1269, 107, 24)
+        feedback = line('恭喜你,答对了!你的答题水准超过了99%的同学', 1340, 1331, 448, 23)
+        button = line('继续学习', 1840, 1331, 66, 21)
+        lines = [marker, answer, feedback, button]
+        self.assertIs(find_popup_result_button(lines, 2560, 1528), button)
+        result = detect_quiz(lines, 2560, 1528)
+        self.assertTrue(result.is_result)
+        self.assertEqual(result.result_verdict, 'correct')
+        self.assertEqual(result.options, [])
+        self.assertIsNone(result.submit)
+        self.assertIs(result.next_button, button)
+
+    def test_edge_continue_success_still_requires_local_evidence_and_guards(self):
+        for change in ('marker_missing', 'marker_below', 'answer_missing', 'answer_right',
+                       'feedback_sentence', 'button_inside_margin', 'button_above', 'submit'):
+            with self.subTest(change=change):
+                marker = line('判断题', 245, 438, 66, 25)
+                answer = line('正确答案:A', 282, 1269, 107, 24)
+                feedback = line('恭喜你,答对了!你的答题水准超过了99%的同学', 1340, 1331, 448, 23)
+                button = line('继续学习', 1840, 1331, 66, 21)
+                if change == 'marker_missing': marker = None
+                elif change == 'marker_below': marker = line('判断题', 245, 1340, 66, 25)
+                elif change == 'answer_missing': answer = None
+                elif change == 'answer_right': answer = line('正确答案:A', 1900, 1269, 107, 24)
+                elif change == 'feedback_sentence': feedback.text = feedback.text + '，请继续努力'
+                elif change == 'button_inside_margin': button = line('继续学习', 1870, 1331, 66, 21)
+                elif change == 'button_above': button = line('继续学习', 1840, 900, 66, 21)
+                else: lines = [marker, answer, feedback, button, line('提交', 1700, 1331, 70, 22)]
+                if change != 'submit':
+                    lines = [item for item in (marker, answer, feedback, button) if item is not None]
+                self.assertIsNone(find_popup_result_button(lines, 2560, 1528))
+                self.assertFalse(detect_quiz(lines, 2560, 1528).is_result)
+
 
 if __name__ == '__main__':
     unittest.main()
