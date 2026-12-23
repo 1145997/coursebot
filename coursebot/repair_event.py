@@ -52,6 +52,40 @@ _NAVIGATION_MARKERS = (
     ("chapter_footer_missing", "正文连续滚动无变化，但未确认下一节按钮"),
     ("chapter_footer_missing", "长正文查找达到上限，尚未确认页尾导航"),
 )
+# These terminal stops are normal outcomes, environment/user conditions, or
+# model/configuration limits. Do not start a code-repair task for them.
+_EXPECTED_NAVIGATION_STOPS = (
+    "目标浏览器窗口已关闭",
+    "目标窗口已关闭或最小化",
+    "未检测到视频播放器",
+    "用户停止",
+    "模型无法纠正历史错误",
+    "已经达到连续学习上限",
+    "批改仍未读齐",
+    "登录错误引用了",
+    "测验未达到及格线",
+    "测验未及格，已用完",
+    "重做答案与上一轮完全相同",
+    "模型等待期间文本框内容已变化",
+    "已确认上次提交，等待确认框消失",
+    "上次提交仍无新的批改或完成证据",
+    "上次提交结果尚未确认",
+    "等待平台反馈",
+    "组合 ",
+    "当前有遮罩弹窗",
+    "当前测验身份或完整清单未确认",
+    "当前须完整显示唯一待检查的填空编辑器",
+    "当前未识别到章节测验",
+    "当前页未识别到章节测验",
+    "章节测验 LLM 答题失败",
+    "LLM 答题失败",
+    "LLM 答案与页面选项不匹配",
+    "章节测验 LLM 答案与选项不匹配",
+    "视频弹题所有可选答案组合均已尝试",
+    "弹题数量超过上限",
+    "答题数量超过上限",
+    "同一测验进度连续两次恢复失败",
+)
 _OPERATIONAL_EXCEPTIONS = frozenset((
     "StopAutomation", "NavigationFailed", "ForegroundRecheck", "ExamRecoveryWait", "ExamModelResponseWait",
     "LLMError", "LLMStalledError", "RepeatedRejectedAnswer", "OcrError",
@@ -62,9 +96,10 @@ _EXCEPTION_KINDS = frozenset((
     "ValueError", "ZeroDivisionError",
 ))
 _CATEGORIES = (frozenset(category for category, _ in _NAVIGATION_MARKERS)
-               | _PENDING_STOP_CATEGORIES | {"unexpected_exception"})
+               | _PENDING_STOP_CATEGORIES | {"unexpected_exception", "navigation_stopped"})
 _EVIDENCE_KINDS = frozenset(_KINDS.values()) | {"unknown"}
 _LABEL_STATES = frozenset(("true_label", "false_label", "present", "missing"))
+_SPECIAL_FUNCTIONS = frozenset(("<module>", "<lambda>", "<listcomp>", "<genexpr>"))
 
 
 def _frames(error: BaseException) -> list[dict[str, Any]]:
@@ -89,22 +124,46 @@ def _frames(error: BaseException) -> list[dict[str, Any]]:
     return frames[-8:]
 
 
+def _message(error: BaseException) -> str:
+    return error.args[0] if error.args and type(error.args[0]) is str else ""
+
+
 def _navigation_failure(error: BaseException) -> tuple[str, list[dict[str, Any]]] | None:
     # The worker wraps terminal stops with explicit causes. Match the underlying
     # constant at a CourseBot raise site, never a substring of a page or server response.
+    chain: list[BaseException] = []
+    current = error
     for _ in range(8):
-        message = error.args[0] if error.args and type(error.args[0]) is str else ""
+        chain.append(current)
+        if current.__cause__ is None:
+            break
+        current = current.__cause__
+    for item in chain:
+        message = _message(item)
         matched = next((category for category, prefix in _NAVIGATION_MARKERS
                         if message.startswith(prefix)), None)
         if matched is None and _POPUP_PENDING_STOP.fullmatch(message):
             matched = "popup_feedback_unconfirmed"
         if matched:
-            frames = _frames(error)
+            frames = _frames(item)
             if frames and frames[-1]["file"] == "coursebot/automation.py":
                 return matched, frames
-        if error.__cause__ is None:
-            break
-        error = error.__cause__
+    for item in chain:
+        if any(name in _OPERATIONAL_EXCEPTIONS and name != "NavigationFailed"
+               for name in (kind.__name__ for kind in type(item).__mro__)):
+            return None
+    # Any other runtime NavigationFailed is a terminal recognition/automation
+    # failure. Only real worker functions qualify; test and module-level stops
+    # stay filtered by their exact expected messages.
+    for item in reversed(chain):
+        if not any(kind.__name__ == "NavigationFailed" for kind in type(item).__mro__):
+            continue
+        if _message(item).startswith(_EXPECTED_NAVIGATION_STOPS):
+            return None
+        frames = _frames(item)
+        if (frames and frames[-1]["file"] == "coursebot/automation.py"
+                and frames[-1]["function"] not in _SPECIAL_FUNCTIONS):
+            return "navigation_stopped", frames
     return None
 
 

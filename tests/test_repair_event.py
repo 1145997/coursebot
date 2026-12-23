@@ -18,11 +18,26 @@ class NavigationFailed(Exception):
     pass
 
 
+class LLMError(RuntimeError):
+    pass
+
+
 def capture(error, *, cause=None, filename="coursebot/automation.py"):
     # Use a project traceback frame without importing and starting the UI.
     code = compile("raise current from previous", str(ROOT / filename), "exec")
     try:
         exec(code, {"current": error, "previous": cause})
+    except Exception as caught:
+        return caught
+
+
+def capture_in_function(error, *, cause=None, filename="coursebot/automation.py", function="stop"):
+    # A real worker failure is raised inside a function, not at module import.
+    code = compile(f"def {function}():\n    raise current from previous", str(ROOT / filename), "exec")
+    namespace = {"current": error, "previous": cause}
+    exec(code, namespace)
+    try:
+        namespace[function]()
     except Exception as caught:
         return caught
 
@@ -79,6 +94,68 @@ class RepairEventTests(unittest.TestCase):
         self.assertIsNone(build_event(error, view, navigation=True))
         self.assertIsNone(build_event(capture(NavigationFailed(BOTTOM), filename="tests/third_party.py"),
                                       exam_view(), navigation=True))
+
+    def test_unlisted_terminal_navigation_failure_is_reported(self):
+        for message in (
+            "弹题未找到提交按钮",
+            "页面正文未完整加载，未确认任务类型，停止输入",
+            "章节测验仍缺第 1 题，未提交；已保留已有选择",
+            "文本控件输入/读回未确认：未确认焦点属于本题同一编辑器，未输入；未提交",
+            "章节测验未能完成：未找到全部题目或提交按钮",
+        ):
+            with self.subTest(message=message):
+                event = build_event(capture_in_function(NavigationFailed(message)), navigation=True)
+                self.assertEqual(event["category"], "navigation_stopped")
+                self.assertEqual(event["frames"], [
+                    {"file": "coursebot/automation.py", "function": "stop", "line": 2},
+                ])
+                self.assertEqual(validate_event(event), event)
+                self.assertNotIn(message, json.dumps(event, ensure_ascii=False))
+
+    def test_wrapped_unknown_navigation_failure_uses_the_deepest_cause(self):
+        cause = capture_in_function(NavigationFailed("弹题未找到提交按钮"), function="inner")
+        error = capture_in_function(NavigationFailed(STOP), cause=cause, function="outer")
+        event = build_event(error, navigation=True)
+        self.assertEqual(event["category"], "navigation_stopped")
+        self.assertEqual(event["frames"], [
+            {"file": "coursebot/automation.py", "function": "inner", "line": 2},
+        ])
+
+    def test_expected_runtime_navigation_stops_are_not_repair_events(self):
+        for message in (
+            "目标浏览器窗口已关闭，请重新选择课程窗口",
+            "目标窗口已关闭或最小化，自动化停止。",
+            "未检测到视频播放器，可能本节没有视频。请手动切换后重新启动。",
+            "模型无法纠正历史错误",
+            "已经达到连续学习上限",
+            "批改仍未读齐，未开始下一轮作答",
+            f"登录错误引用了「{BOTTOM}」",
+            "测验未及格，已用完 3/3 轮重做；保留批改和排除记录",
+            "重做答案与上一轮完全相同，未重复提交；请检查模型或手动作答",
+            "模型等待期间文本框内容已变化，保留当前值，未覆盖",
+            "已确认上次提交，等待确认框消失，未重复确认或提交",
+            "上次提交仍无新的批改或完成证据，继续等待结果，未重复提交",
+            "上次提交结果尚未确认，继续等待平台反馈，未重复提交",
+            "章节测验 LLM 答案与选项不匹配",
+            "视频弹题所有可选答案组合均已尝试，仍提示回答错误",
+            "弹题数量超过上限",
+            "答题数量超过上限",
+            STOP,
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(build_event(
+                    capture_in_function(NavigationFailed(message)), navigation=True))
+        cause = capture_in_function(LLMError("temporary model failure"), function="model")
+        error = capture_in_function(NavigationFailed("弹题未找到提交按钮"), cause=cause)
+        self.assertIsNone(build_event(error, navigation=True))
+        self.assertIsNone(build_event(
+            capture_in_function(NavigationFailed("弹题未找到提交按钮")),
+            navigation=True, pending_submission=True))
+        self.assertIsNone(build_event(
+            capture(NavigationFailed("弹题未找到提交按钮")), navigation=True))
+        self.assertIsNone(build_event(
+            capture_in_function(NavigationFailed("弹题未找到提交按钮"),
+                                filename="tests/third_party.py"), navigation=True))
 
     def test_terminal_unknown_submission_is_reported_with_pending_preserved(self):
         for message, category in (
