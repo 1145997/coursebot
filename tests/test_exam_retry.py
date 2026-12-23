@@ -234,6 +234,15 @@ class FeedbackVisionTests(unittest.TestCase):
         self.assertEqual(feedback[0].answer, ['A'])
         self.assertEqual(feedback[0].verdict, 'wrong')
 
+    def test_grading_mark_beyond_72_percent_is_read(self):
+        image = np.full((1000, 1400, 3), 255, np.uint8)
+        anchor = line('我的答案:A', 100, 600, 110)
+        cv2.line(image, (1022, 606), (1034, 618), (0, 180, 0), 5)
+        cv2.line(image, (1034, 618), (1052, 590), (0, 180, 0), 5)
+        feedback = read_exam_feedback(image, [anchor], [question()], 1400)
+        self.assertEqual(feedback[0].verdict, 'correct')
+        self.assertEqual(feedback[0].answer, ['A'])
+
 
 class RetryLLMTests(unittest.TestCase):
     def client(self, reply):

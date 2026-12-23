@@ -1791,7 +1791,7 @@ def _single_blank_review_block(image: np.ndarray, lines: list[OcrLine], question
                   anchor.x0:text_right]
     if (below.size == 0 or np.count_nonzero(cv2.cvtColor(below, cv2.COLOR_BGR2GRAY) < 160) >= 12):
         return None
-    body_right = min(box[2], int(width*.72))
+    body_right = min(box[2], int(width*.79))
     overall, overall_evidence = _answer_feedback_mark(image, anchor, body_right, reject_conflicts=True)
     individual, individual_evidence = _answer_feedback_mark(image, label, body_right, reject_conflicts=True)
     if overall not in {'wrong', 'correct', 'partial'} or individual != overall:
@@ -1835,7 +1835,9 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
         if question is None:
             continue
         review_lines = lines
-        body_right = int(width*.72)
+        # Grading marks sit beyond 72% on wide course pages. Keep them in the
+        # scan while stopping before the right-hand directory (about 80%).
+        body_right = int(width*.79)
         mark_options = {}
         if question.case_identity:
             region = question.case_review_region_bounds
@@ -2109,6 +2111,95 @@ def _popup_marker(lines: list[OcrLine], width: int, submit: OcrLine | None) -> O
                {"判断题", "单选题", "多选题", "不定项选择题"} and
                line.x0 < width * .65 and line.y1 < submit.y0]
     return max(markers, key=lambda line: line.y0) if markers else None
+
+
+_POPUP_SUBMIT_NAMES = ("提交答案", "提交试卷", "确认提交", "保存并提交", "提交", "交卷")
+
+
+def _popup_question_marker(
+    lines: list[OcrLine], width: int, before_y: int | None = None
+) -> OcrLine | None:
+    markers = [line for line in lines if compact_text(line.text) in
+               {"判断题", "单选题", "多选题", "不定项选择题"} and
+               line.x0 < width * .65 and (before_y is None or line.y1 < before_y)]
+    return max(markers, key=lambda line: line.y0) if markers else None
+
+
+def _recover_popup_submit_line(
+    image: np.ndarray,
+    quiz: QuizView,
+    marker: OcrLine,
+    reader: Callable[[np.ndarray], list[OcrLine]] | None,
+) -> OcrLine | None:
+    """只从弹层实际着色的按钮区补读提交文字，不按位置猜按钮。"""
+    if not reader or quiz.submit is not None or not quiz.options or image is None:
+        return None
+    h, w = image.shape[:2]
+    if h <= 0 or w <= 0 or image.ndim != 3 or image.shape[2] != 3:
+        return None
+    option_top = min(option.line.y0 for option in quiz.options)
+    if marker.y0 >= option_top:
+        return None
+    margin = max(24, marker.height * 2)
+    rx0 = max(0, min(marker.x0, min(option.line.x0 for option in quiz.options)) - margin)
+    rx1 = min(w, int(w * .78))
+    ry0 = max(0, marker.y0 - max(2, marker.height // 3))
+    ry1 = min(h, int(h * .97))
+    if rx1 - rx0 < max(40, int(w * .05)) or ry1 - ry0 < max(40, int(h * .05)):
+        return None
+    roi = image[ry0:ry1, rx0:rx1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    colored = ((hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 175) &
+               (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 100)).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(colored, 8)
+    if count <= 1:
+        return None
+    roih, roiw = colored.shape
+    wanted = {compact_text(name) for name in _POPUP_SUBMIT_NAMES}
+    min_width = max(24, int(w * .012))
+    min_height = max(12, int(h * .010))
+    min_area = max(160, int(w * h * .00004))
+    max_area = max(6000, int(w * h * .03))
+    candidates = []
+    for x, y, bw, bh, area in stats[1:]:
+        x, y, bw, bh, area = (int(value) for value in (x, y, bw, bh, area))
+        if x <= 1 or y <= 1 or x + bw >= roiw - 1 or y + bh >= roih - 1:
+            continue
+        if bw < min_width or bh < min_height or area < min_area or area > max_area:
+            continue
+        ratio = bw / max(1, bh)
+        if not 1.4 <= ratio <= 6.0 or area / max(1, bw * bh) < .45:
+            continue
+        candidates.append((area, x, y, bw, bh))
+    recovered = []
+    for _, x, y, bw, bh in sorted(candidates, reverse=True)[:6]:
+        pad = max(2, min(6, min(bw, bh) // 8))
+        cx0, cy0 = max(0, x - pad), max(0, y - pad)
+        cx1, cy1 = min(roiw, x + bw + pad), min(roih, y + bh + pad)
+        crop = roi[cy0:cy1, cx0:cx1]
+        if crop.size == 0:
+            continue
+        try:
+            focused = reader(crop)
+        except Exception:
+            continue
+        matches = []
+        for line in focused or []:
+            if not isinstance(line, OcrLine) or compact_text(line.text) not in wanted:
+                continue
+            if not (0 < line.x0 < line.x1 < crop.shape[1] - 1 and
+                    0 < line.y0 < line.y1 < crop.shape[0] - 1):
+                continue
+            lx0, ly0 = line.x0 + cx0, line.y0 + cy0
+            lx1, ly1 = line.x1 + cx0, line.y1 + cy0
+            if lx0 < x - 1 or ly0 < y - 1 or lx1 > x + bw + 1 or ly1 > y + bh + 1:
+                continue
+            matches.append((line, lx0, ly0, lx1, ly1))
+        if len(matches) == 1:
+            line, lx0, ly0, lx1, ly1 = matches[0]
+            recovered.append(OcrLine(line.text, line.score,
+                rx0 + lx0, ry0 + ly0, rx0 + lx1, ry0 + ly1))
+    return recovered[0] if len(recovered) == 1 else None
 
 
 def _popup_terminal_failure(text: str) -> bool:
@@ -2466,6 +2557,18 @@ def analyze_page(
     if not view.exam.detected:
         view.quiz = detect_quiz(lines, w, h)
         marker = _popup_marker(lines, w, view.quiz.submit)
+        if (popup_reader and view.quiz.detected and view.quiz.options
+                and view.quiz.submit is None):
+            header = marker or _popup_question_marker(
+                lines, w, min(option.line.y0 for option in view.quiz.options))
+            if header is not None:
+                recovered_submit = _recover_popup_submit_line(
+                    image, view.quiz, header, popup_reader)
+                if recovered_submit is not None:
+                    lines = lines + [recovered_submit]
+                    view.quiz = detect_quiz(lines, w, h)
+                    view.lines = lines
+                    marker = _popup_marker(lines, w, view.quiz.submit)
         suspect_judgment = view.quiz.kind == "判断题" and any(
             compact_text(option.text) not in {"对", "错", "正确", "错误", "是", "否"} or
             (view.quiz.submit and option.line.height > view.quiz.submit.height * 1.8)

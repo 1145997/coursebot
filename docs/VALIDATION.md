@@ -1,5 +1,21 @@
 # 本轮验证记录
 
+## exp.62 宽屏批改勾叉漏读与终止故障漏报
+
+实页 `run_20261223_202427.log` 运行于自动继续在 20:24 启动的新版本：视频完成后，4 道章节测验题提交，平台判定未达到及格线并显示逐题红叉/绿钩。`20261223_203930_exam_recovery_stalled.png` 与 `exam_review_latest.json` 显示 4 道题批改均为 `unknown`，程序回顶重扫两次后于 20:39:30 停止。截图尺寸 2560×1528，红叉位于 x=1859–1878，绿钩位于 x=1855–1883；旧扫描上限 `int(width*.72)=1843` 全部漏掉，右侧目录勾位于 x≥2085，79% 上限为 2022，可包含批改勾叉并排除目录。
+
+`coursebot/vision.py` 将 `_single_blank_review_block` 与 `read_exam_feedback` 的 `body_right` 由 `int(width*.72)` 放宽为 `int(width*.79)`；`coursebot/repair_event.py` 从 `_EXPECTED_NAVIGATION_STOPS` 移除「批改仍未读齐」，使外层「同一测验进度连续两次恢复失败」的终止原因重新进入 `navigation_stopped` 排障；外层仍保留，单独等待和提交后等待不会触发。新增/调整 `tests/test_exam_retry.py` 与 `tests/test_repair_event.py` 覆盖宽屏批改勾叉与终止故障转交。`tests/test_repair_event.py` 13 项、`tests/test_exam_retry.py` 63 项、`tests/test_single_blank_review_block.py` 10 项通过；完整回归 1070 项通过，compileall 与 `git diff --check` 通过。
+
+20:18 的视频弹题由 DSH 修复并写入 `fixed` 回执后，自动继续在 20:24 重新打包并启动了 `release/auto/auto-20261223-202358`；自动继续在真实课程窗口上的链路已实际执行。本次故障发生在该新版本进程中，批改勾叉的修复仍需在启动新版本后于真实页面验证。
+
+## 2026-12-23 视频弹题着色提交按钮漏识别
+
+实页 `run_20261223_200114.log` 在 20:18:32 将视频弹题识别为判断题、A/B 两个选项；20:18:33 先点击选中 A，随后因 `submit is None` 报「弹题未找到提交按钮」终止，故障报告记录 `submit_visible=false`。同一张 2560×1528 原图用生产 OCR 离线回放复现：全屏 OCR 返回 84 行，确无「提交」，但弹层右下角实际存在蓝紫着色胶囊按钮，按钮局部 OCR 可稳定读到「提交」。
+
+`coursebot/vision.py` 在弹题已识别出题型与选项、但全屏漏掉提交按钮时，只从题型标题下方至正文 78% 宽度的弹层区域找蓝紫色闭合着色块，按按钮尺寸/长宽比/填充率筛选后，对真实按钮裁剪区单独 OCR；仅当文字完整位于该着色块内且精确匹配既有提交按钮名称时才补回提交控件，否则不猜测。`coursebot/automation.py` 将缺少提交按钮的检查提前到改选选项之前，避免再次只选中 A 后停止。
+
+原图离线回放（未执行页面点击、提交或进度操作）：扫描恢复 `判断题`、`A 对`、`B 错` 及提交文字框 `(1854,1330)-(1892,1351)`，中心 `(1873,1340)`；`_popup_submit_present` 复核按钮仍在。新增 `tests/test_popup_submit_recovery.py` 覆盖着色按钮补读、错误文字/越界/歧义拒绝、无关色块不触发 OCR 及缺提交按钮不改选。1068 项 Python 回归、compileall 与 `git diff --check` 通过；真实课程页面未操作。
+
 ## exp.61 修复后自动继续
 
 弹题成功结果页的「继续学习」按钮右缘略跨正文 72% 边界时，旧版仅按失败结果配对，页面因此被误判为缺少提交按钮。`coursebot/vision.py` 的 `find_popup_result_button` 在 `edge_continue` 配对中同时接受 `_popup_terminal_success`，仍核验局部题型、正确答案、成功短语、按钮位置和无提交入口证据。真实 2560×1528 截图的回归位于 `tests/test_popup_success_rank_result.py` 与 `tests/test_popup_success_rank_runtime.py`。

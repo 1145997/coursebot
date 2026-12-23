@@ -4898,6 +4898,9 @@ class AutomationWorker(threading.Thread):
             self._log(
                 f"题目：{(current.question or '（题干未识别）')[:160].replace(chr(10), ' ')}"
             )
+            if not current.submit:
+                self._stop_reason = "弹题未找到提交按钮"
+                raise NavigationFailed(self._stop_reason)
 
             solved = False
             next_quiz: QuizView | None = None
@@ -4924,10 +4927,6 @@ class AutomationWorker(threading.Thread):
                         )
                         self._log(self._stop_reason, "error")
                         raise NavigationFailed(self._stop_reason)
-                submit = current.submit
-                if not submit:
-                    self._stop_reason = "弹题未找到提交按钮"
-                    raise NavigationFailed(self._stop_reason)
                 frame, result, found = self._submit_popup_answer(current)
                 if result == "unknown":
                     if self._popup_pending_submission is None:

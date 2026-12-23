@@ -84,7 +84,7 @@ class RepairEventTests(unittest.TestCase):
 
     def test_expected_stops_and_pending_submission_are_not_repair_events(self):
         for text in ["目标浏览器窗口已关闭，请重新选择课程窗口", "模型无法纠正历史错误",
-                     "已经达到连续学习上限", "批改仍未读齐，未开始下一轮作答",
+                     "已经达到连续学习上限",
                      f"登录错误引用了「{BOTTOM}」", STOP]:
             self.assertIsNone(build_event(capture(NavigationFailed(text)), exam_view(), navigation=True))
         error = capture(NavigationFailed(BOTTOM))
@@ -102,6 +102,7 @@ class RepairEventTests(unittest.TestCase):
             "章节测验仍缺第 1 题，未提交；已保留已有选择",
             "文本控件输入/读回未确认：未确认焦点属于本题同一编辑器，未输入；未提交",
             "章节测验未能完成：未找到全部题目或提交按钮",
+            "批改仍未读齐（缺第 1,2,3,4 题），保留已读记录；未开始下一轮作答",
         ):
             with self.subTest(message=message):
                 event = build_event(capture_in_function(NavigationFailed(message)), navigation=True)
@@ -121,6 +122,20 @@ class RepairEventTests(unittest.TestCase):
             {"file": "coursebot/automation.py", "function": "inner", "line": 2},
         ])
 
+    def test_terminal_exam_review_wrapper_uses_the_runtime_review_failure(self):
+        cause = capture_in_function(
+            NavigationFailed("批改仍未读齐（缺第 1,2,3,4 题），保留已读记录；未开始下一轮作答"),
+            function="review")
+        error = capture_in_function(
+            NavigationFailed("同一测验进度连续两次恢复失败，已停止自动滚动并保留选择；"
+                             "原因：批改仍未读齐（缺第 1,2,3,4 题），保留已读记录；未开始下一轮作答"),
+            cause=cause, function="recover")
+        event = build_event(error, navigation=True)
+        self.assertEqual(event["category"], "navigation_stopped")
+        self.assertEqual(event["frames"], [
+            {"file": "coursebot/automation.py", "function": "review", "line": 2},
+        ])
+
     def test_expected_runtime_navigation_stops_are_not_repair_events(self):
         for message in (
             "目标浏览器窗口已关闭，请重新选择课程窗口",
@@ -128,7 +143,6 @@ class RepairEventTests(unittest.TestCase):
             "未检测到视频播放器，可能本节没有视频。请手动切换后重新启动。",
             "模型无法纠正历史错误",
             "已经达到连续学习上限",
-            "批改仍未读齐，未开始下一轮作答",
             f"登录错误引用了「{BOTTOM}」",
             "测验未及格，已用完 3/3 轮重做；保留批改和排除记录",
             "重做答案与上一轮完全相同，未重复提交；请检查模型或手动作答",
