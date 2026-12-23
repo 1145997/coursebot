@@ -32,6 +32,24 @@ class PopupResultScopeTests(unittest.TestCase):
         lines = [line('回答正确', 450, 500, 160, 28), line('继续', 700, 500, 90, 30)]
         self.assertIs(find_popup_result_button(lines, WIDTH, HEIGHT), lines[1])
 
+    def test_observed_player_edge_button_requires_local_failure_and_answer_label(self):
+        marker = line('多选题', 246, 382, 65, 25)
+        answer = line('正确答案：A', 281, 1213, 159, 23)
+        feedback = line('α真遗憾，再接再厉！', 1423, 1272, 203, 26)
+        button = line('继续学习', 1839, 1273, 68, 24)
+        lines = [marker, answer, feedback, button]
+        self.assertIs(find_popup_result_button(lines, 2560, 1528), button)
+        self.assertEqual(detect_quiz(lines, 2560, 1528).result_verdict, 'wrong')
+        for rejected in (
+            [marker, feedback, button],
+            [answer, feedback, button],
+            [marker, answer, line('参考资料：真遗憾，再接再厉！', 1423, 1272, 203, 26), button],
+            [marker, answer, feedback, line('继续学习', 1870, 1273, 68, 24)],
+            [marker, answer, feedback, line('继续学习', 1839, 1330, 68, 24)],
+            lines + [line('提交', 1689, 1275, 70, 22)],
+        ):
+            self.assertIsNone(find_popup_result_button(rejected, 2560, 1528))
+
     def test_observed_lecture_answer_and_completion_rule_are_not_a_result(self):
         lines = [line('完成条件', 438, 458, 96, 30),
                  line('观看时长需≥总时长的90%(未完成任务点前,当前视频不可拖拽、观看时不可离开或将页面最小化)',

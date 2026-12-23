@@ -24,10 +24,12 @@ from .editor_capture import read_editor_frame_value
 from .editor_caret import read_editor_caret
 from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
-from .config import LOG_DIR, Settings, masked_key
+from .config import BASE_DIR, LOG_DIR, Settings, masked_key
+from .choice_strategy import ChoiceDecision, ChoiceQuestion, LocalAnswerBank, choose_before_model
 from .llm import LLMClient, LLMError, LLMStalledError
 from .exam_retry import ExamRetryMemory, MultiAnswersExhausted, SINGLE_KINDS, question_identity, text_identity
 from .ocr import OcrError, OcrLine, TextOCR
+from .repair_dispatch import report_failure
 from .vision import (
     ExamQuestion,
     PageView,
@@ -99,6 +101,7 @@ class ExamProgress:
     total: int | None = None
     answered: dict[str, set[str]] = field(default_factory=dict)
     plans: dict[str, list[str]] = field(default_factory=dict)
+    plan_questions: dict[str, ChoiceQuestion] = field(default_factory=dict)
     counted: set[str] = field(default_factory=set)
     seen: set[str] = field(default_factory=set)
     selection_failures: dict[str, int] = field(default_factory=dict)
@@ -215,11 +218,14 @@ class AutomationWorker(threading.Thread):
         self.capture: ScreenCapture | None = None
         self.ocr: TextOCR | None = None
         self.llm = LLMClient(settings)
+        self._answer_bank: LocalAnswerBank | None = None
+        self._answer_bank_loaded = False
         self.clicker = Clicker(dry_run=settings.dry_run)
         self.logger = logging.getLogger(f"coursebot.{uuid.uuid4().hex[:8]}")
         self.log_file: Path | None = None
         self._handler: logging.Handler | None = None
         self.view: PageView | None = None
+        self._repair_frame: Frame | None = None
         self.sections = []
         self.current_idx: int | None = None
         self.current_key: str | None = None
@@ -349,11 +355,15 @@ class AutomationWorker(threading.Thread):
         last: Exception | None = None
         for _ in range(3):
             try:
-                return self.capture.grab()
+                repair_capture = self.settings.auto_repair and is_foreground(self.window.hwnd)
+                frame = self.capture.grab()
+                if repair_capture and is_foreground(self.window.hwnd):
+                    self._repair_frame = frame
+                return frame
             except Exception as exc:
                 last = exc
                 self._sleep(0.3)
-        raise RuntimeError(f"无法截取目标窗口：{last}")
+        raise RuntimeError(f"无法截取目标窗口：{last}") from last
 
     def _new_browser_reader(self):
         reader = BrowserAccessibility(self.window)
@@ -459,6 +469,8 @@ class AutomationWorker(threading.Thread):
 
     # ------------------------------------------------------------------ 启动
     def run(self) -> None:
+        failure = None
+        navigation_failure = False
         try:
             self._setup_logging()
             self._log(f"自动化启动；窗口：{self.window.label()}")
@@ -495,15 +507,27 @@ class AutomationWorker(threading.Thread):
         except StopAutomation:
             self._log("自动化已停止")
         except NavigationFailed as exc:
+            failure, navigation_failure = exc, True
             self._stop_reason = str(exc)
             self._log(str(exc), "error")
         except Exception as exc:
+            failure = exc
             self._stop_reason = f"运行出错：{exc}"
             self._log(f"运行出错：{exc}", "error")
             self.logger.error(traceback.format_exc())
         finally:
             self._cleanup()
             self._emit("stopped", reason=self._stop_reason)
+        if failure is not None and not self.stop_event.is_set() and not self.settings.dry_run and not (
+            self.inspect_footer_only or self.inspect_review_only or self.inspect_text_focus_only or self.verify_exam_only
+        ):
+            pending = bool(self._popup_pending_submission is not None or
+                           self._exam_progress and self._exam_progress.submission_pending)
+            screenshot = self._repair_frame.image if self._repair_frame is not None else None
+            report_failure(self.settings, LOG_DIR, failure, view=self.view, navigation=navigation_failure,
+                           pending_submission=pending, screenshot=screenshot, run_log=self.log_file,
+                           notify=lambda message, level: self._emit("log", text=message, level=level))
+        self._repair_frame = None
 
     def _save_text_diagnostic(self, diagnostic, *, page_key='', question_key='', number='', name='text_input_diagnostic'):
         if not isinstance(diagnostic, dict) or not diagnostic:
@@ -677,6 +701,7 @@ class AutomationWorker(threading.Thread):
         self._log(f"识别引擎就绪，日志：{self.log_file}")
 
     def _prepare_window_capture(self) -> None:
+        self._repair_frame = None
         countdown = max(0, int(self.settings.start_countdown))
         if countdown:
             for n in range(countdown, 0, -1):
@@ -3220,6 +3245,7 @@ class AutomationWorker(threading.Thread):
         progress.failure_pending = False
         progress.answered.clear()
         progress.plans.clear()
+        progress.plan_questions.clear()
         progress.selection_failures.clear()
         self._log(f"章节测验第 {progress.retry_attempts} 次重做：正确题固定；单选/判断独立排除，多选正常两轮后独立枚举整组")
         frame = self._grab()
@@ -3802,12 +3828,10 @@ class AutomationWorker(threading.Thread):
                         if text_question is not None:
                             solved_here += int(self._answer_exam_text(text_question, progress))
                         continue
-                    if not q.complete:
+                    question = ChoiceQuestion.from_exam(q)
+                    if question is None:
                         continue
-                    if len(q.options) < 2:
-                        continue
-                    if not q.text:
-                        continue
+                    options = {option.letter: option.text for option in q.options}
                     existing = {opt.letter for opt in q.options if opt.selected}
                     identity = question_identity(q)
                     planned_texts = progress.enumeration_plan.get(identity)
@@ -3820,22 +3844,34 @@ class AutomationWorker(threading.Thread):
                     if progress.enumeration_plan and q.kind in SINGLE_KINDS and not fixed_plan:
                         raise NavigationFailed(f'第 {q.number} 题与已盘点题目不匹配，等待重新核验，未改选')
                     excluded = progress.memory.excluded(q) if not self.verify_exam_only else set()
+                    allowed = set(options) - excluded
                     confirmed = progress.memory.confirmed(q) if not self.verify_exam_only else []
+                    history = progress.memory.failed_multi_groups(q) if not self.verify_exam_only else []
+                    if (q.kind == '多选题' and prior_item and prior_item.verdict in {'wrong', 'partial'}
+                            and not self.verify_exam_only and identity and prior_identity == identity):
+                        previous_options = {option.letter: text_identity(option.text)
+                                            for option in prior_item.question.options}
+                        previous_answer = {previous_options.get(letter) for letter in prior_item.answer}
+                        remapped = [option.letter for option in q.options if text_identity(option.text) in previous_answer]
+                        if (remapped and len(remapped) == len(prior_item.answer)
+                                and not any(set(group) == set(remapped) for group, _ in history)):
+                            history.append((remapped, prior_item.verdict))
+                    rejected = {frozenset(group) for group, _ in history}
                     # 长时间等待后当前选择可能变化；旧 answered 不能覆盖本题已判对答案。
                     needs_retry = ((bool(confirmed) and existing != set(confirmed)) or
                                    (progress.in_retry and q.key not in answered and not confirmed))
-                    if ((fixed_plan and existing == set(planned_letters)) or
-                        (existing and not fixed_plan and not existing.intersection(excluded) and not needs_retry and (q.kind == "多选题" or len(existing) == 1))):
+                    if (question.accepts(existing, allowed, rejected)
+                            and (existing == set(confirmed or planned_letters) if fixed_plan else not needs_retry)):
                         if answered.get(q.key) != existing:
                             self._log(f"第 {q.number} 题已有选择 {','.join(sorted(existing))}，保留并核验，不重复作答")
                         answered[q.key] = existing
                         progress.plans[q.key] = sorted(existing)
+                        progress.plan_questions[q.key] = question
                         progress.counted.add(q.key)
                         continue
                     answered.pop(q.key, None)
                     if self.verify_exam_only:
                         continue
-                    options = {o.letter: o.text for o in q.options}
                     self._status(
                         "exam",
                         f"章节测验：第 {q.number} 题（已答 {len(answered)}/{total or '?'}）",
@@ -3846,31 +3882,26 @@ class AutomationWorker(threading.Thread):
                     self._log("选项：" + " | ".join(f"{k}.{v[:45]}" for k, v in options.items()))
                     answer = None
                     try:
-                        allowed = set(options) - excluded
                         if not allowed:
                             raise LLMError("平台判错记录覆盖了本题全部选项，需检查批改识别")
-                        if fixed_plan:
-                            letters = planned_letters
+                        try:
+                            decision = choose_before_model(
+                                question, allowed=allowed, rejected=rejected,
+                                planned=planned_letters if fixed_plan else None, confirmed=confirmed,
+                                cached=progress.plans.get(q.key, ()) if progress.plan_questions.get(q.key) == question else (),
+                                bank=self._local_answer_bank(),
+                            )
+                        except ValueError as exc:
+                            raise NavigationFailed(f"第 {q.number} 题{exc}，未改选或提交") from exc
+                        if decision and decision.source == "retry_plan":
                             mode = ('多选独立枚举下一未失败整组' if q.kind == '多选题' else '独立尝试下一候选')
-                            self._log(f"第 {q.number} 题{mode if identity in progress.enumeration_targets else '保留正确答案'}：{','.join(letters)}")
-                        elif confirmed:
-                            letters = confirmed
-                        elif q.key in progress.plans:
-                            letters = [x for x in progress.plans[q.key] if x in allowed]
-                        elif q.kind in SINGLE_KINDS and len(allowed) == 1:
-                            letters = sorted(allowed)
-                        else:
+                            self._log(f"第 {q.number} 题{mode if identity in progress.enumeration_targets else '保留正确答案'}：{','.join(decision.letters)}")
+                        if decision is None:
                             if excluded:
                                 self._log(f"第 {q.number} 题排除已判错选项：{','.join(sorted(excluded))}")
                                 answer = self.llm.solve(q.text, options, kind=q.kind, excluded_letters=excluded,
                                     feedback="只排除平台逐题明确判错的单选/判断选项；没有显示正确答案。")
                             else:
-                                prior = progress.review_items.get(q.number)
-                                history = progress.memory.failed_multi_groups(q)
-                                if (q.kind == '多选题' and prior and prior.verdict in {'wrong','partial'}
-                                        and question_identity(prior.question) == question_identity(q)):
-                                    if not any(set(answer)==set(prior.answer) for answer,_ in history):
-                                        history.append((list(prior.answer),prior.verdict))
                                 if history:
                                     summary = '；'.join(f'{",".join(answer)}：{"部分正确" if verdict=="partial" else "错误"}'
                                         for answer,verdict in history)
@@ -3883,10 +3914,10 @@ class AutomationWorker(threading.Thread):
                                         retry_scope=f'{self._course_controller.page_key.split("@")[0]}:{identity}')
                                 else:
                                     answer = self.llm.solve(q.text, options, kind=q.kind)
-                            letters = list(answer.letters)
-                        if (set(letters) - allowed or
-                            (q.kind in SINGLE_KINDS and len(letters) != 1)):
-                            raise LLMError("答案包含已排除选项或不符合单选题型，未点击")
+                            decision = ChoiceDecision(tuple(answer.letters), "model")
+                        letters = list(decision.letters)
+                        if letters and not question.accepts(letters, allowed, rejected):
+                            raise LLMError("答案与题型或平台批改约束冲突，未点击")
                     except LLMStalledError as exc:
                         if self.settings.exam_enumerate_wrong and q.kind == '多选题' and identity:
                             # 两轮有效模型复核仍重复旧组，切换策略；不伪造一轮平台批改。
@@ -3907,6 +3938,7 @@ class AutomationWorker(threading.Thread):
                             progress.enumeration_targets = plan.targets
                             progress.answered.clear()
                             progress.plans.pop(q.key, None)
+                            progress.plan_questions.pop(q.key, None)
                             progress.model_resume_identity = ''
                             progress.model_resume_context = None
                             progress.resume_full_audit = False
@@ -3931,18 +3963,22 @@ class AutomationWorker(threading.Thread):
                         self._stop_reason = "章节测验 LLM 答案与选项不匹配"
                         raise NavigationFailed(self._stop_reason)
                     progress.plans[q.key] = list(letters)
+                    progress.plan_questions[q.key] = question
                     if identity == progress.model_resume_identity:
                         progress.model_resume_identity = ''
                         progress.model_resume_context = None
                         progress.model_wait_count = 0
-                    if not self._select_exam_options(q, letters):
+                    fresh = self._grab()
+                    still_bound = self._same_exam_choice_view(q, frame, fresh)
+                    if not still_bound or not self._select_exam_options(q, letters):
                         failures = progress.selection_failures.get(q.key, 0) + 1
                         progress.selection_failures[q.key] = failures
-                        self._log(f"第 {q.number} 题未确认选中，重新读取（{failures}/3），不计作已答", "warning")
+                        cause = "未确认选中" if still_bound else "执行前题面变化"
+                        self._log(f"第 {q.number} 题{cause}，重新读取（{failures}/3），不计作已答", "warning")
                         if failures >= 3:
-                            self._save_debug(frame, view, f"exam_selection_unconfirmed_{q.number}")
-                            raise NavigationFailed(f"第 {q.number} 题连续三次未确认选中，未提交")
-                        frame = self._grab()
+                            self._save_debug(fresh, view, f"exam_selection_unconfirmed_{q.number}")
+                            raise NavigationFailed(f"第 {q.number} 题连续三次{cause}，未提交")
+                        frame = self._grab() if still_bound else fresh
                         view = self._scan(frame)
                         selection_retry = True
                         break
@@ -3952,10 +3988,15 @@ class AutomationWorker(threading.Thread):
                         progress.counted.add(q.key)
                         self._emit("stats", sections=self.sections_finished, quizzes=self.quizzes_solved)
                     solved_here += 1
-                    explanation = getattr(answer, "reason", "按错题枚举计划核验选择" if fixed_plan else "沿用已确认的选择")
-                    reason = f"；{explanation}" if explanation else ""
+                    sources = {"confirmed": "平台判对记录", "retry_plan": "错题重做计划",
+                               "current_run": "本次同题计划", "single_remaining": "批改后唯一剩余选项",
+                               "local_bank": "本地题库精确匹配", "model": "已配置的模型"}
+                    source = sources[decision.source]
+                    model_reason = getattr(answer, "reason", "")
+                    explanation = model_reason or source
+                    reason = f"；{model_reason}" if model_reason else ""
                     self._log(
-                        f"第 {q.number} 题选择 {','.join(letters)}（{getattr(answer, 'latency', 0):.1f}s）{reason}",
+                        f"第 {q.number} 题选择 {','.join(letters)}（{source}，{getattr(answer, 'latency', 0):.1f}s）{reason}",
                         "success",
                     )
                     self._emit(
@@ -4173,6 +4214,34 @@ class AutomationWorker(threading.Thread):
             self._no_time_since = None
             self._emit("stats", sections=self.sections_finished, quizzes=self.quizzes_solved)
 
+    def _local_answer_bank(self) -> LocalAnswerBank | None:
+        if not self._answer_bank_loaded:
+            self._answer_bank_loaded = True
+            location = self.settings.answer_bank_path.strip()
+            if location:
+                try:
+                    self._answer_bank = LocalAnswerBank.load(BASE_DIR / Path(location).expanduser())
+                except (OSError, ValueError):
+                    self._log("本地题库无法读取或格式无效，继续使用已配置的答题策略", "warning")
+        return self._answer_bank
+
+    @staticmethod
+    def _same_exam_choice_view(question: ExamQuestion, before: Frame, fresh: Frame) -> bool:
+        if (before.left, before.top, before.image.shape) != (fresh.left, fresh.top, fresh.image.shape):
+            return False
+        lines = [question.start, *(option.line for option in question.options)]
+        boxes = [(line.x0, line.y0, line.x1, line.y1) for line in lines]
+        for option in question.options:
+            x, y = AutomationWorker._exam_option_point(question, option)
+            boxes.append((x-6, y-6, x+7, y+7))
+        for left, top, right, bottom in boxes:
+            if not (0 <= left < right <= fresh.width and 0 <= top < bottom <= fresh.height):
+                return False
+            region = np.s_[top:bottom, left:right]
+            if not np.array_equal(before.image[region], fresh.image[region]):
+                return False
+        return True
+
     def _select_exam_options(self, q: ExamQuestion, letters: list[str]) -> bool:
         desired = set(letters)
         option_map = {o.letter: o for o in q.options}
@@ -4196,15 +4265,17 @@ class AutomationWorker(threading.Thread):
                 return True
         return False
 
+    @staticmethod
+    def _exam_option_point(question: ExamQuestion, option) -> tuple[int, int]:
+        if option.control_center is not None:
+            return option.control_center
+        scale = max(0.8, min(1.4, question.start.height / 28.0))
+        return question.start.x0 + int(27 * scale), option.line.cy
+
     def _click_exam_option(self, q: ExamQuestion, opt) -> None:
-        if opt.control_center is not None:
-            x = self.window.left + opt.control_center[0]
-            y = self.window.top + opt.control_center[1]
-        else:
-            scale = max(0.8, min(1.4, q.start.height / 28.0))
-            x = self.window.left + q.start.x0 + int(27 * scale)
-            y = self.window.top + opt.line.cy
-        self._click_screen(x, y, f"章节测验第 {q.number} 题选项 {opt.letter}")
+        x, y = self._exam_option_point(q, opt)
+        self._click_screen(self.window.left + x, self.window.top + y,
+                           f"章节测验第 {q.number} 题选项 {opt.letter}")
 
     @staticmethod
     def _exam_confirmation_incomplete(view: PageView) -> bool:

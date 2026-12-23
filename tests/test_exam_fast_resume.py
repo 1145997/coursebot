@@ -8,6 +8,7 @@ import numpy as np
 from coursebot.automation import (ExamProgress, ExamRecoveryWait, ExamRoundRestart,
                                  StopAutomation)
 from coursebot.capture import Frame
+from coursebot.choice_strategy import ChoiceQuestion
 from coursebot.course_state import CourseSnapshot, CourseVideo
 from coursebot.exam_retry import question_identity
 from coursebot.llm import LLMError
@@ -254,6 +255,7 @@ class ResumeSubmissionAuditTests(unittest.TestCase):
         first.native_key = 'native-1'
         whole = page([first, tail.exam.questions[0]], total=2)
         progress.plans['1'] = ['A']
+        progress.plan_questions['1'] = ChoiceQuestion.from_exam(first)
         events = []
         audited = [False]
         w._restore_native_exam_context = Mock(return_value=tail)

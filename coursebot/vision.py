@@ -2112,7 +2112,8 @@ def _popup_marker(lines: list[OcrLine], width: int, submit: OcrLine | None) -> O
 
 
 def _popup_terminal_failure(text: str) -> bool:
-    return compact_text(text) == '真遗憾再接再厉'
+    # OCR may transcribe the icon immediately before the complete failure phrase as α.
+    return compact_text(text).removeprefix('α') == '真遗憾再接再厉'
 
 
 def _popup_terminal_success(text: str) -> bool:
@@ -2149,6 +2150,10 @@ def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> O
     def in_body(line):
         return 0 <= line.x0 < line.x1 <= width*.72 and height*.08 <= line.y0 < line.y1 <= height*.97
 
+    def edge_continue(line):
+        return (compact_text(line.text) == '继续学习' and 0 <= line.x0 < width*.72 < line.x1 <= width*.76
+                and height*.08 <= line.y0 < line.y1 <= height*.97)
+
     if any(in_body(line) and compact_text(line.text) in
             {'提交答案', '提交试卷', '确认提交', '保存并提交', '提交', '交卷'} for line in lines):
         return None
@@ -2159,12 +2164,19 @@ def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> O
                          compact_text(line.text))
             or ((_popup_terminal_failure(line.text) or _popup_terminal_success(line.text))
                 and any(marker.y1 < line.y0 for marker in markers)))]
-    buttons = [line for line in lines if in_body(line) and compact_text(line.text) in
+    answer_labels = [line for line in lines if in_body(line) and compact_text(line.text).startswith('正确答案')]
+    buttons = [line for line in lines if (in_body(line) or edge_continue(line)) and compact_text(line.text) in
         {'下一题', '继续答题', '继续', '继续学习', '关闭', '完成', '确定'}]
     matched = []
     for button in buttons:
         paired = []
         for result in feedback:
+            if edge_continue(button) and not (
+                _popup_terminal_failure(result.text) and abs(result.cy-button.cy) <= max(result.height, button.height)*.6
+                and result.x1 < button.x0
+                and any(label.x1 < result.x0 and 0 <= result.cy-label.cy <= height*.1 for label in answer_labels)
+            ):
+                continue
             gap = max(result.x0-button.x1, button.x0-result.x1, 0)
             if (result.cy-max(result.height, button.height)*.6 <= button.cy
                     and button.cy-result.cy <= height*.28 and gap <= width*.18):
@@ -2220,7 +2232,8 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
         nb = find_popup_result_button(lines, width, height)
         if nb:
             terminal_context = [line for line in lines if compact_text(line.text) in
-                {'单选题', '多选题', '判断题', '不定项选择题'}]
+                {'单选题', '多选题', '判断题', '不定项选择题'}
+                or compact_text(line.text).startswith('正确答案')]
             terminal_wrong = find_popup_result_button(terminal_context+terminal_failures+[nb], width, height) is nb
             terminal_successes = [line for line in lines if _popup_terminal_success(line.text)]
             terminal_correct = find_popup_result_button(terminal_context+terminal_successes+[nb], width, height) is nb

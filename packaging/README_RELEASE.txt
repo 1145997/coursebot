@@ -1,4 +1,4 @@
-CourseBot v2.0.0-exp.57  Windows 本地实验版
+CourseBot v2.0.0-exp.59  Windows 预发布版
 =================================
 
 一、怎么启动
@@ -18,6 +18,7 @@ CourseBot v2.0.0-exp.57  Windows 本地实验版
 5. 运行时本窗口会自动最小化，按 F8 可紧急停止。
 6. 如需查看实时进度，勾选「运行」页的「显示运行进度悬浮窗」；开关即时生效并保存。
    悬浮窗标题可拖动，「主窗口」恢复主界面，「停止 F8」停止学习；右上角 × 仅关闭悬浮窗。
+7. 需要自动排障时打开「排障」页，勾选「故障时自动排障」并选择 Codex 或 DeepSeek Harness。Codex 需填写会话 ID；DeepSeek Harness 默认使用 headless，需先配置该模式可用的模型凭据。排障证据保存到 %LOCALAPPDATA%\CourseBot\repairs，截图可能包含页面信息。
 
 首次运行会在 CourseBot.exe 同级目录生成：
 - config.json：设置和 API Key（明文，不要外传）
@@ -42,8 +43,8 @@ CourseBot v2.0.0-exp.57  Windows 本地实验版
 4. F8 失效：可能被其他软件占用，用界面“停止”按钮。
 5. 换电脑：整个文件夹一起复制，config.json 和 logs 会跟随。
 
-版本：2.0.0-exp.57
-构建日期：2026-11-20
+版本：2.0.0-exp.59
+构建日期：2026-12-23
 
 
 

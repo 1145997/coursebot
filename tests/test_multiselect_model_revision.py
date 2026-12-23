@@ -126,6 +126,7 @@ class MultiselectWholeHistoryTests(unittest.TestCase):
         for answer in [['A'], ['B']]:
             progress.memory.observe(ExamFeedback(q, answer, 'partial'))
         progress.review_items['1'] = ExamFeedback(q, ['B'], 'partial')
+        w.llm.solve.return_value.letters = ['A', 'B']
         def select(target, letters):
             for option in target.options: option.selected = option.letter in letters
             return True

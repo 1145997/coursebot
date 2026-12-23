@@ -461,27 +461,40 @@ class TextOCR:
             patch = cv2.resize(patch, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
         self._ensure()
 
-        def read(candidate: np.ndarray) -> str:
+        def read(candidate: np.ndarray) -> tuple[str, float]:
             if getattr(self, 'check_stop', None):
                 self.check_stop()
             try:
                 with self._lock:
                     result, _ = self._line(candidate)
                 if not result or len(result) != 1 or len(result[0]) < 3:
-                    return ''
+                    return '', 0.0
                 text, score = normalize_text(str(result[0][1])), float(result[0][2])
                 # 当前 RapidOCR 解码以 mean(conf_list + [0]) 计分，单字上限
                 # 约为 .5；.45 对应逐字约 .9，且仍须原图/增强双读一致。
                 valid = text in labels if labels is not None else bool(re.fullmatch(r'[\u3400-\u9fff]', text))
-                return text if valid and .45 <= score <= 1 else ''
+                return (text, score) if valid and 0 < score <= 1 else ('', 0.0)
             except Exception:
-                return ''
+                return '', 0.0
 
-        original = read(patch)
+        original, score = read(patch)
         if not original:
             return ''
-        enhanced = read(self._enhance(patch))
-        return original if original == enhanced else ''
+        if score < .45:
+            if labels is None or score < .2:
+                return ''
+            # 单字的放大比例和外边距会影响解码。只改变完整字形外的留白，
+            # 字形本身使用原像素，且两次高置信度读值都须与初读一致。
+            glyph = crop[y0:y1+1, x0:x1+1]
+            if glyph.ndim == 2:
+                glyph = cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR)
+            patch = cv2.copyMakeBorder(glyph, 7, 7, 10, 10, cv2.BORDER_CONSTANT,
+                                       value=(round(background),) * 3)
+            repeated, padded_score = read(patch)
+            if repeated != original or padded_score < .45:
+                return ''
+        enhanced, enhanced_score = read(self._enhance(patch))
+        return original if original == enhanced and enhanced_score >= .45 else ''
 
     def line(self, crop: np.ndarray) -> str:
         """识别一行文本（不跑检测模型，约 30-60ms）。"""

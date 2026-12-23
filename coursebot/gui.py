@@ -11,7 +11,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -220,6 +220,13 @@ class CourseBotApp:
         self.var_overlay = tk.BooleanVar(value=s.progress_overlay)
         self.var_preview = tk.BooleanVar(value=s.preview_enabled)
         self.var_debug = tk.BooleanVar(value=s.save_debug_frames)
+        self.var_auto_repair = tk.BooleanVar(value=s.auto_repair)
+        self.var_repair_provider = tk.StringVar(value=getattr(s, "repair_provider", "codex"))
+        self.var_repair_workspace = tk.StringVar(value=getattr(s, "repair_workspace", ""))
+        self.var_repair_thread = tk.StringVar(value=getattr(s, "repair_thread_id", ""))
+        self.var_repair_codex_path = tk.StringVar(value=getattr(s, "repair_codex_path", ""))
+        self.var_repair_dsh_path = tk.StringVar(value=getattr(s, "repair_dsh_path", ""))
+        self.var_repair_dsh_args = tk.StringVar(value=s.repair_dsh_args)
         self.var_experimental_nav = tk.BooleanVar(value=s.experimental_navigation)
         self.var_max_sections = tk.StringVar(value=str(s.max_sections))
         self.var_stall = tk.StringVar(value=f"{s.stall_seconds:g}")
@@ -435,14 +442,17 @@ class CourseBotApp:
         self.tab_llm = tk.Frame(self.notebook, bg=CARD)
         self.tab_adv = tk.Frame(self.notebook, bg=CARD)
         self.tab_experimental = tk.Frame(self.notebook, bg=CARD)
+        self.tab_repair = tk.Frame(self.notebook, bg=CARD)
         self.notebook.add(self.tab_run, text=" 运行 ")
         self.notebook.add(self.tab_llm, text=" LLM ")
         self.notebook.add(self.tab_adv, text=" 高级 ")
         self.notebook.add(self.tab_experimental, text=" 实验 ")
+        self.notebook.add(self.tab_repair, text=" 排障 ")
         self._build_run_tab()
         self._build_llm_tab()
         self._build_adv_tab()
         self._build_experimental_tab()
+        self._build_repair_tab()
 
         # 日志
         log_card = self.card(self.root)
@@ -733,6 +743,79 @@ class CourseBotApp:
                    font=self.font_tiny, fg=MUTED).grid(row=10, column=0, columnspan=2, sticky="w")
         self._field_row(f, 11, "弹题模型重试", self.var_quiz_retry, "次")
 
+    def _build_repair_tab(self) -> None:
+        f = self.tab_repair
+        f.configure(padx=self.px(12), pady=self.px(10))
+        f.grid_columnconfigure(1, weight=1)
+        tk.Checkbutton(
+            f, text="故障时自动排障", variable=self.var_auto_repair, font=self.font_body,
+            bg=CARD, fg=TEXT, activebackground=CARD, activeforeground=TEXT, selectcolor=INPUT_BG,
+            highlightthickness=0, bd=0, anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        self.label(f, "故障时会向所选工具提供故障报告、目标窗口截图和运行日志片段。"
+                   "截图可能包含课程页面内容。",
+                   font=self.font_tiny, fg=MUTED, wraplength=self.px(360), justify="left").grid(
+                       row=1, column=0, columnspan=2, sticky="w", pady=(self.px(4), self.px(8)))
+
+        self._repair_path_row(f, 2, "源码目录", self.var_repair_workspace, directory=True)
+        self.label(f, "留空时从当前程序所在目录向上查找源码。",
+                   font=self.font_tiny, fg=MUTED).grid(row=3, column=1, sticky="w")
+        choices = tk.Frame(f, bg=CARD)
+        choices.grid(row=4, column=0, columnspan=2, sticky="w", pady=(self.px(8), self.px(4)))
+        for label, provider in (("Codex", "codex"), ("DeepSeek Harness", "dsh")):
+            tk.Radiobutton(
+                choices, text=label, variable=self.var_repair_provider, value=provider,
+                command=self._toggle_repair_provider, font=self.font_small, bg=CARD, fg=TEXT,
+                activebackground=CARD, activeforeground=ACCENT, selectcolor=INPUT_BG,
+                highlightthickness=0, bd=0,
+            ).pack(side="left", padx=(0, self.px(12)))
+
+        self.repair_codex_frame = tk.Frame(f, bg=CARD)
+        self.repair_codex_frame.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self._entry_row(self.repair_codex_frame, 0, "会话 ID", self.var_repair_thread)
+        self._repair_path_row(self.repair_codex_frame, 1, "Codex 路径", self.var_repair_codex_path)
+        self.label(self.repair_codex_frame, "故障会发往指定的 Codex 会话。路径留空时从 PATH 查找。",
+                   font=self.font_tiny, fg=MUTED, wraplength=self.px(360), justify="left").grid(
+                       row=2, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+
+        self.repair_dsh_frame = tk.Frame(f, bg=CARD)
+        self.repair_dsh_frame.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self._repair_path_row(self.repair_dsh_frame, 0, "程序路径", self.var_repair_dsh_path)
+        self._entry_row(self.repair_dsh_frame, 1, "参数模板", self.var_repair_dsh_args)
+        self.label(self.repair_dsh_frame, "可选 DeepSeek Harness.exe。默认参数通过 headless 提交任务。"
+                   "{prompt} 是包含附件路径的任务文本，{report}、{screenshot} 和 {log} 是文件路径。",
+                   font=self.font_tiny, fg=MUTED, wraplength=self.px(360), justify="left").grid(
+                       row=2, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+        self._toggle_repair_provider()
+
+    def _repair_path_row(self, parent: tk.Widget, row: int, label: str, variable: tk.StringVar,
+                         *, directory: bool = False) -> None:
+        entry = self._entry_row(parent, row, label, variable)
+
+        def browse() -> None:
+            value = variable.get().strip()
+            options = {"parent": self.root, "title": f"选择{label}"}
+            current = Path(value)
+            if current.is_absolute():
+                options["initialdir"] = str(current if directory else current.parent)
+            if directory:
+                chosen = filedialog.askdirectory(**options)
+            else:
+                chosen = filedialog.askopenfilename(**options, filetypes=(("可执行文件", "*.exe"),))
+            if chosen:
+                variable.set(chosen)
+
+        self.button(entry.master, "浏览", browse, "ghost", font=self.font_tiny).grid(
+            row=0, column=1, padx=(self.px(6), 0))
+
+    def _toggle_repair_provider(self) -> None:
+        if self.var_repair_provider.get() == "dsh":
+            self.repair_codex_frame.grid_remove()
+            self.repair_dsh_frame.grid()
+        else:
+            self.repair_dsh_frame.grid_remove()
+            self.repair_codex_frame.grid()
+
     def _build_experimental_tab(self) -> None:
         f=self.tab_experimental
         f.configure(padx=self.px(12),pady=self.px(12))
@@ -840,6 +923,14 @@ class CourseBotApp:
         self.var_overlay.set(s.progress_overlay)
         self.var_preview.set(s.preview_enabled)
         self.var_debug.set(s.save_debug_frames)
+        self.var_auto_repair.set(s.auto_repair)
+        self.var_repair_provider.set(getattr(s, "repair_provider", "codex"))
+        self.var_repair_workspace.set(getattr(s, "repair_workspace", ""))
+        self.var_repair_thread.set(getattr(s, "repair_thread_id", ""))
+        self.var_repair_codex_path.set(getattr(s, "repair_codex_path", ""))
+        self.var_repair_dsh_path.set(getattr(s, "repair_dsh_path", ""))
+        self.var_repair_dsh_args.set(s.repair_dsh_args)
+        self._toggle_repair_provider()
         self.var_experimental_nav.set(s.experimental_navigation)
         self.var_max_sections.set(str(s.max_sections))
         self.var_stall.set(f"{s.stall_seconds:g}")
@@ -888,6 +979,13 @@ class CourseBotApp:
         s.progress_overlay = bool(self.var_overlay.get())
         s.preview_enabled = bool(self.var_preview.get())
         s.save_debug_frames = bool(self.var_debug.get())
+        s.auto_repair = bool(self.var_auto_repair.get())
+        s.repair_provider = self.var_repair_provider.get()
+        s.repair_workspace = self.var_repair_workspace.get().strip()
+        s.repair_thread_id = self.var_repair_thread.get().strip()
+        s.repair_codex_path = self.var_repair_codex_path.get().strip()
+        s.repair_dsh_path = self.var_repair_dsh_path.get().strip()
+        s.repair_dsh_args = self.var_repair_dsh_args.get().strip()
         s.experimental_navigation = bool(self.var_experimental_nav.get())
         s.exam_enumerate_wrong = bool(self.var_exam_enumerate.get())
         s.max_sections = int(num(self.var_max_sections, "最多连续学习", s.max_sections, 0, 500, int))

@@ -72,6 +72,26 @@ class ShortLabelOCRTests(unittest.TestCase):
             with self.subTest(responses=responses):
                 self.assertEqual(fake_ocr(*responses).short_label(ink_crop()), '')
 
+    def test_low_confidence_judgment_uses_original_pixels_with_two_strong_rereads(self):
+        crop = ink_crop()
+        ocr = fake_ocr(raw('错', .274), raw('错', .468), raw('错', .472))
+        self.assertEqual(ocr.short_label(crop), '错')
+        self.assertEqual(ocr._line.call_count, 3)
+        padded = ocr._line.call_args_list[1].args[0]
+        y, x = np.where(crop[:, :, 0] < 200)
+        np.testing.assert_array_equal(padded[7:-7, 10:-10],
+                                      crop[y.min():y.max()+1, x.min():x.max()+1])
+
+    def test_low_confidence_judgment_cannot_be_overridden_or_read_with_one_strong_result(self):
+        for repeated in [(raw('对'), raw('对')), (raw('错'), raw('错', .449)),
+                         (raw('错'), raw('对'))]:
+            with self.subTest(repeated=repeated):
+                ocr = fake_ocr(raw('错', .274), *repeated)
+                self.assertEqual(ocr.short_label(ink_crop()), '')
+        tiny_score = fake_ocr(raw('错', .199), raw('错'), raw('错'))
+        self.assertEqual(tiny_score.short_label(ink_crop()), '')
+        tiny_score._line.assert_called_once()
+
     def test_blank_sparse_or_multiple_glyph_roi_is_not_read(self):
         blank = np.full((70, 140, 3), 255, np.uint8)
         sparse = blank.copy()
@@ -120,6 +140,16 @@ class ShortLabelOCRTests(unittest.TestCase):
 
 
 class NativeShortOptionMergeTests(unittest.TestCase):
+    def test_two_visible_labels_complete_judgment_after_a_low_confidence_single_glyph(self):
+        image, view, group = native_view()
+        ocr = fake_ocr(raw('对'), raw('对'), raw('错', .274), raw('错', .468), raw('错', .472))
+        apply_native_exam_controls(image, view, [group], line_reader=lambda crop: '',
+                                   short_label_reader=ocr.short_label)
+        q = view.exam.questions[0]
+        self.assertTrue(q.complete)
+        self.assertEqual([(option.letter, option.text, option.selected) for option in q.options],
+                         [('A', '对', False), ('B', '错', False)])
+
     def test_real_reader_output_can_reverse_the_label_order(self):
         image, view, group = native_view()
         ocr = fake_ocr(raw('错'), raw('错'), raw('对'), raw('对'))

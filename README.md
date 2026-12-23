@@ -1,8 +1,8 @@
-# 网课自动学习助手（CourseBot）v2.0.0-exp.57
+# 网课自动学习助手（CourseBot）v2.0.0-exp.59
 
-> 当前为本地实验修复版 exp.57。视频弹题缺项时从原图补读暗底白字，共用案例题按父案例和各小题分别核验，真实选项及作答完整后才提交。内嵌文档滚内部到底后核验任务状态，测验先完整盘点批改，各题错项独立推进，答对的固定，多选正常答两轮仍未通过后逐题枚举未失败整组。可能已发出的提交只查结果，避免重复交卷。本轮验收目标是从当前位置运行至课程结束。
+> 预发布版 exp.59 支持桌面端主动转交故障。确认程序异常、识别流程卡死，或提交后始终无法确认反馈而停止时，会把故障报告、目标窗口截图和运行日志片段交给所选工具。
 >
-> [下载 v2.0.0-dev.8](https://github.com/1145997/coursebot/releases/tag/v2.0.0-dev.8) · [Windows 免安装包](https://github.com/1145997/coursebot/releases/download/v2.0.0-dev.8/CourseBot-v2.0.0-dev.8-win64.zip) · [更新记录](RELEASE_NOTES.md) · [实测范围](docs/VALIDATION.md)
+> [下载 v2.0.0-exp.59](https://github.com/1145997/coursebot/releases/tag/v2.0.0-exp.59) · [Windows 免安装包](https://github.com/1145997/coursebot/releases/download/v2.0.0-exp.59/CourseBot-v2.0.0-exp.59-win64.zip) · [更新记录](RELEASE_NOTES.md) · [实测范围](docs/VALIDATION.md)
 
 Windows 桌面端网课自动化工具：
 
@@ -14,7 +14,9 @@ Windows 桌面端网课自动化工具：
 
 ## 本版更新
 
-当前修复版仅存本地，解压 `release/CourseBot-v2.0.0-exp.57-win64.zip` 的完整目录后运行 `CourseBot.exe`。上方 GitHub 链接指向旧公开版本 dev.8。
+下载上方 Windows 免安装包，解压完整目录后运行 `CourseBot.exe`。升级时可将旧目录的 `config.json` 复制到新目录，保留自己的模型设置；配置文件含明文 API Key，请勿上传。
+
+源码开发分支的章节测验决策顺序、本地题库格式和四个上游项目对照见 [章节测验答题策略](docs/ANSWER_STRATEGY.md)。
 
 - **图片导览页**：正文是大图、完整课程身份及真实页尾均已确认，且没有视频、测验或未完成任务时，可按正常页尾继续；目录图标不会被当成正文。
 - **整课实测**：本轮不再以五节为终点，连续小节与验证上限均为0（不设限）；图片导览和旧已完成页不能代替真实任务完成，最终还须复核正文和完整课程目录。
@@ -34,7 +36,7 @@ Windows 桌面端网课自动化工具：
 - **多视频与长正文**：先盘点整页播放器和各自任务状态，仅播放未完成项；当前任务完成后查找真正页尾，再顺序切节，避免跳过灰旗章节。
 - **其它已有功能**：运行进度悬浮窗、视频弹题巡检、已有作答核验、本地 Ollama / 云端模型配置、DPI 和物理坐标适配继续保留。历史修改见 [更新记录](RELEASE_NOTES.md)。
 
-581 项回归通过。exp.32补充真实单选项数核验和内嵌文档内部滚底，保留判断题批改文字映射、单字补读及有限恢复。多选正常两轮失败后逐题枚举未失败整组，正确题固定，未知提交只查结果。内嵌文档已到末页仍需任务/目录完成证据，旧完成不进入新五节。新版实页与五任务结果见 [验证记录](docs/VALIDATION.md)。
+1045 项回归通过。自动排障在确认程序异常或识别流程卡死时先保存结构化故障、最后一帧截图和筛选后的日志，再调用 Codex 或 DeepSeek Harness；重复故障会合并，F8、试运行和正常等待不会触发。exp.59 修复提交后反馈始终无法确认而终止时漏报的问题。当前实页与排障记录见 [验证记录](docs/VALIDATION.md)。
 
 ## 1. 主要功能
 
@@ -56,6 +58,15 @@ Windows 桌面端网课自动化工具：
 - 鼠标点击使用 SendInput，并在日志中记录点击前后坐标；
 - F8 紧急停止、试运行、日志和调试截图。
 
+### 自动排障
+
+打开「排障」，勾选「故障时自动排障」，选择工具并保存配置。源码目录留空时会从程序所在目录向上查找。可以在这一页关闭自动排障。
+
+- **Codex** 填写会话 ID，必要时选择本机 `codex.exe`。正常情况下直接恢复绑定会话。会话服务启动失败时，从该会话派生独立排障任务，并通过 CLI 附上截图。
+- **DeepSeek Harness** 选择本机 `DeepSeek Harness.exe`。默认使用 `headless` 处理任务，需要先配置该 DSH 模式使用的模型凭据。
+
+CourseBot 在确认程序异常或识别流程卡死时保存证据并立即调用所选工具。资料保存到 `%LOCALAPPDATA%\CourseBot\repairs`，包含结构化故障、目标窗口最后一次截屏以及筛选后的日志片段。截图可能包含页面信息。待处理期间的重复故障会合并。F8、试运行和正常等待无需排障。
+
 ---
 
 ## 2. 运行要求
@@ -70,7 +81,7 @@ Windows 桌面端网课自动化工具：
 
 ## 3. 发布版使用
 
-1. 从 [v2.0.0-dev.8 Release](https://github.com/1145997/coursebot/releases/tag/v2.0.0-dev.8) 下载 `CourseBot-v2.0.0-dev.8-win64.zip`，解压完整目录；
+1. 从 [v2.0.0-exp.59 Release](https://github.com/1145997/coursebot/releases/tag/v2.0.0-exp.59) 下载 `CourseBot-v2.0.0-exp.59-win64.zip`，解压完整目录；
 2. 必须保留 `CourseBot.exe` 和 `_internal` 文件夹在同一目录；
 3. 双击 `CourseBot.exe`；
 4. 首次运行会在 exe 同级生成：
@@ -85,7 +96,7 @@ Windows 桌面端网课自动化工具：
 发布页提供 `SHA256SUMS.txt`，可核对下载文件：
 
 ```powershell
-Get-FileHash .\CourseBot-v2.0.0-dev.8-win64.zip -Algorithm SHA256
+Get-FileHash .\CourseBot-v2.0.0-exp.59-win64.zip -Algorithm SHA256
 ```
 
 发布版未做数字签名，Windows 可能显示 SmartScreen 提示。

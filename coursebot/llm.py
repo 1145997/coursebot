@@ -43,11 +43,16 @@ class LLMTextAnswer:
     latency: float = 0.0
 
 
-TEXT_SYSTEM_PROMPT = """你是在线课程文本题答题助手。根据完整题干回答填空题或简答题。
+TEXT_ANSWER_KINDS = frozenset({"填空题", "简答题", "名词解释", "论述题", "计算题"})
+
+
+TEXT_SYSTEM_PROMPT = """你是在线课程文本题答题助手。根据完整题干回答文本题。
 只输出一个严格 JSON 对象，不要 Markdown、前后说明或代码块。
 格式：{"answers":["第1空答案","第2空答案"],"reason":"不超过30字"}
-answers 必须按照页面第1空到第N空的顺序，准确包含所要求数量的非空字符串。
+answers 必须按页面输入框顺序，准确包含所要求数量的非空字符串。
 一个数组元素只对应一个实际输入框；答案中的逗号、空格、标点属于文本，不是拆分依据。
+名词解释给出准确定义，论述题按题意组织段落，计算题写出必要过程与结果。
+同一个输入框中的换行须保留在同一个 JSON 字符串内。
 不使用选项字母，不把多空合成一项，不添加页面不存在的空。
 平台明确未通过的只是给定的有序整组，不能据此排除其中字符或自动拼凑新候选。"""
 
@@ -430,7 +435,7 @@ class LLMClient:
         """按实际输入框顺序答文本题；失败整组仅允许一次额外语义复核。"""
         if (not isinstance(question, str) or not question.strip()
                 or type(blank_count) is not int or blank_count < 1
-                or not isinstance(kind, str) or kind not in {'填空题', '简答题'}
+                or not isinstance(kind, str) or kind not in TEXT_ANSWER_KINDS
                 or not isinstance(feedback, str)):
             raise LLMError('文本题完整题干、题型或实际空数无效，未请求模型')
 
@@ -455,7 +460,7 @@ class LLMClient:
             raise LLMError('文本题整组批改结构无效，未请求模型')
         rejected = {values_from(group) for group in rejected_answers or ()}
         user = (f'题型：{kind}\n完整题目：\n{question.strip()}\n\n'
-                f'页面已确认实际输入框数量：{blank_count}。按第1空至第{blank_count}空的顺序返回 answers。')
+                f'页面已确认实际输入框数量：{blank_count}。按输入框的顺序返回 answers。')
         if feedback:
             user += f'\n平台本题批改反馈：\n{feedback[:1200]}'
         if rejected:

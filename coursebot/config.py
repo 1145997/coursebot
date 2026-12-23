@@ -42,6 +42,7 @@ class Settings:
     local_api_url: str = "http://127.0.0.1:11434/api/chat"
     local_model: str = "qwen3:4b"
     local_timeout: int = 180
+    answer_bank_path: str = ""  # 可选本地章节选择题题库，相对路径以 BASE_DIR 为基准。
 
     # ---- 自动化 ----
     poll_interval: float = 0.3
@@ -70,6 +71,13 @@ class Settings:
     progress_overlay: bool = False
     experimental_navigation: bool = True
     save_debug_frames: bool = True
+    auto_repair: bool = False
+    repair_provider: str = "codex"  # codex | dsh
+    repair_thread_id: str = ""
+    repair_codex_path: str = ""  # Optional absolute path when Explorer does not inherit the Codex CLI PATH.
+    repair_dsh_path: str = ""
+    repair_dsh_args: str = '["headless", "{prompt}"]'
+    repair_workspace: str = ""
     preview_enabled: bool = True
     show_ocr_boxes: bool = True
 

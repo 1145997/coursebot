@@ -565,6 +565,7 @@ class RetryFlowTests(unittest.TestCase):
         view = page([q], total=1); w, frame = worker(view)
         progress = ExamProgress(in_retry=True, initialized=True)
         progress.memory.observe(ExamFeedback(q, ['A'], 'partial'))
+        w.llm.solve.return_value.letters = ['A', 'B']
         w._select_exam_options = Mock(side_effect=select_and_confirm)
         self.assertTrue(w._handle_exam(view, frame, _progress=progress))
         self.assertEqual(w.llm.solve.call_args.args[1], {'A': '选项甲', 'B': '选项乙'})

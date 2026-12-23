@@ -30,7 +30,8 @@ def main() -> int:
     enable_dpi_awareness()
     set_app_user_model_id()
 
-    from coursebot.config import BASE_DIR, LOG_DIR, Settings, ensure_dirs
+    from coursebot.config import LOG_DIR, Settings, ensure_dirs
+    from coursebot.repair_dispatch import report_failure
 
     ensure_dirs()
     try:
@@ -48,6 +49,8 @@ def main() -> int:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         log_path = LOG_DIR / f"crash_{datetime.now():%Y%m%d_%H%M%S}.log"
         log_path.write_text(traceback.format_exc(), encoding="utf-8")
+        if not settings.dry_run:
+            report_failure(settings, LOG_DIR, exc, run_log=log_path)
         show_error(
             "程序启动失败",
             f"{type(exc).__name__}: {exc}\n\n详细日志：{log_path}",
