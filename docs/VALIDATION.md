@@ -10,7 +10,8 @@
 
 - 新增 `tests/test_monitor_chain.py`（9 项），覆盖链式状态与中断恢复；`tests/test_repair_dispatch.py` 现有 11 项，新增 worker 的 `repair`/`repair_skipped` 消息覆盖；完整 `python -m unittest discover -s tests -q` 为 1080 项通过；`python -m compileall -q coursebot main.py tests` 与 `git diff --check` 通过。
 - 直接 Tk 渲染在 2560×1600、Tk scale 1.4896 下确认浮窗外框 444×509、标题 `CourseBot · 运行与排障`、截屏排除为真，五步呈现完成/进行中/待定状态；临时截图 `C:\Users\DELL\AppData\Local\Temp\monitor_overlay_smoke.png` 已人工检查。
-- 完整应用 Tk 冒烟 `C:\Users\DELL\AppData\Local\Temp\coursebot_monitor_gui_harness.py` 使用临时配置和链路文件验证：浮窗创建与显示、默认开关、`repair_skipped`、`dsh_started` 交付、`fixed` 结果及自动继续关闭、状态变更、链路落盘、开关隐藏/重现和设置保存均符合预期；未触及真实用户配置。真实自动继续后的新进程显示旧链路仍未实测，构建与实机运行待补。
+- 完整应用 Tk 冒烟 `C:\Users\DELL\AppData\Local\Temp\coursebot_monitor_gui_harness.py` 使用临时配置和链路文件验证：浮窗创建与显示、默认开关、`repair_skipped`、`dsh_started` 交付、`fixed` 结果及自动继续关闭、状态变更、链路落盘、开关隐藏/重现和设置保存均符合预期；未触及真实用户配置。真实自动继续后的新进程显示旧链路仍未实测。
+- 2026-12-24 19:20 已构建并启动本地实机包：`build_auto.ps1 -Label exp63-monitor -Python C:\Python313\python.exe` 生成 `release/auto/exp63-monitor`（262 MB，PE 版本 2.0.0-exp.63，`release/auto/exp63-monitor-build.log` 以 Ready 结束）。复制 exp.62 的 DSH 自动排障/自动继续配置到该目录并写入 `monitor_overlay=true`；未带 `--continue-after-repair` 启动后，进程 2988 于 19:20:45 启动，主窗口 `网课自动学习助手 · CourseBot v2.0.0-exp.63` 与独立置顶窗口 `CourseBot · 运行与排障` 同时存在。运行时截图 `C:\Users\DELL\AppData\Local\Temp\exp63_monitor_live.png` 显示“等待开始”、进度为空、五步链路为“尚无排障记录”，窗口可正常显示；该次未启动学习或执行排障，真实自动继续后的链路显示仍待后续实际故障验证。
 - 已知边界：旧「运行进度悬浮窗」与新「运行与排障」浮窗初始都位于右上区域，二者同时开启时可能重叠；新浮窗已包含进度信息，通常只需开启其一；两个窗口均可拖动分开。
 
 ## exp.62 宽屏批改勾叉漏读与终止故障漏报
