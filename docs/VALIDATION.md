@@ -15,8 +15,8 @@
 - `packaging/coursebot.manifest` 增加 Windows 10/11 的 supportedOS GUID `{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}`；新增 `tests/test_packaging_manifest.py`。`coursebot/__init__.py`、`packaging/version_info.txt`、清单程序集版本同步为 2.0.0-exp.64 / (2,0,0,73)。
 - 完整 `python -m unittest discover -s tests -q`：1093 项通过；`python -m compileall -q coursebot main.py tests`、`git diff --check` 通过。定向 `test_packaging_manifest.py` 1 项通过。
 - 本地构建 `build_auto.ps1 -Label exp64-capture-exclude -Python C:\Python313\python.exe` 成功，`release/auto/exp64-capture-exclude` 中的 PE 版本为 2.0.0-exp.64；提取内嵌清单确认包含 supportedOS GUID。复制当前运行配置到新目录（保留 `monitor_overlay=true`、`progress_overlay=false` 等）。
-- 为避免打断正在进行的旧进程课程自动化，使用临时非活动桌面启动新包（`C:\Users\DELL\AppData\Local\Temp\hidden_desktop_coursebot_test.py`，子进程 LOCALAPPDATA 指向临时目录）。主窗口 1884×1292，监视浮窗 310×505，主窗口截图显示的启动日志没有「系统未启用悬浮窗截图排除」，仅有预期中的「F8 热键注册失败」（旧实例占用）；截图为 `C:\Users\DELL\AppData\Local\Temp\exp64_hidden_main.png`。
-- 当前旧实例 12164 仍运行旧 exp.63，未停止其课程自动化；新包的切换/重启待在合适时机完成。
+- 为避免打断正在进行的旧进程课程自动化，先用临时非活动桌面启动新包（`C:\Users\DELL\AppData\Local\Temp\hidden_desktop_coursebot_test.py`，子进程 LOCALAPPDATA 指向临时目录）：主窗口 1884×1292，监视浮窗 310×505，旧实例占用 F8 的警告符合预期，截图为 `C:\Users\DELL\AppData\Local\Temp\exp64_hidden_main.png`。该截图只显示滚动后的日志尾部，因此截屏警告是否缺失以随后的实机日志顶部为准。
+- 20:55 旧实例已停止自动化（浮窗显示「已停止」），以 WM_CLOSE 正常关闭 PID 12164；随后在真实桌面启动本包（PID 26692，`release/auto/exp64-capture-exclude/CourseBot.exe`）。主窗口标题为 `网课自动学习助手 · CourseBot v2.0.0-exp.64`，监视浮窗 `CourseBot · 运行与排障` 正常显示。将新进程主窗口日志滚到顶部截图（`C:\Users\DELL\AppData\Local\Temp\exp64_live_log_top.png`），20:55:37 的启动日志依次为「未找到课程学习页」「欢迎使用」「F8 说明」「操作顺序」「F8 紧急停止热键已注册」，**没有**「系统未启用悬浮窗截图排除」。当前 Edge 活动页标题不是「学生学习页面…」（20:56 为 `Servo 2040 手动校准 + 另外 4 个页面 - 用户1 - Microsoft Edge`），因此新进程的目标窗口下拉框为空，继续自动化前需切回课程页并重新选择窗口。
 
 ## exp.63 运行与排障监视浮窗
 
