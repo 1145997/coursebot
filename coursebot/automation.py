@@ -532,7 +532,12 @@ class AutomationWorker(threading.Thread):
                            receipt=str(delivery.receipt or ""),
                            evidence_dir=str(delivery.evidence_dir or ""),
                            attempt=delivery.attempt or "",
-                           provider=self.settings.repair_provider)
+                           provider=self.settings.repair_provider,
+                           reason=self._stop_reason)
+            else:
+                self._emit("repair_skipped", reason=self._stop_reason,
+                           provider=self.settings.repair_provider,
+                           enabled=bool(self.settings.auto_repair))
         self._repair_frame = None
 
     def _save_text_diagnostic(self, diagnostic, *, page_key='', question_key='', number='', name='text_input_diagnostic'):

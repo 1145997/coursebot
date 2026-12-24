@@ -167,6 +167,25 @@ class RepairDispatchTests(unittest.TestCase):
                          str(self.directory / "CourseBot" / "repairs" / THREAD /
                              f"{self.event['signature']}.json"))
         self.assertEqual(repair["provider"], "codex")
+        self.assertEqual(repair["reason"], worker._stop_reason)
+
+    def test_worker_reports_skipped_repair_with_reason_when_disabled(self):
+        worker = AutomationWorker(Settings(auto_repair=False, repair_thread_id=THREAD),
+                                  WindowInfo(1, "test", "test", 0, 0, 1000, 800),
+                                  queue.Queue(), threading.Event())
+        failure = capture(TypeError("PRIVATE_EXCEPTION"))
+        with (patch.object(worker, "_setup_logging"), patch.object(worker, "_log"),
+              patch.object(worker, "_preflight"), patch.object(worker, "_start"),
+              patch.object(worker, "_main_loop", side_effect=failure),
+              patch.object(worker, "_cleanup"), patch.object(worker.logger, "error")):
+            worker.run()
+        self.assertEqual(worker.queue.get_nowait()["type"], "stopped")
+        skipped = worker.queue.get_nowait()
+        self.assertEqual(skipped["type"], "repair_skipped")
+        self.assertEqual(skipped["reason"], worker._stop_reason)
+        self.assertEqual(skipped["provider"], "codex")
+        self.assertFalse(skipped["enabled"])
+        self.assertTrue(worker.queue.empty())
 
     def test_normal_stop_and_pending_submission_do_not_dispatch(self):
         worker = AutomationWorker(Settings(auto_repair=True, repair_thread_id=THREAD),

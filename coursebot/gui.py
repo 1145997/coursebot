@@ -23,6 +23,8 @@ from .editor_capture import read_editor_frame_value
 from .config import CONFIG_PATH, LOG_DIR, Settings, masked_key
 from .llm import LLMClient
 from .ocr import TextOCR
+from .monitor_chain import RepairChain, chain_state_path, load_repair_chain, save_repair_chain
+from .monitor_overlay import MonitorOverlay
 from .progress_overlay import ProgressOverlay
 from .repair_resume import (
     WATCHABLE_REPAIR_STATES,
@@ -98,6 +100,9 @@ class CourseBotApp:
         self._scan_busy = False
         self._last_error_reason = ""
         self._progress_overlay: ProgressOverlay | None = None
+        self._monitor_overlay: MonitorOverlay | None = None
+        self._repair_chain_path = chain_state_path()
+        self._repair_chain = load_repair_chain(self._repair_chain_path)
 
         self.dpi = max(96, int(root.winfo_fpixels("1i")))
         self.s = max(1.0, self.dpi / 96.0)
@@ -111,6 +116,7 @@ class CourseBotApp:
         self.refresh_windows(initial=True)
         self._apply_always_on_top()
         self._apply_progress_overlay()
+        self._apply_monitor_overlay()
         self._append_log("info", "欢迎使用网课自动学习助手。OpenCV 截图 + RapidOCR 识别 + LLM 答题。")
         self._append_log("info", f"按 F8 可随时紧急停止；配置保存在 {CONFIG_PATH}")
         self._append_log("info", "操作顺序：选择浏览器窗口 → 扫描预览确认识别 → 开始自动学习。")
@@ -227,6 +233,7 @@ class CourseBotApp:
         self.var_minimize = tk.BooleanVar(value=s.minimize_on_start)
         self.var_topmost = tk.BooleanVar(value=s.always_on_top)
         self.var_overlay = tk.BooleanVar(value=s.progress_overlay)
+        self.var_monitor_overlay = tk.BooleanVar(value=getattr(s, "monitor_overlay", True))
         self.var_preview = tk.BooleanVar(value=s.preview_enabled)
         self.var_debug = tk.BooleanVar(value=s.save_debug_frames)
         self.var_auto_repair = tk.BooleanVar(value=s.auto_repair)
@@ -527,6 +534,7 @@ class CourseBotApp:
             ("开始时最小化本窗口", self.var_minimize),
             ("窗口置顶", self.var_topmost),
             ("显示运行进度悬浮窗（即时生效）", self.var_overlay),
+            ("显示运行与排障监视浮窗（即时生效）", self.var_monitor_overlay),
         ]
         for i, (text, var) in enumerate(checks):
             cb = tk.Checkbutton(
@@ -545,14 +553,15 @@ class CourseBotApp:
                 padx=0,
                 pady=self.px(1),
                 command=(self._on_overlay_toggle if var is self.var_overlay else
+                         self._on_monitor_overlay_toggle if var is self.var_monitor_overlay else
                          self._on_check_change if var is self.var_topmost else None),
             )
             cb.grid(row=i, column=0, sticky="w", pady=self.px(2))
-        self._separator(f, 7)
-        self._field_row(f, 8, "最多连续学习", self.var_max_sections, "节；0=不设限")
-        self._field_row(f, 9, "无进度判定", self.var_stall, "秒后尝试恢复")
-        self._field_row(f, 10, "结束判定余量", self.var_margin, "秒")
-        self._field_row(f, 11, "其它测验重做上限", self.var_exam_retry, "轮")
+        self._separator(f, 8)
+        self._field_row(f, 9, "最多连续学习", self.var_max_sections, "节；0=不设限")
+        self._field_row(f, 10, "无进度判定", self.var_stall, "秒后尝试恢复")
+        self._field_row(f, 11, "结束判定余量", self.var_margin, "秒")
+        self._field_row(f, 12, "其它测验重做上限", self.var_exam_retry, "轮")
         self.label(
             f,
             "实验页可开关错题枚举。多选正常答两轮后逐题枚举未失败组合；正确题固定。",
@@ -560,7 +569,7 @@ class CourseBotApp:
             fg=MUTED,
             wraplength=self.px(330),
             justify="left",
-        ).grid(row=12, column=0, sticky="w", pady=(self.px(10), 0))
+        ).grid(row=13, column=0, sticky="w", pady=(self.px(10), 0))
 
     def _build_llm_tab(self) -> None:
         f = self.tab_llm
@@ -941,6 +950,7 @@ class CourseBotApp:
         self.var_minimize.set(s.minimize_on_start)
         self.var_topmost.set(s.always_on_top)
         self.var_overlay.set(s.progress_overlay)
+        self.var_monitor_overlay.set(getattr(s, "monitor_overlay", True))
         self.var_preview.set(s.preview_enabled)
         self.var_debug.set(s.save_debug_frames)
         self.var_auto_repair.set(s.auto_repair)
@@ -998,6 +1008,7 @@ class CourseBotApp:
         s.minimize_on_start = bool(self.var_minimize.get())
         s.always_on_top = bool(self.var_topmost.get())
         s.progress_overlay = bool(self.var_overlay.get())
+        s.monitor_overlay = bool(self.var_monitor_overlay.get())
         s.preview_enabled = bool(self.var_preview.get())
         s.save_debug_frames = bool(self.var_debug.get())
         s.auto_repair = bool(self.var_auto_repair.get())
@@ -1063,6 +1074,7 @@ class CourseBotApp:
         self._populate_settings()
         self._apply_always_on_top()
         self._apply_progress_overlay()
+        self._apply_monitor_overlay()
         self._append_log("warning", "已恢复默认设置（尚未保存到文件）")
 
     def _toggle_key(self) -> None:
@@ -1094,6 +1106,21 @@ class CourseBotApp:
     def _hide_progress_overlay(self) -> None:
         self.var_overlay.set(False)
         self._on_overlay_toggle()
+
+    def _on_monitor_overlay_toggle(self) -> None:
+        self.settings.monitor_overlay = bool(self.var_monitor_overlay.get())
+        self._apply_monitor_overlay()
+        try:
+            # 与进度悬浮窗一样，只保存该界面选项。
+            saved = Settings.load()
+            saved.monitor_overlay = self.settings.monitor_overlay
+            saved.save()
+        except Exception as exc:
+            self._append_log("error", f"运行监视浮窗设置保存失败：{exc}")
+
+    def _hide_monitor_overlay(self) -> None:
+        self.var_monitor_overlay.set(False)
+        self._on_monitor_overlay_toggle()
 
     def _show_main_window(self) -> None:
         self.root.deiconify()
@@ -1129,6 +1156,36 @@ class CourseBotApp:
                 clock=str(self.time_text.cget("text")), percent=float(self.progress["value"]),
                 stats=str(self.stats_text.cget("text")), running=self.running,
                 stopping=self.running and self.stop_event.is_set())
+
+    def _apply_monitor_overlay(self) -> None:
+        if not self.var_monitor_overlay.get():
+            if self._monitor_overlay is not None:
+                self._monitor_overlay.hide()
+            return
+        created = self._monitor_overlay is None
+        if created:
+            self._monitor_overlay = MonitorOverlay(
+                self.root, self.s, self._show_main_window, self.stop, self._hide_monitor_overlay,
+                self._return_to_course)
+        self._sync_monitor_overlay()
+        self._monitor_overlay.show()
+        if created and not self._monitor_overlay.capture_excluded:
+            self._append_log("warning", "系统未启用悬浮窗截图排除，请将运行监视浮窗移出课程正文区域")
+
+    def _sync_monitor_overlay(self) -> None:
+        if self._monitor_overlay is not None:
+            self._monitor_overlay.update(
+                text=str(self.state_text.cget("text")), color=str(self.status_dot.cget("fg")),
+                clock=str(self.time_text.cget("text")), percent=float(self.progress["value"]),
+                stats=str(self.stats_text.cget("text")), running=self.running,
+                stopping=self.running and self.stop_event.is_set(), chain=self._repair_chain)
+
+    def _persist_repair_chain(self) -> None:
+        try:
+            save_repair_chain(self._repair_chain_path, self._repair_chain)
+        except Exception as exc:
+            self._append_log("warning", f"排障链路记录保存失败：{exc}")
+        self._sync_monitor_overlay()
 
     # ------------------------------------------------------------------ 窗口
     def refresh_windows(self, initial: bool = False) -> None:
@@ -1458,6 +1515,7 @@ class CourseBotApp:
         self.progress.configure(value=0)
         self.status_dot.configure(fg=BLUE)
         self._apply_progress_overlay()
+        self._sync_monitor_overlay()
         self._append_log(
             "info",
             f"{'检查填空焦点（不填写）' if inspect_text_focus_only else '只读盘点整页批改' if inspect_review_only else '检查正文页尾（不切换）' if inspect_footer_only else '核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
@@ -1509,6 +1567,7 @@ class CourseBotApp:
         self.status_dot.configure(fg=WARN)
         self.state_text.configure(text="正在停止…")
         self._sync_progress_overlay()
+        self._sync_monitor_overlay()
 
     def _restore_idle_controls(self) -> None:
         self.start_btn.configure(state="normal", bg=ACCENT, text="开始自动学习")
@@ -1534,6 +1593,7 @@ class CourseBotApp:
         self.state_text.configure(text="已停止" if "出错" not in reason else "异常停止")
         self.status_dot.configure(fg=MUTED)
         self._sync_progress_overlay()
+        self._sync_monitor_overlay()
         try:
             self.root.deiconify()
             self.root.lift()
@@ -1543,10 +1603,50 @@ class CourseBotApp:
         self.worker = None
 
     # ------------------------------------------------------------------ 自动继续
+    def _observe_repair(self, msg: dict) -> None:
+        state = str(msg.get("state") or "")
+        provider = str(msg.get("provider") or "")
+        attempt = str(msg.get("attempt") or "")
+        receipt = str(msg.get("receipt") or "")
+        reason = str(msg.get("reason") or self._last_error_reason or "")
+        if self._repair_chain.apply_repair(
+            state=state, provider=provider, attempt=attempt, receipt=receipt, reason=reason
+        ):
+            self._persist_repair_chain()
+
+    def _observe_repair_skipped(self, msg: dict) -> None:
+        reason = str(msg.get("reason") or self._last_error_reason or "")
+        provider = str(msg.get("provider") or "")
+        enabled = bool(msg.get("enabled", self.settings.auto_repair))
+        self._repair_chain.apply_skipped(reason=reason, provider=provider, enabled=enabled)
+        self._persist_repair_chain()
+
+    def _observe_repair_result(self, msg: dict) -> None:
+        attempt = str(msg.get("attempt") or "")
+        if not self._repair_chain.attempt or attempt != self._repair_chain.attempt:
+            return
+        error = str(msg.get("error") or "")
+        outcome = str(msg.get("outcome") or "")
+        if error:
+            self._repair_chain.result_error(f"读取修复结果失败：{error}")
+        else:
+            self._repair_chain.apply_result(outcome)
+        self._persist_repair_chain()
+
+    def _finalize_continue_chain(self, done: bool, detail: str = "") -> None:
+        if self._repair_chain.stages["continue"].status != "active":
+            return
+        if done:
+            self._repair_chain.continue_done()
+        else:
+            self._repair_chain.continue_failed(detail or "自动继续失败")
+        self._persist_repair_chain()
+
     def _resume_after_repair(self, attempts: int = 3) -> None:
         if self.running or self._auto_continue_busy:
             return
         if not getattr(self.settings, "auto_continue_after_repair", True):
+            self._finalize_continue_chain(False, "自动继续功能已关闭")
             self._append_log("info", "自动继续功能已关闭，未自动开始学习。")
             return
         if not self.selected_window:
@@ -1554,10 +1654,12 @@ class CourseBotApp:
         if self.selected_window:
             self._append_log("success", "修复后的版本已启动，正在自动继续学习。")
             self.start(automatic=True)
+            self._finalize_continue_chain(self.running, "自动启动学习失败")
             return
         if attempts > 1:
             self.root.after(1500, lambda: self._resume_after_repair(attempts - 1))
             return
+        self._finalize_continue_chain(False, "未找到目标课程窗口")
         self._append_log("warning", "自动继续失败：未找到目标课程窗口，请手动选择后开始。")
 
     def _watch_repair(self, msg: dict) -> None:
@@ -1590,6 +1692,9 @@ class CourseBotApp:
         receipt = str(msg.get("receipt") or "")
         attempt = str(msg.get("attempt") or "")
         self._repair_watches.discard((receipt, attempt))
+        if self._repair_chain.attempt and attempt != self._repair_chain.attempt:
+            self._append_log("info", "收到已过期的排障结果，未自动继续。")
+            return
         error = str(msg.get("error") or "")
         if error:
             self._append_log("error", f"等待排障结果时出错：{error}")
@@ -1605,12 +1710,19 @@ class CourseBotApp:
             return
         self._append_log("success", "排障完成：已修复。")
         if self.running:
+            self._repair_chain.skip_auto_continue("修复结果到达时自动化仍在运行")
+            self._persist_repair_chain()
             self._append_log("warning", "修复结果到达时自动化仍在运行；本次不自动重新打包，修复会在下次启动时生效。")
             return
         if not self.var_auto_continue.get():
+            self._repair_chain.skip_auto_continue("已关闭修复后自动继续")
+            self._persist_repair_chain()
             self._append_log("info", "已关闭“修复成功后自动重新打包并继续运行”，未自动继续。")
             return
         if self._auto_continue_busy:
+            self._repair_chain.skip_auto_continue("正在重新打包另一版本")
+            self._persist_repair_chain()
+            self._append_log("warning", "已有自动重新打包任务在进行，未重复启动。")
             return
         self._start_auto_continue()
 
@@ -1625,17 +1737,25 @@ class CourseBotApp:
             self.header_status.configure(text="已停止", fg=MUTED)
             self.state_text.configure(text="已停止")
             self.status_dot.configure(fg=MUTED)
+        self._sync_progress_overlay()
+        self._sync_monitor_overlay()
         self._append_log(level, text)
 
     def _start_auto_continue(self) -> None:
         if not self._collect_settings(strict=False):
+            self._repair_chain.skip_auto_continue("自动继续配置校验失败")
+            self._persist_repair_chain()
             return
         if not self.settings.auto_continue_after_repair:
+            self._repair_chain.skip_auto_continue("自动继续功能已关闭")
+            self._persist_repair_chain()
             self._append_log("info", "自动继续设置已关闭，未重新打包。")
             return
         try:
             self.settings.save()
         except Exception as exc:
+            self._repair_chain.build_failed(f"保存配置失败：{exc}")
+            self._persist_repair_chain()
             self._abort_auto_continue(f"保存配置失败，无法自动继续：{exc}")
             return
         self._auto_continue_busy = True
@@ -1643,6 +1763,8 @@ class CourseBotApp:
         self.header_status.configure(text="正在重新打包", fg=WARN)
         self.state_text.configure(text="正在重新打包…")
         self.status_dot.configure(fg=WARN)
+        self._repair_chain.start_build()
+        self._persist_repair_chain()
         self._append_log("success", "修复成功，正在重新验证并打包新版本，完成后会自动继续学习……")
         snapshot = copy.copy(self.settings)
 
@@ -1661,22 +1783,34 @@ class CourseBotApp:
 
     def _on_auto_continue_done(self, msg: dict) -> None:
         if not msg.get("ok"):
-            self._abort_auto_continue("自动重新打包失败：" + str(msg.get("error") or "未知错误"))
+            error = str(msg.get("error") or "未知错误")
+            self._repair_chain.build_failed(error)
+            self._persist_repair_chain()
+            self._abort_auto_continue("自动重新打包失败：" + error)
             return
         build = msg.get("build")
         if not self.var_auto_continue.get():
             path = getattr(build, "app_dir", "")
+            self._repair_chain.build_done()
+            self._repair_chain.skip_auto_continue("已取消自动继续")
+            self._persist_repair_chain()
             self._abort_auto_continue(f"已取消自动继续。修复后的版本保存在 {path or '自动打包目录'}。", "info")
             return
         self._collect_settings(strict=False)
         try:
             self.settings.save()
         except Exception as exc:
+            self._repair_chain.continue_failed(f"保存配置失败：{exc}")
+            self._persist_repair_chain()
             self._abort_auto_continue(f"保存配置失败，无法自动继续：{exc}")
             return
+        self._repair_chain.launching()
+        self._persist_repair_chain()
         try:
             launch_repaired_app(build, CONFIG_PATH)
         except Exception as exc:
+            self._repair_chain.continue_failed(f"启动失败：{exc}")
+            self._persist_repair_chain()
             self._abort_auto_continue(f"启动修复后的版本失败：{exc}")
             return
         self._append_log("success", "修复后的版本已启动，正在自动继续学习。")
@@ -1797,8 +1931,12 @@ class CourseBotApp:
                 except Exception:
                     pass
         elif kind == "repair":
+            self._observe_repair(msg)
             self._watch_repair(msg)
+        elif kind == "repair_skipped":
+            self._observe_repair_skipped(msg)
         elif kind == "repair_result":
+            self._observe_repair_result(msg)
             self._on_repair_result(msg)
         elif kind == "auto_continue_done":
             self._on_auto_continue_done(msg)
@@ -1806,6 +1944,7 @@ class CourseBotApp:
             self._on_worker_stopped(str(msg.get("reason", "")))
         if kind in {"status", "stats"}:
             self._sync_progress_overlay()
+            self._sync_monitor_overlay()
 
     # ------------------------------------------------------------------ 其它
     def test_mouse_input(self) -> None:
@@ -1942,4 +2081,7 @@ def run_app(settings: Settings, *, continue_after_repair: bool = False) -> None:
     app = CourseBotApp(root, settings)
     if continue_after_repair:
         root.after(800, app._resume_after_repair)
+    elif app._repair_chain.recover_interrupted():
+        app._persist_repair_chain()
+        app._append_log("warning", "上次排障或自动继续未完成，链路状态已标记为中断。")
     root.mainloop()

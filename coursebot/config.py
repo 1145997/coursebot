@@ -69,6 +69,7 @@ class Settings:
     minimize_on_start: bool = True
     always_on_top: bool = False
     progress_overlay: bool = False
+    monitor_overlay: bool = True
     experimental_navigation: bool = True
     save_debug_frames: bool = True
     auto_repair: bool = False

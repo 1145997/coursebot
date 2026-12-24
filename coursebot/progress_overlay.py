@@ -11,13 +11,16 @@ from .capture import register_capture_overlay, unregister_capture_overlay
 
 
 class ProgressOverlay:
+    window_title = "CourseBot · 运行进度"
+    header_title = "运行进度"
+
     def __init__(self, root: tk.Tk, scale: float, on_open: Callable,
                  on_stop: Callable, on_close: Callable, on_return: Callable):
         self.root = root
         self.scale = scale
         self.window = tk.Toplevel(root)
         self.window.withdraw()
-        self.window.title("CourseBot · 运行进度")
+        self.window.title(self.window_title)
         # 不设 transient：Windows 会随主窗口最小化 transient 窗口。
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True)
@@ -30,12 +33,14 @@ class ProgressOverlay:
         self.capture_excluded = False
 
         card = tk.Frame(self.window, bg="#0f172a", padx=self.px(12), pady=self.px(10))
+        self.card = card
         card.pack(fill="both", expand=True)
         card.grid_columnconfigure(0, weight=1)
         header = tk.Frame(card, bg="#0f172a", cursor="fleur")
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
-        title = tk.Label(header, text="运行进度", bg="#0f172a", fg="#8fa4c2",
+        title = tk.Label(header, text=self.header_title, bg="#0f172a", fg="#8fa4c2",
                          font=("Microsoft YaHei UI", 9, "bold"), cursor="fleur")
+        self.title_label = title
         title.pack(side="left")
         close = self._button(header, "×", on_close)
         close.pack(side="right")
@@ -60,6 +65,7 @@ class ProgressOverlay:
                               fg="#8fa4c2", font=("Microsoft YaHei UI", 8), anchor="w")
         self.stats.grid(row=4, column=0, columnspan=2, sticky="ew")
         footer = tk.Frame(card, bg="#0f172a")
+        self.footer = footer
         footer.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(self.px(8), 0))
         self._button(footer, "主窗口", on_open).pack(side="left")
         self.return_button = self._button(footer, "回到课程", on_return, fg="#38bdf8")
@@ -101,7 +107,7 @@ class ProgressOverlay:
         # NOACTIVATE 窗口默认不占任务栏，鼠标操作不抢浏览器焦点。
         style = user32.GetWindowLongW(self._hwnd, -20)
         user32.SetWindowLongW(self._hwnd, -20, (style | 0x08000000) & ~0x00000080)
-        user32.SetWindowTextW(self._hwnd, "CourseBot · 运行进度")
+        user32.SetWindowTextW(self._hwnd, self.window_title)
         self.capture_excluded = register_capture_overlay(self._hwnd)
 
     def _on_destroy(self, event) -> None:

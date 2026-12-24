@@ -1,5 +1,18 @@
 # 本轮验证记录
 
+## exp.63 运行与排障监视浮窗
+
+运行页新增独立置顶浮窗「运行与排障」，默认开启，不占任务栏并注册截屏排除；在原有 `ProgressOverlay` 的窗口、拖动、关闭按钮基础上增加运行状态与五步排障链路。`coursebot/monitor_overlay.py` 提供 `MonitorOverlay`；`coursebot/monitor_chain.py` 定义 `RepairChain` 与 `ChainStage`，链路文件保存在 `%LOCALAPPDATA%\CourseBot\repair_chain.json`。
+
+`AutomationWorker.run` 在故障后先发 `stopped`，再发带 `reason` 的 `repair`；未产生 `RepairDelivery` 时发 `repair_skipped`，附带原因、provider 和 auto_repair 开关状态，使被过滤的失败也能在浮窗看到，而非静默跳过。`coursebot/gui.py` 处理这些消息并更新五步状态；自动继续的等待、重跑测试、打包、启动新版本和自动开始学习分别更新链路，`attempt` 不匹配的结果会被忽略。`run_app` 在非自动重启时调用 `recover_interrupted`，把上次中断的活动阶段标为失败。
+
+验证：
+
+- 新增 `tests/test_monitor_chain.py`（9 项），覆盖链式状态与中断恢复；`tests/test_repair_dispatch.py` 现有 11 项，新增 worker 的 `repair`/`repair_skipped` 消息覆盖；完整 `python -m unittest discover -s tests -q` 为 1080 项通过；`python -m compileall -q coursebot main.py tests` 与 `git diff --check` 通过。
+- 直接 Tk 渲染在 2560×1600、Tk scale 1.4896 下确认浮窗外框 444×509、标题 `CourseBot · 运行与排障`、截屏排除为真，五步呈现完成/进行中/待定状态；临时截图 `C:\Users\DELL\AppData\Local\Temp\monitor_overlay_smoke.png` 已人工检查。
+- 完整应用 Tk 冒烟 `C:\Users\DELL\AppData\Local\Temp\coursebot_monitor_gui_harness.py` 使用临时配置和链路文件验证：浮窗创建与显示、默认开关、`repair_skipped`、`dsh_started` 交付、`fixed` 结果及自动继续关闭、状态变更、链路落盘、开关隐藏/重现和设置保存均符合预期；未触及真实用户配置。真实自动继续后的新进程显示旧链路仍未实测，构建与实机运行待补。
+- 已知边界：旧「运行进度悬浮窗」与新「运行与排障」浮窗初始都位于右上区域，二者同时开启时可能重叠；新浮窗已包含进度信息，通常只需开启其一；两个窗口均可拖动分开。
+
 ## exp.62 宽屏批改勾叉漏读与终止故障漏报
 
 实页 `run_20261223_202427.log` 运行于自动继续在 20:24 启动的新版本：视频完成后，4 道章节测验题提交，平台判定未达到及格线并显示逐题红叉/绿钩。`20261223_203930_exam_recovery_stalled.png` 与 `exam_review_latest.json` 显示 4 道题批改均为 `unknown`，程序回顶重扫两次后于 20:39:30 停止。截图尺寸 2560×1528，红叉位于 x=1859–1878，绿钩位于 x=1855–1883；旧扫描上限 `int(width*.72)=1843` 全部漏掉，右侧目录勾位于 x≥2085，79% 上限为 2022，可包含批改勾叉并排除目录。
