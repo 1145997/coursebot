@@ -1,3 +1,9 @@
+# CourseBot v2.0.0-exp.64（本地实验修复版）
+
+- 修复打包版「运行与排障」监视浮窗无法从程序截屏/OCR 输入中排除：真实 exp.63 打包版的 GUI 日志出现 `[20:08:53] ! 系统未启用悬浮窗截图排除，请将运行监视浮窗移出课程正文区域`。原因是 PyInstaller 使用的 `packaging/coursebot.manifest` 缺少 Windows 10/11 的 `supportedOS` 声明，打包进程中的 `sys.getwindowsversion()` 报告 Windows 8.1 兼容值（build 9200），导致 `coursebot/capture.py` 的 19041 版本门槛停用 `SetWindowDisplayAffinity`，浮窗从未注册到截屏排除列表。
+- `packaging/coursebot.manifest` 已加入 Windows 10/11 的 `supportedOS` GUID `{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}`，并新增 `tests/test_packaging_manifest.py`。使用同一清单构建的探针中，`sys.getwindowsversion` 从 6.2.9200 恢复为 10.0.26300，Windows 11 下 Tk 浮窗 `SetWindowDisplayAffinity(0x11)` 成功；exp.64 打包版在隐藏桌面启动后的 GUI 日志也不再出现截屏排除失败警告。
+- 1093 项 Python 回归、compileall 及 diff 检查通过；本地构建 `release/auto/exp64-capture-exclude`（PE 版本 2.0.0-exp.64）。本版仅在本地验证，公开版仍为 exp.59。
+
 # CourseBot v2.0.0-exp.63（本地实验修复版）
 
 - 新增「运行与排障」监视浮窗：默认开启的独立置顶、可拖动、截屏排除窗口，显示运行状态、进度、播放时间、本次统计和五步排障链路；可在「运行」页开关。旧「运行进度悬浮窗」保留。

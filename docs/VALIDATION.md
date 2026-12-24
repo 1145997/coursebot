@@ -1,5 +1,23 @@
 # 本轮验证记录
 
+## exp.64 打包版监视浮窗截屏排除修复
+
+2026-12-24 20:08:53，正在运行的 2.0.0-exp.63 实机包（`release/auto/auto-20261224-200826/CourseBot.exe`，进程 12164）的 GUI 日志中包含：
+
+`[20:08:53] ! 系统未启用悬浮窗截图排除，请将运行监视浮窗移出课程正文区域`
+
+该行来自 `coursebot/gui.py:1172-1173`，说明 `_monitor_overlay.capture_excluded` 在创建时为假；源码和冻结 PYZ 中的 `coursebot.capture`、`coursebot.progress_overlay`、`coursebot.monitor_overlay` 均含截图排除逻辑，因此不是打包漏代码。由于浮窗没有注册，程序自己的自动化调试帧（如 `release/auto/auto-20261224-200826/logs/20261224_201807_exam_start.png`）也包含监视浮窗；旧版在 20:35 的浮窗截图见 `C:\Users\DELL\AppData\Local\Temp\overlay_prebuild.png`。
+
+根因：`CourseBot.spec` 使用 `packaging/coursebot.manifest`；该清单缺少 Windows 10/11 的 `compatibility/supportedOS` 声明，PyInstaller 进程中的 `GetVersionEx` / `sys.getwindowsversion()` 因兼容模式返回 6.2.9200（源码 Python 3.13.3 返回 10.0.26300）。`coursebot/capture.py:22-30` 的 `_display_affinity()` 要求 build≥19041，因此首次 `register_capture_overlay` 失败；`capture.py:33-43` 只有在 WDA 0x11 设置成功时才把 HWND 加入 `_overlay_windows`，所以后续每次截屏也不会再尝试排除该浮窗。用同一清单构建的临时探针 `C:\Users\DELL\AppData\Local\Temp\winver_manifest_probe\probe.py` 复现了 6.2.9200；加入 GUID 后同一探针返回 10.0.26300，Windows 11 下 Tk 浮窗 `SetWindowDisplayAffinity(0x11)` 成功。
+
+修复与验证：
+
+- `packaging/coursebot.manifest` 增加 Windows 10/11 的 supportedOS GUID `{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}`；新增 `tests/test_packaging_manifest.py`。`coursebot/__init__.py`、`packaging/version_info.txt`、清单程序集版本同步为 2.0.0-exp.64 / (2,0,0,73)。
+- 完整 `python -m unittest discover -s tests -q`：1093 项通过；`python -m compileall -q coursebot main.py tests`、`git diff --check` 通过。定向 `test_packaging_manifest.py` 1 项通过。
+- 本地构建 `build_auto.ps1 -Label exp64-capture-exclude -Python C:\Python313\python.exe` 成功，`release/auto/exp64-capture-exclude` 中的 PE 版本为 2.0.0-exp.64；提取内嵌清单确认包含 supportedOS GUID。复制当前运行配置到新目录（保留 `monitor_overlay=true`、`progress_overlay=false` 等）。
+- 为避免打断正在进行的旧进程课程自动化，使用临时非活动桌面启动新包（`C:\Users\DELL\AppData\Local\Temp\hidden_desktop_coursebot_test.py`，子进程 LOCALAPPDATA 指向临时目录）。主窗口 1884×1292，监视浮窗 310×505，主窗口截图显示的启动日志没有「系统未启用悬浮窗截图排除」，仅有预期中的「F8 热键注册失败」（旧实例占用）；截图为 `C:\Users\DELL\AppData\Local\Temp\exp64_hidden_main.png`。
+- 当前旧实例 12164 仍运行旧 exp.63，未停止其课程自动化；新包的切换/重启待在合适时机完成。
+
 ## exp.63 运行与排障监视浮窗
 
 运行页新增独立置顶浮窗「运行与排障」，默认开启，不占任务栏并注册截屏排除；在原有 `ProgressOverlay` 的窗口、拖动、关闭按钮基础上增加运行状态与五步排障链路。`coursebot/monitor_overlay.py` 提供 `MonitorOverlay`；`coursebot/monitor_chain.py` 定义 `RepairChain` 与 `ChainStage`，链路文件保存在 `%LOCALAPPDATA%\CourseBot\repair_chain.json`。
