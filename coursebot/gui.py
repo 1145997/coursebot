@@ -551,6 +551,11 @@ class CourseBotApp:
             wraplength=self.px(330),
             justify="left",
         ).grid(row=12, column=0, sticky="w", pady=(self.px(10), 0))
+        self.paged_exam_btn = self.button(
+            f, "开始分页考试（每批 30 题）", lambda: self.start(paged_exam_only=True),
+            "secondary", font=self.font_tiny,
+        )
+        self.paged_exam_btn.grid(row=13, column=0, sticky="w", pady=(self.px(8), 0))
 
     def _build_llm_tab(self) -> None:
         f = self.tab_llm
@@ -1391,7 +1396,7 @@ class CourseBotApp:
 
     # ------------------------------------------------------------------ 运行控制
     def start(self, *, verify_exam_only: bool = False, inspect_footer_only: bool = False, inspect_review_only: bool = False,
-              inspect_text_focus_only: bool = False) -> None:
+              inspect_text_focus_only: bool = False, paged_exam_only: bool = False) -> None:
         if self.running:
             return
         win = self.selected_window
@@ -1401,7 +1406,8 @@ class CourseBotApp:
         if not self._collect_settings(strict=True):
             return
         if (
-            not verify_exam_only and not inspect_footer_only and not inspect_review_only and not inspect_text_focus_only and self.settings.auto_quiz
+            not verify_exam_only and not inspect_footer_only and not inspect_review_only and not inspect_text_focus_only
+            and (self.settings.auto_quiz or paged_exam_only)
             and self.settings.llm_mode != "local"
             and not self.settings.api_key
         ):
@@ -1422,6 +1428,7 @@ class CourseBotApp:
         self.stop_btn.configure(state="normal", bg="#3a1720")
         self.start_btn.configure(state="disabled", bg="#244b36", text="运行中…")
         self.verify_exam_btn.configure(state="disabled")
+        self.paged_exam_btn.configure(state="disabled")
         self.footer_check_btn.configure(state="disabled")
         self.review_check_btn.configure(state="disabled")
         self.text_focus_check_btn.configure(state="disabled")
@@ -1433,7 +1440,7 @@ class CourseBotApp:
         self._apply_progress_overlay()
         self._append_log(
             "info",
-            f"{'检查填空焦点（不填写）' if inspect_text_focus_only else '只读盘点整页批改' if inspect_review_only else '检查正文页尾（不切换）' if inspect_footer_only else '核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
+            f"{'开始分页考试' if paged_exam_only else '检查填空焦点（不填写）' if inspect_text_focus_only else '只读盘点整页批改' if inspect_review_only else '检查正文页尾（不切换）' if inspect_footer_only else '核验已有测验选择' if verify_exam_only else '开始自动学习'}：{win.label()}；{'试运行（不点击）' if self.settings.dry_run else '真实点击模式'}",
         )
         focus_window(win.hwnd)
         overlap = self._root_overlaps(win)
@@ -1446,7 +1453,8 @@ class CourseBotApp:
             self._append_log("dry", "试运行：日志中的“将点击”不会实际移动鼠标。")
         self.worker = AutomationWorker(copy.copy(self.settings), win, self.queue, self.stop_event,
                                        verify_exam_only=verify_exam_only,inspect_footer_only=inspect_footer_only,
-                                       inspect_review_only=inspect_review_only,inspect_text_focus_only=inspect_text_focus_only)
+                                       inspect_review_only=inspect_review_only,inspect_text_focus_only=inspect_text_focus_only,
+                                       paged_exam_only=paged_exam_only)
         self.worker.start()
 
     def _minimize_self(self) -> None:
@@ -1488,6 +1496,7 @@ class CourseBotApp:
         self._last_error_reason = reason
         self.start_btn.configure(state="normal", bg=ACCENT, text="开始自动学习")
         self.verify_exam_btn.configure(state="normal")
+        self.paged_exam_btn.configure(state="normal")
         self.footer_check_btn.configure(state="normal")
         self.review_check_btn.configure(state="normal")
         self.text_focus_check_btn.configure(state="normal")
