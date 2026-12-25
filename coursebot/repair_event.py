@@ -33,6 +33,7 @@ _POPUP_PENDING_STOP = re.compile(
 )
 _PENDING_STOP_CATEGORIES = frozenset({"popup_feedback_unconfirmed", "exam_feedback_unconfirmed"})
 _NAVIGATION_MARKERS = (
+    ("paged_exam_stopped", "分页考试处理停止："),
     ("exam_bottom_incomplete", "同一底部缺题位置已微调两次仍不完整"),
     ("exam_submit_missing", "测验底部提交入口仍未确认"),
     ("exam_case_structure", "共用案例题父子结构或题量未完整核验"),

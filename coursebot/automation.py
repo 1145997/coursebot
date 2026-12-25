@@ -206,7 +206,7 @@ class AutomationWorker(threading.Thread):
         out_queue: queue.Queue,
         stop_event: threading.Event,
         *, verify_exam_only: bool = False, inspect_footer_only: bool = False, inspect_review_only: bool = False,
-        inspect_text_focus_only: bool = False,
+        inspect_text_focus_only: bool = False, paged_exam_only: bool = False,
     ):
         super().__init__(daemon=True, name="coursebot-automation")
         self.settings = settings
@@ -214,6 +214,7 @@ class AutomationWorker(threading.Thread):
         self.inspect_footer_only = inspect_footer_only
         self.inspect_review_only = inspect_review_only
         self.inspect_text_focus_only = inspect_text_focus_only
+        self.paged_exam_only = paged_exam_only
         self.window = window
         self.queue = out_queue
         self.stop_event = stop_event
@@ -499,6 +500,15 @@ class AutomationWorker(threading.Thread):
             if self.verify_exam_only:
                 self._verify_answered_exam()
                 return
+            if self.paged_exam_only:
+                from .paged_exam import PagedExamError
+                from .paged_exam_runtime import run_paged_exam_worker
+
+                try:
+                    self._stop_reason = run_paged_exam_worker(self)
+                except PagedExamError as exc:
+                    raise NavigationFailed(f"分页考试处理停止：{exc}") from exc
+                return
             try:
                 self._start()
             except ExamRecoveryWait as exc:
@@ -535,7 +545,7 @@ class AutomationWorker(threading.Thread):
                            evidence_dir=str(delivery.evidence_dir or ""),
                            attempt=delivery.attempt or "",
                            provider=self.settings.repair_provider,
-                           reason=self._stop_reason)
+                           reason=self._stop_reason, paged_exam_only=self.paged_exam_only)
             else:
                 self._emit("repair_skipped", reason=self._stop_reason,
                            provider=self.settings.repair_provider,

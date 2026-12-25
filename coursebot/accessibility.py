@@ -907,7 +907,7 @@ class BrowserAccessibility:
                 "{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=typelib.IUIAutomation
             )
 
-    def _read_cached(self) -> CourseSnapshot:
+    def _read_cached(self, *, tree_only: bool = False) -> CourseSnapshot | AccessibleNode | None:
         """批量抓取原生树缓存，避开逐属性跨进程遍历浏览器标签栏。"""
         started = time.monotonic()
         self._generation += 1
@@ -993,6 +993,11 @@ class BrowserAccessibility:
             return node
 
         tree = visit(cached)
+        if tree_only:
+            if truncated:
+                self._controls.clear()
+                return None
+            return tree
         documents = [node for node in tree.walk() if node.kind == "DocumentControl"]
         diagnostics = {
             "strategy": "native-cache", "nodes": count, "documents": len(documents),
@@ -1028,6 +1033,55 @@ class BrowserAccessibility:
         if not result.complete:
             self._controls.clear()
         return result
+
+    def read_paged_exam_tree(self) -> AccessibleNode | None:
+        """Read the visible exam document without requiring a course-section URL."""
+        try:
+            self._open()
+            return self._read_cached(tree_only=True)
+        except Exception:
+            self._controls.clear()
+            return None
+
+    def fill_empty_paged_field(self, token: str, text: str) -> None:
+        """Set a freshly identified empty field once. The caller verifies the new value."""
+        from .windows import is_foreground, replace_focused_text
+
+        control = self._controls.get(token)
+        if control is None or not token.startswith(f"{self._generation}:"):
+            raise AccessibilityActionError("分页考试文本控件已过期")
+        try:
+            if (not is_foreground(self.window.hwnd) or control.IsOffscreen or not control.IsEnabled
+                    or control.GetTopLevelControl().NativeWindowHandle != self.window.hwnd):
+                raise AccessibilityActionError("分页考试文本控件不在前台或不可用")
+            pattern = control.GetPattern(self._auto.PatternId.ValuePattern)
+            if pattern is not None:
+                if pattern.IsReadOnly or pattern.Value != "":
+                    raise AccessibilityActionError("分页考试空位不可写或已填入内容")
+                if not pattern.SetValue(text, waitTime=.1):
+                    raise AccessibilityActionError("分页考试文本输入未获确认")
+                return
+            if (control.ControlTypeName != "DocumentControl"
+                    or not re.fullmatch(r"ueditor_\d+", str(control.AutomationId or ""))
+                    or not control.IsKeyboardFocusable):
+                raise AccessibilityActionError("分页考试空位没有可核验的写入方式")
+            pattern = control.GetPattern(self._auto.PatternId.TextPattern)
+            runtime = tuple(control.GetRuntimeId())
+            if not pattern or not runtime or _ueditor_value(pattern) != "":
+                raise AccessibilityActionError("分页考试编辑器值未确认或已有内容")
+            control.SetFocus()
+
+            def same_editor():
+                return (tuple(control.GetRuntimeId()) == runtime
+                        and self._ueditor_focus_matches(control, runtime))
+
+            if (not same_editor() or _ueditor_value(pattern) != ""
+                    or not replace_focused_text(text, self.window.hwnd, focus_check=same_editor)):
+                raise AccessibilityActionError("分页考试编辑器焦点或输入未获确认")
+        except AccessibilityActionError:
+            raise
+        except Exception as exc:
+            raise AccessibilityActionError("无法核验分页考试文本输入") from exc
 
     def read(self) -> CourseSnapshot:
         try:
