@@ -29,6 +29,20 @@ def setup(s=None):
     return w, frame
 
 
+def text_content_snapshot(**changes):
+    values = dict(
+        page_key='course:chapter@0', page_kind='unknown', body_token='body',
+        content_tab_token='knowledge', content_tab_label='学习知识', content_tab_selected=False,
+        quiz_tab_token='quiz', next_token='footer', next_label='下一节',
+        next_offscreen=True, next_enabled=True,
+        pending=[PendingChapter('curnext', '下一节', 'next')],
+        diagnostics=dict(page_title='合成知识页',
+            task_tabs=[dict(label='学习知识'), dict(label='学习测验')],
+            video_tasks=dict(markers=0)))
+    values.update(changes)
+    return CourseSnapshot(**values)
+
+
 class ContentTabRecoveryTests(unittest.TestCase):
     def test_passed_quiz_with_current_pending_enters_only_real_knowledge_tab(self):
         s = snapshot(); before = asdict(s); w, _ = setup(s)
@@ -195,6 +209,64 @@ class ContentTabRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(StopAutomation, ''):
             w._recover_accessible_content(s)
         w._activate_accessible.assert_not_called()
+
+    def test_loaded_text_knowledge_page_is_ready_after_recovery_request_instead_of_timing_out(self):
+        s = text_content_snapshot(); w, _ = setup(s)
+        state = ContentTabProgress('course:chapter@1', 100, 1, True)
+        w._content_tab_progress['course:chapter'] = state
+        with patch('coursebot.automation.time.monotonic', return_value=140):
+            self.assertFalse(w._recover_accessible_content(s))
+        self.assertTrue(state.ready)
+        w._activate_accessible.assert_not_called()
+        w._navigate_footer.assert_not_called()
+
+    def test_legacy_saved_inventory_with_loaded_knowledge_text_also_skips_reclick(self):
+        s = text_content_snapshot()
+        w, _ = setup(s)
+        with patch('coursebot.automation.time.monotonic', return_value=100):
+            self.assertFalse(w._recover_accessible_content(s))
+        w._activate_accessible.assert_not_called(); w._navigate_footer.assert_not_called()
+
+    def test_passed_quiz_on_loaded_text_knowledge_page_continues_to_pending_or_footer(self):
+        s = text_content_snapshot(); w, _ = setup(s)
+        w._course_controller.page_key = s.page_key
+        w._chapter_quiz_done = True
+        w._ensure_foreground = Mock(return_value=True)
+        w._probe_accessible_popup = Mock(return_value=False)
+        w._body_signature = (s.page_key, s.page_kind, 0, False, True, True)
+        w._body_seen_at = w._body_changed_at = 90
+        with patch('coursebot.automation.time.monotonic', return_value=100):
+            self.assertTrue(w._accessible_video_tick(s))
+        w._navigate_footer.assert_called_once_with(s)
+        w._activate_accessible.assert_not_called()
+        self.assertEqual(s.pending[0].key, 'curnext')
+
+    def test_unpassed_text_knowledge_page_still_opens_only_quiz_tab(self):
+        s = text_content_snapshot(); w, _ = setup(s)
+        w._ensure_foreground = Mock(return_value=True)
+        w._probe_accessible_popup = Mock(return_value=False)
+        w._body_signature = (s.page_key, s.page_kind, 0, False, True, True)
+        w._body_seen_at = w._body_changed_at = 90
+        with patch('coursebot.automation.time.monotonic', return_value=100):
+            self.assertTrue(w._accessible_video_tick(s))
+        w._activate_accessible.assert_called_once_with('quiz', '正文无播放器，先进入本节测验标签核验')
+        w._navigate_footer.assert_not_called()
+
+    def test_loaded_text_knowledge_page_with_current_pending_stays_bounded_without_reclicking_tab(self):
+        s = text_content_snapshot()
+        s.pending.insert(0, PendingChapter('curchapter', '当前节', 'cur'))
+        w, _ = setup(s); w._course_controller.page_key = s.page_key
+        w._chapter_quiz_done = True
+        w._ensure_foreground = Mock(return_value=True)
+        w._probe_accessible_popup = Mock(return_value=False)
+        w._body_signature = (s.page_key, s.page_kind, 0, False, True, True)
+        w._body_seen_at = w._body_changed_at = 90
+        with patch('coursebot.automation.time.monotonic', return_value=100):
+            self.assertTrue(w._accessible_video_tick(s))
+        w._activate_accessible.assert_not_called(); w._navigate_footer.assert_not_called()
+        with patch('coursebot.automation.time.monotonic', return_value=131):
+            with self.assertRaisesRegex(NavigationFailed, '本节目录仍有待办'):
+                w._accessible_video_tick(s)
 
 
 if __name__ == '__main__':

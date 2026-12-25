@@ -133,6 +133,8 @@ class ExamProgress:
     pending_recovery_attempts: int = 0
     pending_recovery_phase: str = ''
     pending_recovery_feedback: set[tuple] = field(default_factory=set)
+    review_all_correct: bool = False
+    review_all_correct_numbers: tuple[str, ...] = ()
     expected_keys: tuple[str, ...] = ()
     compound: bool = False
 
@@ -613,7 +615,11 @@ class AutomationWorker(threading.Thread):
                     return
                 progress = ExamProgress(scope=snapshot.page_key.split('@')[0], initialized=True)
                 progress.memory.load(LOG_DIR / 'exam_retry_history.json', progress.scope)
-                self._collect_exam_review(progress)
+                frame, view, _ = self._collect_exam_review(progress)
+                if self._confirm_review_all_correct(view, frame, progress, snapshot.page_key, scanned=True):
+                    self._status('completed', '当前测验任务点已完成')
+                    self._stop_reason = '只读确认当前测验已通过，未作答、提交或切换章节'
+                    return
                 self._stop_reason = '整页批改盘点完成，未改选项、调用模型、提交或切换章节'
                 return
             except ForegroundRecheck:
@@ -1457,6 +1463,14 @@ class AutomationWorker(threading.Thread):
         if snapshot.videos and inventory != self._last_inventory_text:
             self._last_inventory_text = inventory
             self._log(snapshot.inventory_text())
+        pending_exam = self._exam_progress
+        if (self._confirmed_knowledge_text(snapshot)
+                and (self._chapter_quiz_done or snapshot.quiz_completed is True)
+                and not (pending_exam and pending_exam.submission_pending
+                    and (not pending_exam.scope or pending_exam.scope == snapshot.page_key.split('@')[0]))):
+            # 已通过测验且当前知识正文已确认加载：不再重复切回已选中的学习知识标签，
+            # 交给现有待办/页尾门槛决定是否离开；当前节仍有待办时仍保持等待与拦截。
+            return self._open_accessible_pending(snapshot)
         if decision.action is Action.STOP:
             raise NavigationFailed(decision.reason)
         if decision.action is Action.LEGACY_PAGE:
@@ -1584,6 +1598,24 @@ class AutomationWorker(threading.Thread):
         self._log(f"控件操作：{self._browser_reader.last_action}")
         return True
 
+    @staticmethod
+    def _confirmed_knowledge_text(snapshot: CourseSnapshot) -> bool:
+        """已加载的纯文字学习知识正文：没有媒体/文档任务，但正文确已出现。"""
+        if (snapshot.page_kind != 'unknown' or not snapshot.complete
+                or snapshot.videos or snapshot.documents or snapshot.popup_quiz
+                or not snapshot.content_tab_token):
+            return False
+        diagnostics = snapshot.diagnostics or {}
+        if diagnostics.get('knowledge_content'):
+            return True
+        # 兼容本修复前保存的完整清单：仍须有正文标题、唯一学习知识标签且无任务标记。
+        tasks = diagnostics.get('video_tasks') or {}
+        tabs = diagnostics.get('task_tabs') or []
+        return bool(diagnostics.get('page_title') and tasks.get('markers', 0) == 0
+                    and any(isinstance(tab, dict)
+                        and re.fullmatch(r'\d*\s*学习知识', str(tab.get('label', '')).strip())
+                        for tab in tabs))
+
     def _recover_accessible_content(self, snapshot: CourseSnapshot) -> bool:
         """只进入真实学习知识标签后重盘；测验通过不代表其它同节任务完成。"""
         scope = snapshot.page_key.split('@')[0]
@@ -1597,7 +1629,8 @@ class AutomationWorker(threading.Thread):
         chapter = scope.split(':')[-1]
         current_pending = any(row.key == f'cur{chapter}' for row in snapshot.pending)
         quiz_done = self._chapter_quiz_done or snapshot.quiz_completed is True
-        if snapshot.videos or snapshot.documents or snapshot.page_kind in {'intro', 'empty', 'other'}:
+        if (snapshot.videos or snapshot.documents or snapshot.page_kind in {'intro', 'empty', 'other'}
+                or self._confirmed_knowledge_text(snapshot)):
             if state is not None:
                 state.ready = True
             return False
@@ -1919,9 +1952,69 @@ class AutomationWorker(threading.Thread):
                 return True
         raise NavigationFailed("已操作橙色目录，但未确认章节切换，停止重复点击")
 
+    @staticmethod
+    def _chapter_scope(page_key: str) -> str:
+        return page_key.split('@', 1)[0]
+
+    @staticmethod
+    def _same_chapter(left: str, right: str) -> bool:
+        return bool(left and right and
+                    AutomationWorker._chapter_scope(left) == AutomationWorker._chapter_scope(right))
+
+    @staticmethod
+    def _document_identity_suffix(document) -> str:
+        marker = ':document:'
+        return document.key.split(marker, 1)[1] if marker in document.key else document.key
+
+    def _carry_verified_documents(self, fresh: CourseSnapshot, verified: CourseSnapshot) -> CourseSnapshot:
+        """同章卡片后缀变化时，仅沿用结构和页几何都一致且已被核验的文档完成证据。"""
+        if fresh.page_key == verified.page_key or not verified.documents:
+            return fresh
+        known = {}
+        for document in verified.documents:
+            if document.completed is True and not document.problem:
+                known[self._document_identity_suffix(document)] = (
+                    self._document_page_signature(document))
+        if not known:
+            return fresh
+        documents = []
+        carried = False
+        for document in fresh.documents:
+            match = known.get(self._document_identity_suffix(document))
+            if (document.completed is None and not document.problem and match is not None
+                    and self._document_page_signature(document) == match):
+                documents.append(replace(document, completed=True))
+                carried = True
+            else:
+                documents.append(document)
+        if not carried:
+            return fresh
+        return replace(fresh, documents=documents,
+            diagnostics={**fresh.diagnostics, 'document_completion_evidence': 'same-chapter-card-change'})
+
+    def _reuse_same_chapter_verification(self, fresh: CourseSnapshot,
+                                         verified: CourseSnapshot) -> CourseSnapshot:
+        """卡片索引抖动不是换章；只在无相反任务证据时沿用刚核验的整节清单。"""
+        fresh = self._verified_document_snapshot(fresh)
+        if fresh.page_key == verified.page_key or not self._same_chapter(fresh.page_key, verified.page_key):
+            return fresh
+        fresh = self._carry_verified_documents(fresh, verified)
+        if (fresh.popup_quiz or fresh.videos or fresh.documents
+                or fresh.quiz_completed is False
+                or fresh.page_kind in {'video', 'document', 'quiz'}):
+            return fresh
+        if (verified.videos or verified.documents or verified.quiz_completed is True
+                or verified.page_kind in {'document', 'video', 'quiz', 'intro', 'empty'}):
+            # 长正文显露页尾后，离屏内容 iframe 可能暂不进入可访问性树；
+            # 章节身份未变且没有相反任务证据，才沿用显露前已核验的清单。
+            return replace(fresh, videos=verified.videos, documents=verified.documents,
+                page_kind=verified.page_kind, quiz_completed=verified.quiz_completed,
+                diagnostics={**fresh.diagnostics, 'same_chapter_reused_inventory': True})
+        return fresh
+
     def _seek_footer(self, snapshot: CourseSnapshot | None = None):
         """UIA 先显露页尾；否则仅在正文滚动。静止画面不能证明到达末节。"""
-        origin = snapshot.page_key if snapshot else None
+        origin = self._chapter_scope(snapshot.page_key) if snapshot else None
         reveals = 0
         native_end_tried = False
         previous = None
@@ -1935,8 +2028,8 @@ class AutomationWorker(threading.Thread):
                 if not snapshot.complete or not snapshot.page_key:
                     raise NavigationFailed(snapshot.problem or '寻找页尾时清单不完整，未切换')
                 if origin is None:
-                    origin = snapshot.page_key
-                if snapshot.page_key != origin:
+                    origin = self._chapter_scope(snapshot.page_key)
+                if self._chapter_scope(snapshot.page_key) != origin:
                     raise NavigationFailed('寻找页尾期间章节已变化，已撤销本次导航')
                 bounds = snapshot.next_bounds
                 visible = bounds and self.window.contains(int((bounds[0]+bounds[2])/2),int((bounds[1]+bounds[3])/2))
@@ -2014,9 +2107,9 @@ class AutomationWorker(threading.Thread):
             raise StopAutomation()
         frame,view,located = self._seek_footer(snapshot)
         fresh = self._browser_reader.read()
-        if not fresh.complete or fresh.page_key != snapshot.page_key:
+        if not fresh.complete or not fresh.page_key or not self._same_chapter(fresh.page_key, snapshot.page_key):
             raise NavigationFailed('定位页尾后章节或清单改变，未点击旧按钮')
-        fresh = self._verified_document_snapshot(fresh)
+        fresh = self._reuse_same_chapter_verification(fresh, snapshot)
         block = fresh.navigation_block(self._chapter_quiz_done)
         if block or fresh.next_enabled is False:
             raise NavigationFailed((block or '下一节按钮不可用')+'；未切换')
@@ -2039,7 +2132,7 @@ class AutomationWorker(threading.Thread):
         for _ in range(15):
             self._sleep(.8)
             check=self._browser_reader.read()
-            if check.complete and check.page_key and check.page_key != fresh.page_key:
+            if check.complete and check.page_key and not self._same_chapter(check.page_key, fresh.page_key):
                 self.sections_finished += 1
                 self._chapter_quiz_done = False
                 self._reset_video_tracking()
@@ -3181,6 +3274,60 @@ class AutomationWorker(threading.Thread):
         self._log(f'已确认当前章节测验通过：{evidence}', 'success')
         return True
 
+    def _confirm_review_all_correct(
+        self, view: PageView, frame: Frame, progress: ExamProgress | None,
+        origin: str = '', *, scanned: bool = False,
+    ) -> bool:
+        """通过后的只读批改页可能隐藏选项且无任务点标记；仅整页逐题判对可确认。"""
+        if (progress is None or not view.exam.review or view.exam.confirm
+                or view.exam.retry_required or view.exam.submit is not None
+                or not view.exam.result or self._browser_reader is None):
+            return False
+        origin = origin or self._course_controller.page_key
+        snapshot = self._browser_reader.read()
+        if (not isinstance(snapshot, CourseSnapshot) or not snapshot.complete
+                or not snapshot.page_key or snapshot.page_kind != 'quiz'
+                or snapshot.videos or snapshot.popup_quiz):
+            return False
+        if origin and snapshot.page_key.split('@')[0] != origin.split('@')[0]:
+            raise NavigationFailed('确认测验结果时课程章节已变化，未接受旧页面结果')
+        if snapshot.quiz_completed is False:
+            return False
+        caller_view = view
+        if snapshot.quiz_completed is True:
+            evidence = 'current-chapter-task-completed'
+        else:
+            if snapshot.quiz_submit_token:
+                return False
+            diagnostics = snapshot.diagnostics if isinstance(snapshot.diagnostics, dict) else {}
+            keys = diagnostics.get('exam_expected_question_keys')
+            total = diagnostics.get('exam_top_level_total')
+            if (diagnostics.get('exam_structure_complete') is not True
+                    or not isinstance(keys, (list, tuple)) or not keys
+                    or any(not isinstance(key, str) or not key for key in keys)
+                    or len(set(keys)) != len(keys)
+                    or type(total) is not int or total <= 0
+                    or (view.exam.total is not None and view.exam.total != total)):
+                return False
+            evidence = 'all-graded-questions-correct'
+            if not scanned:
+                try:
+                    frame, view, _ = self._collect_exam_review(progress)
+                except NavigationFailed:
+                    return False
+            if (not progress.review_all_correct
+                    or not progress.review_all_correct_numbers
+                    or set(keys) != set(progress.review_all_correct_numbers)):
+                return False
+            if (not view.exam.review or view.exam.confirm or view.exam.retry_required
+                    or view.exam.submit is not None or not view.exam.result):
+                return False
+        for target in (caller_view, view):
+            target.exam.passed = target.exam.result = True
+            target.exam.result_evidence = evidence
+        self._log(f'已确认当前章节测验通过：{evidence}', 'success')
+        return True
+
     def _exam_result_ready(self, view: PageView) -> bool:
         if not view.exam.result or view.exam.retry_required or view.exam.confirm:
             return False
@@ -3266,18 +3413,25 @@ class AutomationWorker(threading.Thread):
         if _pass == 0:
             progress.review_items.clear()
             progress.review_feedback.clear()
+        progress.review_all_correct = False
+        progress.review_all_correct_numbers = ()
         frame = self._scroll_exam_to_top()
         view = self._scan(frame)
         previous = None
         stable = 0
         observed = set()
+        feedback_verdicts: dict[str, set[str]] = {}
         saw_review = False
+        saw_result = False
+        saw_retry_required = False
         diagnostics = []
         graded = set()
         seen_numbers = set()
         for step in range(90):
             self._check_stop()
             saw_review |= view.exam.review
+            saw_result |= view.exam.result
+            saw_retry_required |= view.exam.retry_required or view.exam.retry_dialog
             if view.exam.total and progress.total and view.exam.total != progress.total:
                 raise NavigationFailed('同次批改盘点题量发生变化，保留旧记忆等待核验')
             progress.bind_structure(view.exam)
@@ -3290,6 +3444,7 @@ class AutomationWorker(threading.Thread):
             diagnostics.append(diagnostic)
             self._save_debug(frame, view, f'exam_review_{progress.retry_attempts}_{step:02}')
             for feedback in view.exam.feedback:
+                feedback_verdicts.setdefault(feedback.question.number, set()).add(feedback.verdict)
                 signature = (feedback.question.number, question_identity(feedback.question), tuple(feedback.answer), feedback.verdict)
                 if signature in observed:
                     continue
@@ -3331,9 +3486,21 @@ class AutomationWorker(threading.Thread):
         last = len(expected_numbers)
         missing = [number for number in expected_numbers if number not in graded]
         expected = set(expected_numbers)
+        all_correct = bool(
+            expected_numbers and saw_review and saw_result and not saw_retry_required
+            and set(feedback_verdicts) == expected
+            and all('correct' in feedback_verdicts[number]
+                and not (feedback_verdicts[number] & {'wrong', 'partial'})
+                for number in expected_numbers))
+        if all_correct:
+            progress.review_all_correct = True
+            progress.review_all_correct_numbers = tuple(expected_numbers)
         if graded - expected:
             raise NavigationFailed('批改题号超出当前题量，保留旧记忆等待核验')
         if missing or not graded:
+            if all_correct:
+                self._log(f"整页批改核验 {len(expected_numbers)}/{last} 题均为判对；确认当前测验已通过", 'success')
+                return frame, view, saw_review
             if _pass == 0:
                 self._log(f"批改未读齐（缺第 {','.join(missing) or '?'} 题），回顶重扫一次；未开始下一轮作答", 'warning')
                 return self._collect_exam_review(progress, _pass=1)
@@ -3730,6 +3897,11 @@ class AutomationWorker(threading.Thread):
                     progress.submission_pending = False
                 elif view.exam.review and not view.exam.confirm:
                     frame, view, _ = self._collect_exam_review(progress)
+                    if self._confirm_review_all_correct(view, frame, progress, scanned=True):
+                        progress.submission_pending = False
+                        self._chapter_quiz_done = True
+                        self._status("exam", "章节测验已完成" if self.verify_exam_only else "章节测验已完成，准备下一节")
+                        return True
                     current = tuple((n, *value) for n, value in progress.review_feedback.items())
                     before = {str(n): (tuple(answer), verdict) for n, answer, verdict in progress.submission_baseline}
                     fresh = any(str(n) not in before or before[str(n)] != (tuple(answer), verdict)
@@ -3750,7 +3922,8 @@ class AutomationWorker(threading.Thread):
                 if self._exam_needs_retry(view, progress):
                     return self._retry_failed_exam(view, frame, progress)
                 if not self._confirm_exam_result(view):
-                    raise NavigationFailed('结果页已出现，但尚未确认当前测验通过状态；未重复作答或提交')
+                    if not self._confirm_review_all_correct(view, frame, progress):
+                        raise NavigationFailed('结果页已出现，但尚未确认当前测验通过状态；未重复作答或提交')
             if self._exam_result_ready(view) and not progress.in_retry:
                 score = self._exam_score(view)
                 if not self._chapter_quiz_done:
@@ -4433,6 +4606,8 @@ class AutomationWorker(threading.Thread):
             frame = self._scroll_exam_to_top()
             view = self._scan(frame)
             if self._confirm_exam_result(view, origin):
+                return frame, view
+            if self._confirm_review_all_correct(view, frame, progress, origin):
                 return frame, view
             updated = any(number in previous and previous[number] != (letters, verdict)
                           and verdict in {'correct','wrong','partial'}

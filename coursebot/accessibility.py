@@ -721,9 +721,11 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
         snapshot.quiz_tab_token = quiz_tab.token
     main = next((node for node in ordered if node.automation_id == "mainid"), root)
     main_nodes = list(main.walk())
+    page_header = None
     if main is not root and main.children:
         header = main.children[0]
         if header.automation_id not in {'pageDiv','qqqq','selector','prev_tab'}:
+            page_header = header
             title = next((node.label.strip() for node in header.walk() if node.label.strip()), '')
             if title:
                 snapshot.diagnostics['page_title'] = title[:200]
@@ -767,6 +769,22 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             if images and not interactive:
                 snapshot.page_kind = 'intro'
                 snapshot.diagnostics['static_content'] = dict(kind='rendered-image-intro',images=len(images))
+    if (snapshot.page_kind == 'unknown' and snapshot.complete and not snapshot.videos
+            and not snapshot.documents and snapshot.content_tab_token and not markers):
+        # 纯文字学习知识正文没有播放器/文档控件，须保留“已加载正文”的独立证据，
+        # 不能把已加载的知识页当成仍在等待资源加载的未知页反复点击标签。
+        excluded = set()
+        for bar in body_bars:
+            excluded.update(id(node) for node in bar.walk())
+        if page_header is not None:
+            excluded.update(id(node) for node in page_header.walk())
+        body_text = "".join(
+            node.label.strip() for node in main_nodes
+            if id(node) not in excluded and node.label.strip()
+            and not is_task_marker(node) and node.kind != 'DocumentControl')
+        characters = len(re.sub(r'\s+', '', body_text))
+        if characters >= 20:
+            snapshot.diagnostics['knowledge_content'] = dict(text_chars=characters)
     if snapshot.page_kind == 'quiz' and markers:
         statuses = [task_status(marker) for marker in markers]
         if all(status is True for status in statuses):

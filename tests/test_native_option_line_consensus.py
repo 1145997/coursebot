@@ -127,6 +127,38 @@ class NativeOptionLineConsensusTests(unittest.TestCase):
         self.assertTrue(questions[1].options[0].selected)
         self.assertFalse(questions[1].options[1].selected)
 
+    def test_full_width_container_uses_left_column_consensus_across_scroll(self):
+        images, views, groups = [], [], []
+        for shift, drift in ((0, '漂移正文甲'), (200, '漂移正文乙')):
+            image = np.full((1000, 2560, 3), 255, np.uint8)
+            q = question('2'); q.kind = '多选题'
+            view = page([q]); view.width = 2560
+            choices, words = [], [q.start]
+            for index, letter in enumerate('AB'):
+                cy = 310 + index * 80 + shift
+                cv2.putText(image, 'ACTUAL OPTION ' + str(index), (190, cy + 7),
+                            cv2.FONT_HERSHEY_SIMPLEX, .6, (50, 50, 50), 1)
+                text = drift + letter
+                words.append(line(text, 190, cy - 12))
+                choices.append(dict(letter=letter, bounds=(100, cy - 35, 1902, cy + 35),
+                    control_bounds=(110, cy - 25, 147, cy + 25), selected=index == 0, offscreen=False))
+            view.lines = words
+            groups.append(dict(number='2', key='native-question', kind='多选题',
+                bounds=(100, 200 + shift, 1902, 460 + shift),
+                stem_bounds=(100, 200 + shift, 1902, 235 + shift),
+                option_bounds=(100, 240 + shift, 1902, 430 + shift), choices=choices))
+            images.append(image); views.append(view)
+        reader = Mock(side_effect=['完整正文甲'] * 2 + ['完整正文乙'] * 2
+                                + ['完整正文甲'] * 2 + ['完整正文乙'] * 2)
+        apply_native_exam_controls(images[0], views[0], [groups[0]], line_reader=reader)
+        apply_native_exam_controls(images[1], views[1], [groups[1]], line_reader=reader)
+        self.assertEqual(reader.call_count, 8)
+        first, second = (view.exam.questions[0] for view in views)
+        self.assertTrue(first.complete and second.complete)
+        self.assertEqual([o.text for o in first.options], ['完整正文甲', '完整正文乙'])
+        self.assertEqual([o.text for o in second.options], ['完整正文甲', '完整正文乙'])
+        self.assertEqual(question_identity(first), question_identity(second))
+
     def test_real_option_content_and_native_key_changes_still_change_identity(self):
         identities = []
         for text, key in [('完整正文乙', 'native-question'), ('真实变更正文', 'native-question'),

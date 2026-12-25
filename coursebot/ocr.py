@@ -480,21 +480,46 @@ class TextOCR:
         original, score = read(patch)
         if not original:
             return ''
-        if score < .45:
-            if labels is None or score < .2:
-                return ''
-            # 单字的放大比例和外边距会影响解码。只改变完整字形外的留白，
-            # 字形本身使用原像素，且两次高置信度读值都须与初读一致。
-            glyph = crop[y0:y1+1, x0:x1+1]
-            if glyph.ndim == 2:
-                glyph = cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR)
-            patch = cv2.copyMakeBorder(glyph, 7, 7, 10, 10, cv2.BORDER_CONSTANT,
-                                       value=(round(background),) * 3)
-            repeated, padded_score = read(patch)
-            if repeated != original or padded_score < .45:
-                return ''
+        if labels is not None:
+            if score < .45:
+                if score < .2:
+                    return ''
+                # 单字的放大比例和外边距会影响解码。只改变完整字形外的留白，
+                # 字形本身使用原像素，且两次高置信度读值都须与初读一致。
+                glyph = crop[y0:y1+1, x0:x1+1]
+                if glyph.ndim == 2:
+                    glyph = cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR)
+                patch = cv2.copyMakeBorder(glyph, 7, 7, 10, 10, cv2.BORDER_CONSTANT,
+                                           value=(round(background),) * 3)
+                repeated, padded_score = read(patch)
+                if repeated != original or padded_score < .45:
+                    return ''
+            enhanced, enhanced_score = read(self._enhance(patch))
+            return original if original == enhanced and enhanced_score >= .45 else ''
+        # 普通单汉字选项没有“对/错”白名单；紧凑小字号下 RapidOCR 单字
+        # 分数上限约 .5，正确字也可能只有 .31--.46。高置信双读不成立时，
+        # 只允许同一实际字形在两种留白/缩放与增强通道下至少三次一致读数
+        # 且均不低于 .30；任一读数不同或像素结构不合格仍拒绝。
         enhanced, enhanced_score = read(self._enhance(patch))
-        return original if original == enhanced and enhanced_score >= .45 else ''
+        if enhanced and enhanced != original:
+            return ''
+        if score >= .45 and enhanced_score >= .45:
+            return original
+        votes = int(score >= .30) + int(enhanced_score >= .30)
+        glyph = crop[y0:y1+1, x0:x1+1]
+        if glyph.ndim == 2:
+            glyph = cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR)
+        color = (round(background),) * 3
+        padded = cv2.copyMakeBorder(glyph, 7, 7, 10, 10, cv2.BORDER_CONSTANT, value=color)
+        wide = cv2.copyMakeBorder(glyph, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=color)
+        wide = cv2.resize(wide, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        for candidate in (padded, self._enhance(padded), wide, self._enhance(wide)):
+            text, candidate_score = read(candidate)
+            if text and text != original:
+                return ''
+            if text and candidate_score >= .30:
+                votes += 1
+        return original if votes >= 3 else ''
 
     def line(self, crop: np.ndarray) -> str:
         """识别一行文本（不跑检测模型，约 30-60ms）。"""

@@ -165,6 +165,42 @@ class MultilineOptionMemoTests(unittest.TestCase):
         self.assertEqual(q1.options[1].text, q2.options[1].text)
         self.assertEqual(len(cache), 1)
 
+    def test_full_width_container_with_spaced_option_area_uses_left_column_memo(self):
+        def wide(shift=0, closing_quote=True):
+            image = np.full((1000, 2560, 3), 255, np.uint8)
+            question = ExamQuestion('3', '多选题', '完整题干', line('3【多选题】完整题干', 100, 100 + shift, height=24))
+            words = [question.start]
+            choices = []
+            text = '末尾问句?"等内容' if closing_quote else '末尾问句?等内容'
+            for index, letter in enumerate('AB'):
+                cy = (230 if index == 0 else 340) + shift
+                bounds = (100, (200 if index == 0 else 300) + shift, 1902, (280 if index == 0 else 420) + shift)
+                control = (110, cy - 18, 146, cy + 18)
+                cv2.rectangle(image, control[:2], control[2:], (225, 225, 225), 2)
+                if index == 1:
+                    cv2.putText(image, 'LONG QUOTED TEXT', (170, cy - 2), cv2.FONT_HERSHEY_SIMPLEX, .5, (40, 40, 40), 1)
+                    cv2.putText(image, 'FINAL QUOTE END', (170, cy + 28), cv2.FONT_HERSHEY_SIMPLEX, .5, (40, 40, 40), 1)
+                    words.extend([line('第一行引述', 170, cy - 14), line(text, 170, cy + 16)])
+                else:
+                    cv2.putText(image, 'OTHER OPTION', (170, cy - 2), cv2.FONT_HERSHEY_SIMPLEX, .5, (40, 40, 40), 1)
+                    words.append(line('另一普通选项', 170, cy - 14))
+                choices.append(dict(letter=letter, bounds=bounds, control_bounds=control,
+                    selected=False, offscreen=False))
+            group = dict(number='3', kind='多选题', key='question405801825',
+                bounds=(100, 100 + shift, 1902, 470 + shift),
+                stem_bounds=(100, 100 + shift, 1902, 150 + shift),
+                type_bounds=(100, 100 + shift, 240, 124 + shift),
+                option_bounds=(100, 160 + shift, 1902, 440 + shift), choices=choices)
+            view = PageView(2560, 1000, words, exam=ExamPage(detected=True, questions=[question]))
+            return image, view, group
+        cache = {}
+        first = apply(wide(), cache)
+        second = apply(wide(shift=200, closing_quote=False), cache)
+        self.assertTrue(first.complete and second.complete)
+        self.assertEqual(first.options[1].text, second.options[1].text)
+        self.assertEqual(question_identity(first), question_identity(second))
+        self.assertEqual(len(cache), 1)
+
     def test_cache_capacity_is_bounded_and_separate_exam_cache_does_not_inherit_text(self):
         cache = {('old', str(index), 'digest'): 'old text' for index in range(256)}
         apply(fixture(), cache)

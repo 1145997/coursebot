@@ -1459,16 +1459,28 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                     if next_control and next_control[1]-top >= y1:
                         label_bottom = y1
                 if label_top <= y0 < y1 <= label_bottom:
-                    verified = _native_option_line_text(image,
-                        (int(c-left+3), int(label_top), int(x1), int(label_bottom)), cy, radius, line_reader)
-                    if verified:
-                        text = verified
+                    # 题目容器可能横跨整个正文宽度并超过 72%；选项文字与单行
+                    # 核验只取左侧正文列。超出列边界的真实文字会因紧邻裁切边
+                    # 被 _native_option_line_text 拒绝，不能借此放宽核验门槛。
+                    text_left = max(0, int(c-left+3))
+                    text_right = min(int(x1), int(view.width*.72))
+                    text_top = max(0, int(label_top))
+                    text_bottom = min(view.height, int(label_bottom))
+                    if option_area:
+                        text_top = max(text_top, int(option_area[1]-top))
+                        text_bottom = min(text_bottom, int(option_area[3]-top))
+                    text_bounds = None
+                    if text_left < text_right and text_top < text_bottom:
+                        text_bounds = (text_left, text_top, text_right, text_bottom)
+                        verified = _native_option_line_text(image, text_bounds, cy, radius, line_reader)
+                        if verified:
+                            text = verified
                     if (all_visible and not any(choice.get('offscreen') is True for choice in choices)
                             and left <= box[0] < box[2] <= left+view.width
                             and top <= box[1] < box[3] <= top+view.height
                             and box[0] <= stem[0] < stem[2] <= box[2]
                             and box[1] <= stem[1] < stem[3] <= box[3]):
-                        short_bounds = (int(c-left+3), int(label_top), int(x1), int(label_bottom))
+                        short_bounds = text_bounds
             if not text:
                 text = _read_band_text(image,q,max(0,int(cy-radius)),min(view.height,int(cy+radius)),
                                        line_reader,view.lines,left_edge=int(c-left+3))

@@ -50,6 +50,26 @@ class SingleCharacterOCRTests(unittest.TestCase):
         self.assertEqual(fake_ocr(raw('水', .499), raw('水', .499)).short_label(ink_crop()), '')
         self.assertEqual(fake_ocr(raw('错', .499), raw('错', .499)).short_label(ink_crop()), '错')
 
+    def test_small_single_han_option_requires_three_low_confidence_agreeing_reads(self):
+        # 15px 小字单汉字有效读数可能只有 .31--.46；须原图/增强/留白与放大通道一致。
+        accepted = fake_ocr(raw('镉', .32), raw('镉', .28), raw('镉', .31),
+                            raw('镉', .33), raw('镉', .29), raw('镉', .20))
+        self.assertEqual(accepted.short_option(ink_crop()), '镉')
+        self.assertEqual(accepted._line.call_count, 6)
+        only_two_strong = fake_ocr(raw('镉', .32), raw('镉', .28), raw('镉', .31),
+                                   raw('镉', .29), raw('镉', .28), raw('镉', .20))
+        self.assertEqual(only_two_strong.short_option(ink_crop()), '')
+        too_weak = fake_ocr(raw('镉', .29), raw('镉', .29), raw('镉', .29),
+                            raw('镉', .29), raw('镉', .29), raw('镉', .29))
+        self.assertEqual(too_weak.short_option(ink_crop()), '')
+
+    def test_small_single_han_option_rejects_any_conflicting_or_non_han_rescue_read(self):
+        conflicting = fake_ocr(raw('镉', .32), raw('镉', .32), raw('铜', .49))
+        self.assertEqual(conflicting.short_option(ink_crop()), '')
+        self.assertEqual(conflicting._line.call_count, 3)
+        non_han = fake_ocr(raw('镉', .32), raw('镉', .32), raw('A', .49))
+        self.assertEqual(non_han.short_option(ink_crop()), '')
+
 
 class NativeSingleCharacterMergeTests(unittest.TestCase):
     def test_short_actual_option_texts_are_not_inferred_from_letter_or_order(self):
@@ -73,6 +93,18 @@ class NativeSingleCharacterMergeTests(unittest.TestCase):
                                            short_option_reader=reader)
                 self.assertFalse(view.exam.questions[0].complete)
                 self.assertEqual([o.text for o in view.exam.questions[0].options], ['', ''])
+
+    def test_low_confidence_small_han_options_complete_after_consensus(self):
+        image, view, group = native_view('单选题')
+        # 第一项高置信双读，第二项按 15px 小字低分共识通道补读。
+        ocr = fake_ocr(raw('水', .499), raw('水', .498),
+                       raw('火', .32), raw('火', .28), raw('火', .31),
+                       raw('火', .33), raw('火', .29), raw('火', .20))
+        apply_native_exam_controls(image, view, [group], line_reader=lambda crop: '',
+                                   short_option_reader=ocr.short_option)
+        q = view.exam.questions[0]
+        self.assertTrue(q.complete)
+        self.assertEqual([o.text for o in q.options], ['水', '火'])
 
     def test_incomplete_question_geometry_never_uses_lower_score_reader(self):
         for change in ('top', 'bottom', 'left', 'right', 'stem', 'offscreen', 'last_offscreen'):

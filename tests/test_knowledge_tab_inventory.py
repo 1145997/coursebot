@@ -95,6 +95,15 @@ class KnowledgeTabInventoryTests(unittest.TestCase):
                                   bounds=(900, 920, 1000, 950)))
         self.assertNotEqual(snapshot_from_tree(root).page_kind, 'intro')
 
+    def test_loaded_text_knowledge_content_is_recorded_independently_from_loading_shell(self):
+        root, main, _, _, _ = fixture()
+        self.assertNotIn('knowledge_content', snapshot_from_tree(root).diagnostics)
+        main.children.append(Node(name='这是已经加载完成的纯文字学习知识正文，没有视频或文档控件。', token='body'))
+        result = snapshot_from_tree(root)
+        self.assertEqual(result.page_kind, 'unknown')
+        self.assertGreaterEqual(result.diagnostics['knowledge_content']['text_chars'], 20)
+        self.assertEqual(result.content_tab_token, '1:224')
+
 
 if __name__ == '__main__':
     unittest.main()

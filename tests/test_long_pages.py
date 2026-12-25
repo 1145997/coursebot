@@ -12,7 +12,8 @@ from coursebot.accessibility import (AccessibleNode as Node, BrowserAccessibilit
 from coursebot.automation import AutomationWorker, NavigationFailed, StopAutomation
 from coursebot.capture import Frame
 from coursebot.config import Settings
-from coursebot.course_state import CourseSnapshot, CourseVideo, PendingChapter
+from coursebot.course_state import (CourseDocument, CourseSnapshot, CourseVideo, DocumentPage,
+                                    PendingChapter)
 from coursebot.ocr import OcrLine
 from coursebot.vision import PageView, find_quiz_tab
 from coursebot.windows import WindowInfo
@@ -179,6 +180,18 @@ class FooterSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(NavigationFailed,'章节已变化'):w._seek_footer(snapshot())
         w._activate_accessible.assert_not_called()
 
+    def test_same_chapter_card_suffix_change_during_reveal_is_not_chapter_change(self):
+        w=worker()
+        origin=snapshot('course:chapter@1',visible=True)
+        origin.next_offscreen=True; origin.next_bounds=(900,18000,1100,18060)
+        changed=snapshot('course:chapter@0',visible=True)
+        w._browser_reader.read.side_effect=[origin,changed]
+        _,_,found=w._seek_footer(origin)
+        self.assertEqual(found.page_key,'course:chapter@0')
+        w._browser_reader.reveal.assert_called_once_with('next')
+        w._scroll_screen.assert_not_called()
+        w._activate_accessible.assert_not_called()
+
     def test_ocr_footer_fallback_requires_real_button_evidence(self):
         w=worker();w._scan.return_value=page()
         _,view,_=w._seek_footer(snapshot())
@@ -237,6 +250,74 @@ class FooterNavigationTests(unittest.TestCase):
         w._seek_footer=Mock(return_value=(w._grab(),page(),s));w._browser_reader.read.side_effect=[s,snapshot('course:new')]
         self.assertTrue(w._navigate_footer(snapshot()))
         w._activate_accessible.assert_called_once();self.assertEqual(w.sections_finished,1)
+
+    def test_post_click_card_suffix_change_is_not_counted_as_new_section(self):
+        w=worker();w.settings.validation_section_limit=0
+        origin=snapshot('course:chapter@1',visible=True)
+        fresh=snapshot('course:chapter@0',visible=True)
+        w._seek_footer=Mock(return_value=(w._grab(),page(),fresh))
+        w._browser_reader.read.side_effect=[fresh,snapshot('course:chapter@1',visible=True),
+                                            snapshot('course:next@1',visible=True)]
+        self.assertTrue(w._navigate_footer(origin))
+        w._activate_accessible.assert_called_once_with('next','正文页尾下一节')
+        self.assertEqual(w.sections_finished,1)
+
+    def test_same_chapter_card_change_keeps_verified_documents_and_uses_fresh_footer(self):
+        w=worker();w.settings.validation_section_limit=0
+        origin=snapshot('course:chapter@1',visible=True);origin.videos=[];origin.page_kind='document'
+        origin.documents=[CourseDocument('course:chapter@1:document:1:/screen/book',1,'inner',
+            (100,100,900,700),False,(DocumentPage(1,(100,-1100,900,-200)),),True)]
+        fresh=snapshot('course:chapter@0',visible=True);fresh.videos=[];fresh.page_kind='document'
+        fresh.next_token='fresh-footer'
+        fresh.documents=[CourseDocument('course:chapter@0:document:1:/screen/book',1,'inner',
+            (100,100,900,700),False,(DocumentPage(1,(100,-1100,900,-200)),),None)]
+        w._seek_footer=Mock(return_value=(w._grab(),page(),fresh))
+        w._browser_reader.read.side_effect=[fresh,snapshot('course:next@0')]
+        self.assertTrue(w._navigate_footer(origin))
+        w._activate_accessible.assert_called_once_with('fresh-footer','正文页尾下一节')
+        self.assertEqual(w.sections_finished,1)
+
+    def test_same_chapter_card_change_can_reuse_verified_content_omitted_after_reveal(self):
+        w=worker();w.settings.validation_section_limit=0
+        origin=snapshot('course:chapter@1',visible=True);origin.videos=[];origin.page_kind='document'
+        origin.documents=[CourseDocument('course:chapter@1:document:1:/screen/book',1,'inner',
+            (100,100,900,700),False,(DocumentPage(1,(100,-1100,900,-200)),),True)]
+        fresh=CourseSnapshot('course:chapter@0',page_kind='unknown',next_token='fresh-footer',
+            next_label='下一节',next_bounds=(900,750,1100,810),next_offscreen=False,
+            next_enabled=True,diagnostics=dict(footer_candidates=[dict(label='下一节',
+                token='fresh-footer',bounds=[900,750,1100,810],offscreen=False,enabled=True)]))
+        w._seek_footer=Mock(return_value=(w._grab(),page(),fresh))
+        w._browser_reader.read.side_effect=[fresh,snapshot('course:next@0')]
+        self.assertTrue(w._navigate_footer(origin))
+        w._activate_accessible.assert_called_once_with('fresh-footer','正文页尾下一节')
+        self.assertEqual(w.sections_finished,1)
+
+    def test_same_chapter_changed_or_incomplete_fresh_content_is_not_reused(self):
+        w=worker();w.settings.validation_section_limit=0
+        origin=snapshot('course:chapter@1',visible=True);origin.videos=[];origin.page_kind='document'
+        origin.documents=[CourseDocument('course:chapter@1:document:1:/screen/book',1,'inner',
+            (100,100,900,700),False,(DocumentPage(1,(100,-1100,900,-200)),),True)]
+        fresh=snapshot('course:chapter@0',visible=True);fresh.videos=[];fresh.page_kind='document'
+        fresh.documents=[CourseDocument('course:chapter@0:document:1:/screen/other',1,'inner',
+            (100,100,900,700),False,(DocumentPage(1,(100,-1100,900,-200)),),None)]
+        w._seek_footer=Mock(return_value=(w._grab(),page(),fresh))
+        w._browser_reader.read.return_value=fresh
+        with self.assertRaisesRegex(NavigationFailed,'未完成或状态未知的文档'):
+            w._navigate_footer(origin)
+        w._activate_accessible.assert_not_called();self.assertEqual(w.sections_finished,0)
+
+    def test_same_chapter_popup_after_card_change_still_blocks_navigation(self):
+        w=worker();w.settings.validation_section_limit=0
+        origin=snapshot('course:chapter@1',visible=True);origin.videos=[];origin.page_kind='document'
+        origin.documents=[CourseDocument('course:chapter@1:document:1:/screen/book',1,'inner',
+            (100,100,900,700),False,(DocumentPage(1,(100,-1100,900,-200)),),True)]
+        fresh=CourseSnapshot('course:chapter@0',page_kind='unknown',popup_quiz=True,
+            next_token='fresh-footer',next_enabled=True)
+        w._seek_footer=Mock(return_value=(w._grab(),page(),fresh))
+        w._browser_reader.read.return_value=fresh
+        with self.assertRaisesRegex(NavigationFailed,'弹题尚未完成'):
+            w._navigate_footer(origin)
+        w._activate_accessible.assert_not_called()
 
     def test_auto_next_off_and_dry_run_do_not_search_or_activate(self):
         for setting in ['auto_next','dry_run']:
