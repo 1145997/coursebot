@@ -19,9 +19,25 @@ OPTION_RE = re.compile(r"^\s*([A-H])\s*[.．、:：)）]\s*(\S.*)$")
 OPTION_SPACE_RE = re.compile(r"^\s*([A-H])\s+(\S.*)$")
 OPTION_ONLY_RE = re.compile(r"^\s*([A-H])\s*$")
 OPTION_LETTER_RE = re.compile(r"^\s*([A-H])\s*[.．、:：)）]?\s*$")
+_JUDGMENT_CANONICAL = frozenset(("对", "错", "正确", "错误", "是", "否"))
+# 弹题选项的圆形控件和讲义虚线可能被 OCR 混入行首/行尾或字母与“对/错”之间。
+# 仅对判断题的规范标签容忍这类装饰噪声，避免把正文长句当成选项。
+_JUDGMENT_OPTION_NOISE = r"[\s\-–—―_.·•|!Il1○〇~]"
+_JUDGMENT_OPTION_RE = re.compile(
+    rf"^{_JUDGMENT_OPTION_NOISE}*([A-H])\s*[.．、:：)）]\s*"
+    rf"{_JUDGMENT_OPTION_NOISE}*(正确|错误|对|错|是|否){_JUDGMENT_OPTION_NOISE}*$"
+)
 QUESTION_NO_RE = re.compile(r"第\s*(\d+)\s*题")
+_QUESTION_KINDS = r"单选题|多选题|判断题|填空题|简答题"
+# OCR 偶尔漏掉题头一侧括号（例如“5判断题】”）；至少保留一侧括号才能算题头，
+# 仍须题号、题型与边界相邻，避免把普通正文行当成新题。
 QUESTION_RE = re.compile(
-    r"^\s*(\d{1,3})\s*[.．、]?\s*[【\[\(（]\s*(单选题|多选题|判断题|填空题|简答题)\s*[】\]\)）]\s*(.*)$"
+    r"^\s*(\d{1,3})\s*[.．、]?\s*"
+    rf"(?=[【\[\(（]|(?:{_QUESTION_KINDS})\s*[】\]\)）])"
+    rf"(?:[【\[\(（]\s*)?({_QUESTION_KINDS})\s*[】\]\)）]?\s*(.*)$"
+)
+_QUESTION_HEADER_HINT_RE = re.compile(
+    rf"^\s*\d{{1,3}}\s*[.．、]?\s*(?:[【\[\(（]\s*)?(?:{_QUESTION_KINDS})"
 )
 TOTAL_RE = re.compile(r"题量\s*[:：]\s*(\d+)")
 
@@ -140,6 +156,7 @@ class ExamQuestion:
     case_question_bounds: tuple[int, int, int, int] | None = None
     case_review_bounds: tuple[int, int, int, int] | None = None
     case_review_region_bounds: tuple[int, int, int, int] | None = None
+    image_options: bool = False
 
     @property
     def key(self) -> str:
@@ -578,7 +595,9 @@ def mark_completed_sections(image: np.ndarray, sections: list[SectionRow]) -> No
         g = patch[:, :, 1].astype(np.int16)
         r = patch[:, :, 2].astype(np.int16)
         green = (g > 115) & (g > r + 25) & (g > b + 15) & (r < 190)
-        row.completed = float(green.mean()) > 0.006
+        green_count = int(green.sum())
+        # 144 DPI 下勾号只有约 12×12 像素，占整条行块约 0.5%，不能按固定 0.6% 拒绝。
+        row.completed = green_count >= 12 and float(green.mean()) >= 0.002
         if row.completed:
             row.pending_tasks = 0
             continue
@@ -648,6 +667,23 @@ def _clean_option_text(text: str) -> str:
     text = re.sub(r"^[A-Ha-h]\s+(?=[\u4e00-\u9fff])", "", text)
     text = re.sub(r"[\s·•,，。;；:：!！?？、\-—_/\\|]+$", "", text)
     return text.strip()[:300]
+
+
+def _image_option_placeholder(letter: str) -> str:
+    return f"图片选项{letter}"
+
+
+def _fill_image_option_placeholders(q: ExamQuestion) -> None:
+    """图片选项没有可读文字时补稳定占位文本，供重试记忆和题目标识使用。
+
+    占位文本只用于内部定位，文本模型不能据此作答；自动化在图片题分支中
+    会跳过纯文本模型。真正的可见选项字母仍来自真实控件位置。
+    """
+    for option in q.options:
+        if normalize_text(option.text):
+            continue
+        option.text = _image_option_placeholder(option.letter)
+        option.line = replace(option.line, text=option.text)
 
 
 def _question_starts(lines: list[OcrLine], width: int, height: int) -> list[ExamQuestion]:
@@ -998,7 +1034,9 @@ def _build_exam_questions(
         if not bands:
             bands = [(b0, b1, None, None, None) for b0, b1 in _row_bands(image, q, next_y, width)]
         options: list[QuizOption] = []
+        empty_row_options: list[tuple[str, int, int, int, int, int | None]] = []
         option_idx = 0
+        empty_control_rows = 0
         for b0, b1, cx, cy, radius in bands:
             if (cy if cy is not None else b0) < q.start.y1 + max(8, int(20*scale)):
                 continue
@@ -1021,6 +1059,9 @@ def _build_exam_questions(
             ):
                 if control_rows:
                     # 真实圆钮已经占据一个选项位置；漏字不能让后续 B/C 被改成 A/B。
+                    if cx is not None and cy is not None:
+                        empty_control_rows += 1
+                        empty_row_options.append((chr(ord("A") + option_idx), b0, b1, cx, cy, radius))
                     option_idx += 1
                     q.complete = False
                 continue
@@ -1051,6 +1092,26 @@ def _build_exam_questions(
                                       control_center=(cx, cy) if cx is not None else None,
                                       control_radius=radius))
             option_idx += 1
+        q.image_options = bool(
+            control_rows and empty_control_rows >= 2
+            and (len(options) <= 1 or all(not normalize_text(o.text) for o in options))
+        )
+        if q.image_options:
+            # 多个真实控件行均无可读文字：保留控件位置作为图片选项，并补占位文本。
+            # 这样重试记忆、题目标识和后续枚举都能定位到具体选项。
+            for letter, b0, b1, cx, cy, radius in empty_row_options:
+                placeholder = _image_option_placeholder(letter)
+                option_line = OcrLine(
+                    placeholder, 1.0, q.start.x0 + 45, b0,
+                    min(width - 2, q.start.x0 + 650), b1,
+                )
+                selected = _option_selected(image, q, cy, cx, radius)
+                options.append(QuizOption(
+                    letter, placeholder, option_line, selected=selected,
+                    control_center=(cx, cy), control_radius=radius,
+                ))
+            options.sort(key=lambda option: option.letter)
+            q.complete = True
         q.options = options
         if len(options) >= 2:
             last_bottom = max(o.line.y1 for o in options)
@@ -1125,8 +1186,11 @@ def _complete_radio_rows(rows, box, stem, end_y, left, top, width, height, tail_
                 or ys[0]-(stem[3]-top) > radius*4
                 or (end_y-top-ys[-1] > radius*3 and not tail_blank)):
             return False
-        return all(stem[3]-top < cy-r < cy+r <= end_y-top
-                   and box[0]-left <= cx-r < cx+r <= box[2]-left
+        # 圆钮轮廓按整像素取整并含 1~2px 抗锯齿边缘，原生容器边界紧贴
+        # 首项/末项时常有 1px 溢出；只用小容差吸收取整误差，不放宽缺失控件门槛。
+        tolerance = 2
+        return all(stem[3]-top < cy-r < cy+r <= end_y-top+tolerance
+                   and box[0]-left-tolerance <= cx-r < cx+r <= box[2]-left+tolerance
                    for _b0, _b1, cx, cy, r in rows)
     except (TypeError, ValueError, IndexError):
         return False
@@ -1345,6 +1409,7 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                     for i, value in enumerate(review))
             continue
         fallback = False
+        fallback_text_coverage_ok = True
         stem, box = group.get('stem_bounds'), group.get('bounds')
         option_area = group.get('option_bounds')
         if not choices and stem and box:
@@ -1399,9 +1464,27 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                         coverage_ok = (max(gaps) <= min(gaps)*1.5
                             and ys[0]-(stem[3]-top) <= max(max(rs)*4,pitch*1.2)
                             and end_y-top-ys[-1] <= max(max(rs)*3,pitch*.9))
-                    if (not count_ok or not coverage_ok or max(xs)-min(xs)>max(4,column[1]*.3)
-                            or max(rs)>min(rs)*1.4):
+                    geometry_ok = (count_ok
+                        and max(xs)-min(xs) <= max(4, column[1]*.3)
+                        and max(rs) <= min(rs)*1.4)
+                    if not geometry_ok:
                         rows = []
+                    elif not coverage_ok:
+                        # 大间距的真实图片选项可能让选项行不完全落入题容器，
+                        # 但只保留完全无文字的行作为视觉候选；最终读取若补回
+                        # 可读文字，下面的 image_options 判定仍会清除该标记。
+                        has_text = any(
+                            normalize_text(word.text)
+                            and b0 <= word.cy < b1
+                            and word.x0 >= cx + radius * .5
+                            and word.x1 < view.width * .72
+                            for b0, b1, cx, cy, radius in rows
+                            for word in view.lines
+                        )
+                        if has_text:
+                            rows = []
+                        else:
+                            fallback_text_coverage_ok = False
                 choices = [dict(letter=chr(65+i),bounds=(box[0],b0+top,box[2],b1+top),
                     control_bounds=(x-r+left,y-r+top,x+r+left,y+r+top),selected=None,offscreen=False)
                     for i,(b0,b1,x,y,r) in enumerate(rows)]
@@ -1508,12 +1591,25 @@ def apply_native_exam_controls(image: np.ndarray, view: PageView, groups: list[d
                 OcrLine(text,1.0,int(c-left+3),max(0,int(y0)),min(view.width,int(x1)),min(view.height,int(y1))),
                 selected=selected,control_center=(cx,cy),control_radius=radius))
         q.options = options
+        # 只有由视觉检测补出的圆钮行才视为图片选项。原生选项树明确给出
+        # 选项而文字读不出来，属于 OCR 失败，不能自动补占位文本并判定完成，
+        # 否则会破坏“读不清就不猜”的既有约束。
+        q.image_options = bool(
+            fallback
+            and len(options) >= 2
+            and all(not normalize_text(option.text) for option in options)
+        )
+        if q.image_options:
+            _fill_image_option_placeholders(q)
         q.complete = all_visible and len(options)==len(choices) and all(option.text for option in options)
+        if not q.image_options and fallback and not fallback_text_coverage_ok:
+            q.complete = False
         if q.case_identity:
             q.complete = q.complete and case_stems_complete.get(q.number, False)
         if used_short_label and (len(options) != 2 or len({option.text for option in options}) != 2):
             q.complete = False
-        if (q.complete and isinstance(multiline_text_cache, MutableMapping) and option_area and stem and box
+        if (q.complete and not q.image_options
+                and isinstance(multiline_text_cache, MutableMapping) and option_area and stem and box
                 and len(options) == len(choices) == len(memo_regions)
                 and len({normalize_text(option.text) for option in options}) == len(options)
                 and sum(other.get('key') == q.native_key for other in groups) == 1
@@ -1846,6 +1942,15 @@ def read_exam_feedback(image: np.ndarray, lines: list[OcrLine], questions: list[
             continue
         if question is None:
             continue
+        if not case_matches and not question.case_identity:
+            # 后一题的批改卡不能被归给前一题：题面与卡片之间若夹着未成功解析的
+            # 下一题标题（OCR 可能漏括号或题型字），宁可不归属，也不伪造冲突。
+            if any(line is not question.start
+                   and question.start.y0 < line.y0 < anchor.y0
+                   and abs(line.x0 - question.start.x0) <= max(60, question.start.height * 2)
+                   and _QUESTION_HEADER_HINT_RE.match(normalize_text(line.text))
+                   for line in lines):
+                continue
         review_lines = lines
         # Grading marks sit beyond 72% on wide course pages. Keep them in the
         # scan while stopping before the right-hand directory (about 80%).
@@ -1991,6 +2096,12 @@ def detect_exam_page(
     return exam
 
 
+def _judgment_option_match(text: str) -> tuple[str, str] | None:
+    """读取带圆形控件/虚线噪声的判断题选项行，只接受规范对错标签。"""
+    match = _JUDGMENT_OPTION_RE.match(normalize_text(text))
+    return (match.group(1).upper(), match.group(2)) if match else None
+
+
 def _extract_options(lines: list[OcrLine], kind: str) -> tuple[list[QuizOption], bool]:
     options: dict[str, QuizOption] = {}
     standalone: dict[str, OcrLine] = {}
@@ -2002,9 +2113,11 @@ def _extract_options(lines: list[OcrLine], kind: str) -> tuple[list[QuizOption],
             body = m.group(2).strip(" .．、:：")
             if body and len(body) <= 500:
                 old = options.get(letter)
-                canonical = {"对", "错", "正确", "错误", "是", "否"}
-                clean = kind == "判断题" and compact_text(body) in canonical
-                old_clean = old is not None and kind == "判断题" and compact_text(old.text) in canonical
+                clean = kind == "判断题" and compact_text(body) in _JUDGMENT_CANONICAL
+                old_clean = (old is not None and kind == "判断题"
+                             and compact_text(old.text) in _JUDGMENT_CANONICAL)
+                if clean:
+                    body = compact_text(body)
                 if (old is None or (clean and not old_clean) or
                         (clean and old_clean and line.height < old.line.height) or
                         (not old_clean and len(body) > len(old.text))):
@@ -2012,6 +2125,16 @@ def _extract_options(lines: list[OcrLine], kind: str) -> tuple[list[QuizOption],
             else:
                 standalone[letter] = line
             continue
+        if kind == "判断题":
+            noisy = _judgment_option_match(text)
+            if noisy:
+                letter, body = noisy
+                old = options.get(letter)
+                old_clean = (old is not None
+                             and compact_text(old.text) in _JUDGMENT_CANONICAL)
+                if old is None or not old_clean or line.height < old.line.height:
+                    options[letter] = QuizOption(letter, body, line)
+                continue
         m2 = OPTION_LETTER_RE.match(text)
         if m2:
             standalone[m2.group(1).upper()] = line
@@ -2053,6 +2176,9 @@ def _extract_options(lines: list[OcrLine], kind: str) -> tuple[list[QuizOption],
             if ordered_known[i + 1] - ordered_known[i] > 20
         ]
         spacing = sorted(gaps)[len(gaps) // 2] if gaps else 90
+        # 多行选项会把下一项基线推远，实测选项间距可能明显大于单行行距；
+        # 行距容差随实测间距放宽，避免漏掉紧随末项的无字母正文行。
+        row_tolerance = max(30.0, min(90.0, spacing * .4))
         min_x = min((opt.line.x0 for opt in options.values()), default=0)
         min_x = min([min_x] + [line.x0 for line in standalone.values()])
         max_x = max((opt.line.x1 for opt in options.values()), default=0)
@@ -2074,7 +2200,7 @@ def _extract_options(lines: list[OcrLine], kind: str) -> tuple[list[QuizOption],
             for line in lines:
                 if id(line) in used:
                     continue
-                if abs(line.cy - expected) > 30:
+                if abs(line.cy - expected) > row_tolerance:
                     continue
                 if line.x0 < min_x - 10 or line.x1 > max_x + 120:
                     continue
@@ -2225,6 +2351,53 @@ def _popup_terminal_success(text: str) -> bool:
                         text) is not None
 
 
+def _popup_terminal_success_lines(lines: list[OcrLine]) -> list[OcrLine]:
+    """固定成功短语被 OCR 水平拆成相邻片段时，按同基线补接。"""
+    result = [line for line in lines if _popup_terminal_success(line.text)]
+    ordered = sorted(lines, key=lambda line: (line.x0, line.y0))
+    used: set[int] = set()
+    for index, first in enumerate(ordered):
+        if index in used:
+            continue
+        chain = [(index, first)]
+        while len(chain) < 4:
+            previous = chain[-1][1]
+            next_item = None
+            for candidate_index in range(index + 1, len(ordered)):
+                if any(candidate_index == item[0] for item in chain):
+                    continue
+                candidate = ordered[candidate_index]
+                if candidate.x0 <= previous.x0:
+                    continue
+                height = min(previous.height, candidate.height)
+                if (abs(candidate.cy - previous.cy) > max(4, height * .35)
+                        or min(candidate.y1, previous.y1) - max(candidate.y0, previous.y0)
+                        < height * .5):
+                    continue
+                tolerance = max(12, height * .8)
+                gap = candidate.x0 - previous.x1
+                if not -max(2, tolerance * .25) <= gap <= tolerance:
+                    continue
+                if next_item is None or candidate.x0 < next_item[1].x0:
+                    next_item = (candidate_index, candidate)
+            if next_item is None:
+                break
+            chain.append(next_item)
+            combined_text = "".join(item[1].text for item in chain)
+            if len(chain) >= 2 and _popup_terminal_success(combined_text):
+                result.append(OcrLine(
+                    combined_text,
+                    min(item[1].score for item in chain),
+                    chain[0][1].x0,
+                    min(item[1].y0 for item in chain),
+                    chain[-1][1].x1,
+                    max(item[1].y1 for item in chain),
+                ))
+                used.update(item[0] for item in chain)
+                break
+    return result
+
+
 def _popup_terminal_failure_lines(lines: list[OcrLine]) -> list[OcrLine]:
     """固定短语同基线补接；允许检测框边缘小幅重叠，不借用远处正文。"""
     result = [line for line in lines if _popup_terminal_failure(line.text)]
@@ -2250,19 +2423,23 @@ def _popup_terminal_failure_lines(lines: list[OcrLine]) -> list[OcrLine]:
 
 def find_popup_result_button(lines: list[OcrLine], width: int, height: int) -> OcrLine | None:
     """结果短按钮须邻近正文中的明确判对/错，不从讲义参考答案推断弹层。"""
+    # 播放器结果栏贴近窗口底部；实测 2560×1528 截图的反馈行下沿到 97.8% 高度。
+    bottom = height * .99
+
     def in_body(line):
-        return 0 <= line.x0 < line.x1 <= width*.72 and height*.08 <= line.y0 < line.y1 <= height*.97
+        return 0 <= line.x0 < line.x1 <= width*.72 and height*.08 <= line.y0 < line.y1 <= bottom
 
     def edge_continue(line):
         return (compact_text(line.text) == '继续学习' and 0 <= line.x0 < width*.72 < line.x1 <= width*.76
-                and height*.08 <= line.y0 < line.y1 <= height*.97)
+                and height*.08 <= line.y0 < line.y1 <= bottom)
 
     if any(in_body(line) and compact_text(line.text) in
             {'提交答案', '提交试卷', '确认提交', '保存并提交', '提交', '交卷'} for line in lines):
         return None
     markers = [line for line in lines if in_body(line) and compact_text(line.text) in
         {'单选题', '多选题', '判断题', '不定项选择题'}]
-    feedback = [line for line in lines+_popup_terminal_failure_lines(lines) if in_body(line) and len(compact_text(line.text)) <= 32
+    feedback = [line for line in lines+_popup_terminal_failure_lines(lines)+_popup_terminal_success_lines(lines)
+        if in_body(line) and len(compact_text(line.text)) <= 32
         and (re.fullmatch(r'(?:恭喜[你您]?[,，!！]?)?(?:回答正确|答案正确|答对了|回答错误|答案错误|答错了|不正确)[!！。.,，:：√✓×]*',
                          compact_text(line.text))
             or ((_popup_terminal_failure(line.text) or _popup_terminal_success(line.text))
@@ -2326,7 +2503,8 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
     ]
     feedback = " ".join(l.text for l in feedback_lines[:6])
     terminal_failures = _popup_terminal_failure_lines(lines)
-    for line in terminal_failures:
+    terminal_successes = _popup_terminal_success_lines(lines)
+    for line in terminal_failures + terminal_successes:
         if line not in feedback_lines:
             feedback_lines.append(line)
     feedback = " ".join(l.text for l in feedback_lines[:6])
@@ -2339,7 +2517,6 @@ def detect_quiz(lines: list[OcrLine], width: int, height: int) -> QuizView:
                 {'单选题', '多选题', '判断题', '不定项选择题'}
                 or compact_text(line.text).startswith('正确答案')]
             terminal_wrong = find_popup_result_button(terminal_context+terminal_failures+[nb], width, height) is nb
-            terminal_successes = [line for line in lines if _popup_terminal_success(line.text)]
             terminal_correct = find_popup_result_button(terminal_context+terminal_successes+[nb], width, height) is nb
             return QuizView(
                 detected=True,
@@ -2582,7 +2759,7 @@ def analyze_page(
                     view.lines = lines
                     marker = _popup_marker(lines, w, view.quiz.submit)
         suspect_judgment = view.quiz.kind == "判断题" and any(
-            compact_text(option.text) not in {"对", "错", "正确", "错误", "是", "否"} or
+            compact_text(option.text) not in _JUDGMENT_CANONICAL or
             (view.quiz.submit and option.line.height > view.quiz.submit.height * 1.8)
             for option in view.quiz.options)
         letters = {option.letter for option in view.quiz.options}
@@ -2605,12 +2782,20 @@ def analyze_page(
                         and (match := (OPTION_RE.match(normalize_text(line.text)) or
                                        OPTION_SPACE_RE.match(normalize_text(line.text))))
                         and match.group(1).upper() not in letters]
+                marker_kind = _quiz_kind(marker.text)
+
+                def usable_focused(line):
+                    text = normalize_text(line.text)
+                    if (OPTION_RE.match(text) or OPTION_SPACE_RE.match(text)
+                            or OPTION_LETTER_RE.match(text)
+                            or compact_text(text) in {"正确", "对", "错误", "错"}):
+                        return True
+                    return (marker_kind == "判断题"
+                            and _judgment_option_match(text) is not None)
+
                 rebased = [OcrLine(line.text, line.score, line.x0 + x0, line.y0 + y0,
-                                  line.x1 + x0, line.y1 + y0) for line in focused if
-                           (OPTION_RE.match(normalize_text(line.text)) or
-                            OPTION_SPACE_RE.match(normalize_text(line.text)) or
-                            OPTION_LETTER_RE.match(normalize_text(line.text)) or
-                            compact_text(line.text) in {"正确", "对", "错误", "错"})]
+                                  line.x1 + x0, line.y1 + y0)
+                           for line in focused if usable_focused(line)]
                 lines = lines + rebased
                 view.quiz = detect_quiz(lines, w, h)
                 if choice_gap and len(view.quiz.options) >= 2:

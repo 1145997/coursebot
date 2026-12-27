@@ -13,7 +13,7 @@ import math
 import hashlib
 import json
 
-from .course_state import CourseSnapshot, CourseVideo, CourseDocument, DocumentPage, PendingChapter
+from .course_state import CourseSnapshot, CourseVideo, CourseDocument, DocumentPage, PendingChapter, VideoTab
 from .vision import parse_time_text
 
 
@@ -72,6 +72,33 @@ def is_player(node: AccessibleNode) -> bool:
              any("/ananas/modules/video/" in value for value in (node.value, node.name))))
 
 
+def is_embedded_video_file_card(node: AccessibleNode) -> bool:
+    """正文中紧凑的视频文件附件卡不是可播放的任务视频播放器。
+
+    超星富文本里的本地视频附件可能沿用 ananas/video 外壳，但只渲染为
+    一行文件名和大小，没有播放/暂停控件与时间读数。真实播放器（含尚未
+    加载控件的离屏播放器）不会同时满足无控件且高度很小、宽高比超过 4:1。
+    """
+    if not is_player(node):
+        return False
+    inside = list(node.walk())
+    buttons = {item.label.strip() for item in inside
+               if item.kind == "ButtonControl" or item.role == "button"}
+    if buttons & {"暂停", "暂停视频", "Pause", "播放视频", "播放", "Play",
+                  "重新播放", "重播", "Replay"}:
+        return False
+    raw = " ".join(item.label for item in inside if item.label)
+    if parse_time_text(raw):
+        return False
+    if any(cue in raw for cue in ("下载中途失败", "尝试其他线路", "视频加载失败")):
+        return False
+    bounds = node.bounds
+    if not bounds:
+        return False
+    width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+    return height > 0 and height <= 240 and width >= height * 4
+
+
 def task_status(node: AccessibleNode) -> bool | None:
     states = set()
     for value in (node.name, node.help):
@@ -109,6 +136,88 @@ def page_identity(root: AccessibleNode) -> str:
                 if "num" in query and f"{course[0]}:{chapter[0]}" == base:
                     card = query["num"][0]
     return f"{base}@{card}" if base and card else base
+
+
+_PAGED_EXAM_PATH = "/exam-ans/exam/test/reVersionTestStartNew"
+_PAGED_EXAM_PROBLEM = "当前活动页是考试页面；自动学习未操作试卷，请切回课程学习页或使用“开始分页考试”"
+_BROWSER_ERROR_PREFIX = "当前活动页是浏览器错误页"
+_BROWSER_ERROR_HEADINGS = (
+    "此页存在问题", "此网页出现问题", "此页面存在问题", "页面崩溃", "网页崩溃",
+    "Aw, Snap!", "This page isn't working", "This page has a problem",
+    "This page is having a problem", "This site can't be reached",
+    "This site can’t be reached", "无法访问此网站", "无法访问此页面",
+    "网页无法访问", "找不到网页",
+)
+_BROWSER_ERROR_URL_SCHEMES = frozenset({"chrome-error", "edge-error", "brave-error", "opera-error"})
+_BROWSER_ERROR_CODE_LABELS = ("错误代码", "錯誤代碼", "error code")
+_BROWSER_ERROR_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(STATUS_[A-Z0-9_]{3,40}|SIGSEGV|SIGILL|SIGABRT|SIGBUS)(?![A-Za-z0-9_])"
+)
+
+
+def _browser_error_url(node: AccessibleNode) -> bool:
+    for candidate in (node.value, node.name, node.help):
+        text = (candidate or "").strip()
+        if not text:
+            continue
+        try:
+            parsed = urlparse(text)
+        except ValueError:
+            continue
+        scheme = (parsed.scheme or "").lower()
+        if scheme in _BROWSER_ERROR_URL_SCHEMES:
+            return True
+        if scheme in {"chrome", "edge", "brave", "opera"}:
+            target = (parsed.netloc or parsed.path).strip("/").lower()
+            if target in {"network-error", "dino", "crash"}:
+                return True
+        if scheme == "about" and (parsed.path or "").lower().startswith("neterror"):
+            return True
+    return False
+
+
+def browser_error_details(node: AccessibleNode) -> tuple[bool, str]:
+    """识别 Chromium/Edge 崩溃或加载失败页；不读取课程凭证或任意页面正文。"""
+    if node.kind != "DocumentControl" or page_identity(node):
+        return False, ""
+    labels = [item.label.strip() for item in node.walk() if item.label and item.label.strip()]
+    joined = " ".join(labels)
+    folded = joined.casefold()
+    compact = re.sub(r"\s+", "", folded)
+    heading = any(re.sub(r"\s+", "", cue.casefold()) in compact for cue in _BROWSER_ERROR_HEADINGS)
+    code = ""
+    if "outofmemory" in compact:
+        code = "Out of Memory"
+    else:
+        match = _BROWSER_ERROR_CODE_RE.search(joined)
+        if match:
+            code = match.group(1).upper()
+    has_code_label = any(re.sub(r"\s+", "", cue.casefold()) in compact
+                         for cue in _BROWSER_ERROR_CODE_LABELS)
+    if _browser_error_url(node) or heading or (has_code_label and code):
+        return True, code
+    return False, ""
+
+
+def browser_error_problem(code: str = "") -> str:
+    detail = f"（错误代码：{code}）" if code else ""
+    return f"{_BROWSER_ERROR_PREFIX}{detail}；请刷新或重新打开课程页后再继续"
+
+
+def is_paged_exam_document(node: AccessibleNode) -> bool:
+    """只按超星考试页路径识别，不读取题目、答案或登录参数。"""
+    if node.kind != "DocumentControl":
+        return False
+    for value in (node.value, node.name, node.help):
+        try:
+            parsed = urlparse(value)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            continue
+        if ((host == "chaoxing.com" or host.endswith(".chaoxing.com"))
+                and parsed.path.rstrip("/") == _PAGED_EXAM_PATH):
+            return True
+    return False
 
 
 def select_course_document(root: AccessibleNode) -> AccessibleNode | None:
@@ -586,15 +695,21 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
     content_nodes = list(main.walk())
     markers = [node for node in content_nodes if is_task_marker(node)]
     marker_free = complete and snapshot.complete and not markers
-    # 跳过浏览器有时提供的嵌套 video/region 重复壳，只保留最外层播放器。
+    # 跳过浏览器有时提供的嵌套 video/region 重复壳，只保留最外层播放器；
+    # 富文本正文中的紧凑视频文件附件卡不是待播播放器，不能阻塞本节完成。
     players: list[AccessibleNode] = []
+    video_file_cards = []
     def collect(node):
         if is_player(node):
-            players.append(node)
+            if is_embedded_video_file_card(node):
+                video_file_cards.append(dict(token=node.token, bounds=node.bounds))
+            else:
+                players.append(node)
         else:
             for child in node.children:
                 collect(child)
     collect(main)
+    snapshot.diagnostics['video_file_cards'] = video_file_cards
     # 同一正文可同时包含任务视频和普通教学视频。只在 pageDiv 的独立
     # 附件子块内确认归属，不能把前一个附件的任务标记传给后面的播放器。
     attachment_scopes: dict[int, AccessibleNode] = {}
@@ -663,6 +778,9 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             error_text=next((cue for cue in ("下载中途失败", "尝试其他线路", "视频加载失败") if cue in raw), ""),
             task_required=task_required,
             playback_finished=bool(not pause and (replay or (parsed and parsed[1] > 0 and parsed[0] >= parsed[1]-.5 and play))),
+            player_token=node.token,
+            player_bounds=node.bounds,
+            player_offscreen=node.offscreen,
         ))
         if attachment is not None:
             task_scopes.append(dict(order=order,attachment=attachment.token,markers=len(local_markers),
@@ -706,17 +824,46 @@ def snapshot_from_tree(root: AccessibleNode, complete: bool = True, problem: str
             snapshot.content_tab_selected = content_tab.selected if type(content_tab.selected) is bool else None
             snapshot.content_tab_label = content_tab.label.strip()
     tab_bar = next((node for node in ordered if node.automation_id == "prev_tab"), None)
+    bar_tabs = ([node for node in tab_bar.walk() if re.fullmatch(r"dct\d+", node.automation_id)]
+                if tab_bar else [])
     tab_nodes = [node for node in ordered if node.role in {"option", "tab"}]
     if tab_bar:
-        tab_nodes += [node for node in tab_bar.walk() if re.fullmatch(r"dct\d+", node.automation_id)]
-    if not snapshot.videos:
-        video_tab = next((node for node in tab_nodes if
-                          re.fullmatch(r"\d*\s*(?:学习)?视频", node.label) and node.token), None)
-        if video_tab:
-            snapshot.video_tab_token = video_tab.token
-            snapshot.video_tab_selected = video_tab.selected
+        tab_nodes += bar_tabs
+    def _video_tab_node(node):
+        return bool(node.token) and bool(re.fullmatch(r"\d*\s*(?:学习)?视频", node.label.strip()))
+    # 标签栏若存在，只从真实的 dct 标签读取多个视频卡片入口；没有标签栏时兼容
+    # 原生 option/tab 角色。目录和正文中的同名文字不得冒充切换入口。
+    video_candidates = [node for node in bar_tabs if _video_tab_node(node)]
+    if not video_candidates:
+        video_candidates = [node for node in tab_nodes if _video_tab_node(node)]
+    used_keys = set()
+    bar_positions = {id(node): index + 1 for index, node in enumerate(bar_tabs)}
+    for order, node in enumerate(video_candidates, 1):
+        if any(existing.token == node.token for existing in snapshot.video_tabs):
+            continue
+        label = node.label.strip()
+        ordinal = bar_positions.get(id(node))
+        if ordinal is None:
+            match = re.match(r"\s*(\d+)\s+", label)
+            ordinal = int(match.group(1)) if match else order
+        ident = node.automation_id if re.fullmatch(r"dct\d+", node.automation_id or "") else ""
+        fallback_key = f"ordinal:{ordinal}:{label}"
+        key = ident if ident and ident not in used_keys else fallback_key
+        suffix = 2
+        while key in used_keys:
+            key = f"{ident or fallback_key}#{suffix}"
+            suffix += 1
+        used_keys.add(key)
+        snapshot.video_tabs.append(VideoTab(
+            key=key, label=label, token=node.token, ordinal=ordinal,
+            selected=node.selected if type(node.selected) is bool else None,
+            offscreen=node.offscreen, enabled=node.enabled))
+    if not snapshot.videos and snapshot.video_tabs:
+        video_tab = snapshot.video_tabs[0]
+        snapshot.video_tab_token = video_tab.token
+        snapshot.video_tab_selected = video_tab.selected
     quiz_tab = next((node for node in tab_nodes if
-                     re.fullmatch(r"\d*\s*(?:章节测验|学习测验)", node.label) and node.token), None)
+                     re.fullmatch(r"\d*\s*(?:章节测验|学习测验)", node.label.strip()) and node.token), None)
     if quiz_tab:
         snapshot.quiz_tab_token = quiz_tab.token
     main = next((node for node in ordered if node.automation_id == "mainid"), root)
@@ -1007,6 +1154,20 @@ class BrowserAccessibility:
         document = select_course_document(tree)
         if document is None:
             self._controls.clear()
+            if any(is_paged_exam_document(node) for node in documents):
+                diagnostics["active_page"] = "paged_exam"
+                return CourseSnapshot("", complete=False,
+                                      problem=_PAGED_EXAM_PROBLEM,
+                                      diagnostics=diagnostics)
+            for candidate in documents:
+                is_error, code = browser_error_details(candidate)
+                if is_error:
+                    diagnostics["active_page"] = "browser_error"
+                    if code:
+                        diagnostics["error_code"] = code
+                    return CourseSnapshot("", complete=False,
+                                          problem=browser_error_problem(code),
+                                          diagnostics=diagnostics)
             return CourseSnapshot("", complete=False,
                                   problem="浏览器未提供可识别的课程正文；已记录文档树诊断",
                                   diagnostics=diagnostics)
@@ -1118,6 +1279,84 @@ class BrowserAccessibility:
                 return None
             document = find_document(root)
             if document is None:
+                def find_exam_page(control, depth=0):
+                    if depth > 10 or time.monotonic() - started > self.seconds:
+                        return False
+                    try:
+                        if control.ControlTypeName == "DocumentControl":
+                            url = ""
+                            for prop_name in ("ValueValueProperty", "LegacyIAccessibleValueProperty"):
+                                prop = getattr(self._auto.PropertyId, prop_name, None)
+                                if prop is not None:
+                                    candidate = str(control.GetPropertyValue(prop) or "")
+                                    if candidate.startswith("http"):
+                                        url = candidate
+                                        break
+                            node = AccessibleNode(name=str(control.Name or ""),
+                                                  kind="DocumentControl", value=url)
+                            if is_paged_exam_document(node):
+                                return True
+                        for child in control.GetChildren():
+                            if find_exam_page(child, depth + 1):
+                                return True
+                    except Exception:
+                        return False
+                    return False
+                if find_exam_page(root):
+                    return CourseSnapshot("", complete=False, problem=_PAGED_EXAM_PROBLEM,
+                                          diagnostics={"strategy": "fallback", "active_page": "paged_exam"})
+                def find_error_page(control, depth=0):
+                    if depth > 10 or time.monotonic() - started > self.seconds:
+                        return None
+                    try:
+                        if control.ControlTypeName == "DocumentControl":
+                            urls = [str(control.Name or ""), str(control.HelpText or "")]
+                            for prop_name in ("ValueValueProperty", "LegacyIAccessibleValueProperty"):
+                                prop = getattr(self._auto.PropertyId, prop_name, None)
+                                if prop is None:
+                                    continue
+                                candidate = str(control.GetPropertyValue(prop) or "")
+                                if candidate:
+                                    urls.append(candidate)
+                            labels = []
+                            pending = [(control, 0)]
+                            seen = 0
+                            while pending and seen < 200 and time.monotonic() - started <= self.seconds:
+                                item, item_depth = pending.pop()
+                                seen += 1
+                                try:
+                                    name = str(item.Name or "")
+                                    help_text = str(item.HelpText or "")
+                                    if name:
+                                        labels.append(name)
+                                    if help_text:
+                                        labels.append(help_text)
+                                    if item_depth < 8:
+                                        for child in reversed(item.GetChildren()):
+                                            pending.append((child, item_depth + 1))
+                                except Exception:
+                                    pass
+                            doc = AccessibleNode(name=urls[0], help=urls[1],
+                                                 kind="DocumentControl", value=urls[2] if len(urls) > 2 else "")
+                            doc.children = [AccessibleNode(name=label) for label in labels]
+                            is_error, code = browser_error_details(doc)
+                            if is_error:
+                                return code
+                        for child in control.GetChildren():
+                            result = find_error_page(child, depth + 1)
+                            if result is not None:
+                                return result
+                    except Exception:
+                        return None
+                    return None
+                error_code = find_error_page(root)
+                if error_code is not None:
+                    diagnostics = {"strategy": "fallback", "active_page": "browser_error"}
+                    if error_code:
+                        diagnostics["error_code"] = error_code
+                    return CourseSnapshot("", complete=False,
+                                          problem=browser_error_problem(error_code),
+                                          diagnostics=diagnostics)
                 return CourseSnapshot("", complete=False, problem="没有找到当前课程文档，请确认已选择课程浏览器窗口")
             def visit(control, depth=0, ancestors=()):
                 nonlocal count, truncated
@@ -1177,6 +1416,15 @@ class BrowserAccessibility:
                     return AccessibleNode()
             tree = visit(document)
             self.last_tree = tree
+            is_error, error_code = browser_error_details(tree)
+            if is_error:
+                self._controls.clear()
+                diagnostics = {"strategy": "fallback", "active_page": "browser_error"}
+                if error_code:
+                    diagnostics["error_code"] = error_code
+                return CourseSnapshot("", complete=False,
+                                      problem=browser_error_problem(error_code),
+                                      diagnostics=diagnostics)
             result = snapshot_from_tree(tree, not truncated,
                                         "浏览器可访问性树读取不完整，请重试扫描" if truncated else "")
             self._document_tokens = {document.viewport_token for document in result.documents

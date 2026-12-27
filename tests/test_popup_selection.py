@@ -163,6 +163,20 @@ class PopupSelectionTests(unittest.TestCase):
         self.assertFalse(confirmed)
         self.w._click_screen.assert_not_called()
 
+    def test_radio_debug_capture_on_unconfirmed_or_changed_context_keeps_signature(self):
+        self.w._save_debug = AutomationWorker._save_debug.__get__(self.w, AutomationWorker)
+        pixels = np.zeros_like(self.frame.image)
+        frame = Frame(pixels, 0, 0, 0)
+        self.w._grab = Mock(return_value=frame)
+        self.w._scan = Mock(return_value=PageView(2560, 1528, [], quiz=quiz()))
+        _, confirmed = self.w._set_popup_radio(self.q, "A", frame)
+        self.assertFalse(confirmed)
+        changed = quiz()
+        changed.question = "另一道题"
+        self.w._scan = Mock(return_value=PageView(2560, 1528, [], quiz=changed))
+        _, confirmed = self.w._set_popup_radio(self.q, "A", frame)
+        self.assertFalse(confirmed)
+
     def test_explicit_judgment_type_is_not_changed_by_color_or_parentheses(self):
         self.q.question = "题干包含（）和()"
         self.w.view = PageView(2560, 1528, [line("讲义中出现多选题字样", 600, 900)])

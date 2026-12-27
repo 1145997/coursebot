@@ -14,6 +14,7 @@ else:
     BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
+COLLECT_DIR = BASE_DIR / "collected"
 
 # 不内置任何密钥；请通过 GUI、config.json 或 COURSEBOT_API_KEY / ARK_API_KEY 环境变量设置。
 DEFAULT_API_KEY = ""
@@ -41,6 +42,7 @@ class Settings:
     # 本地模式（Ollama 原生 /api/chat，或 OpenAI 兼容 /v1/chat/completions）
     local_api_url: str = "http://127.0.0.1:11434/api/chat"
     local_model: str = "qwen3:4b"
+    local_vlm_model: str = "qwen2.5vl:3b"
     local_timeout: int = 180
     answer_bank_path: str = ""  # 可选本地章节选择题题库，相对路径以 BASE_DIR 为基准。
 
@@ -72,6 +74,7 @@ class Settings:
     monitor_overlay: bool = True
     experimental_navigation: bool = True
     save_debug_frames: bool = True
+    collect_data: bool = False  # 仅本机、压缩保存运行截图/OCR/题目与性能数据；默认关闭。
     auto_repair: bool = False
     auto_continue_after_repair: bool = True
     repair_provider: str = "codex"  # codex | dsh

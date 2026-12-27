@@ -323,6 +323,89 @@ class VideoNavigationTests(unittest.TestCase):
         w._open_accessible_pending.assert_not_called()
         w._browser_reader.activate.assert_not_called()
 
+    def test_unloaded_offscreen_next_video_is_revealed_before_stop_and_then_played(self):
+        w = self.worker
+        w.settings.save_debug_frames = False
+        w._browser_reader = Mock()
+        w._browser_reader.reveal.return_value = True
+        w._require_input_foreground = Mock()
+        key = "course:123"
+        first = CourseVideo(f"{key}:video:1", 1, None, 678, 678, True, "replay",
+                            task_required=False, playback_finished=True)
+        second = CourseVideo(f"{key}:video:2", 2, None, task_required=False,
+                             player_token="player2", player_bounds=(450, 1300, 1700, 2200),
+                             player_offscreen=True)
+        snapshot = CourseSnapshot(key, [first, second], page_kind="video", quiz_tab_token="quiz")
+        w._body_signature = (key, "video", 2, False, True, False)
+        w._body_seen_at = w._body_changed_at = 90
+        with patch("coursebot.automation.time.monotonic", return_value=100):
+            self.assertTrue(w._accessible_video_tick(snapshot))
+        w._browser_reader.reveal.assert_called_once_with("player2")
+        w._browser_reader.activate.assert_not_called()
+        loaded = CourseSnapshot(key, [
+            first,
+            CourseVideo(f"{key}:video:2", 2, None, 0, 100, True, "play2",
+                        task_required=False, player_token="player2",
+                        player_bounds=(450, 600, 1700, 1000), player_offscreen=False),
+        ], page_kind="video", quiz_tab_token="quiz")
+        with patch("coursebot.automation.time.monotonic", return_value=102):
+            self.assertTrue(w._accessible_video_tick(loaded))
+        w._browser_reader.activate.assert_called_once()
+        self.assertEqual(w._browser_reader.activate.call_args.args[0], "play2")
+
+    def test_visible_loading_video_is_not_scrolled_before_controls_exist(self):
+        w = self.worker
+        w.settings.save_debug_frames = False
+        w._browser_reader = Mock()
+        w._scroll_screen = Mock()
+        key = "course:123"
+        snapshot = CourseSnapshot(key, [
+            CourseVideo(f"{key}:video:1", 1, None, 678, 678, True, "replay",
+                        task_required=False, playback_finished=True),
+            CourseVideo(f"{key}:video:2", 2, None, task_required=False,
+                        player_token="player2", player_bounds=(450, 300, 1700, 750),
+                        player_offscreen=False),
+        ], page_kind="video", quiz_tab_token="quiz")
+        w._body_signature = (key, "video", 2, False, True, False)
+        w._body_seen_at = w._body_changed_at = 90
+        with patch("coursebot.automation.time.monotonic", return_value=100):
+            self.assertTrue(w._accessible_video_tick(snapshot))
+        w._browser_reader.reveal.assert_not_called()
+        w._scroll_screen.assert_not_called()
+
+    def test_finished_video_with_only_embedded_card_enters_quiz_instead_of_stopping(self):
+        from coursebot.accessibility import AccessibleNode as Node, snapshot_from_tree
+        w = self.worker
+        w.settings.save_debug_frames = False
+        w._browser_reader = Mock()
+        w._require_input_foreground = Mock()
+        w._chapter_quiz_done = False
+        key = "course:chapter"
+        card = Node(name="视频播放器", automation_id="video", token="file-card",
+                    bounds=(278, 997, 1674, 1123),
+                    children=[Node(name="示例.flv"), Node(name="15.14 MB")])
+        player_node = Node(name="视频播放器", automation_id="video", token="player1",
+                           bounds=(278, -1210, 1674, -102), offscreen=True,
+                           children=[Node(name="重新播放", kind="ButtonControl", token="replay"),
+                                     Node(name="当前时间"), Node(name="11:18"),
+                                     Node(name="/"), Node(name="时长"), Node(name="11:18")])
+        main = Node(automation_id="mainid", children=[player_node, card])
+        page_root = Node(name="学生学习页面", kind="DocumentControl",
+                         value="https://mooc1.chaoxing.com/mycourse/studentstudy?courseId=course&chapterId=chapter",
+                         children=[main, Node(name="2 学习测验", role="option", token="quiz-tab")])
+        snapshot = snapshot_from_tree(page_root)
+        snapshot.pending = [PendingChapter("curchapter", "当前节", "current")]
+        snapshot.quiz_tab_token = "quiz-tab"
+        self.assertEqual(len(snapshot.videos), 1)
+        self.assertTrue(snapshot.videos[0].finished)
+        w._body_signature = (key, "video", 1, False, True, False)
+        w._body_seen_at = w._body_changed_at = 90
+        with patch("coursebot.automation.time.monotonic", return_value=100):
+            self.assertTrue(w._accessible_video_tick(snapshot))
+        w._browser_reader.activate.assert_called_once()
+        self.assertEqual(w._browser_reader.activate.call_args.args[0], "quiz-tab")
+        w._browser_reader.reveal.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,6 +132,52 @@ class WholePageInventoryTests(unittest.TestCase):
         tree = page(Node(name="任务点未完成", token="task1"), Node(name="视频播放器", children=[player(1)]))
         self.assertEqual(len(snapshot_from_tree(tree).videos), 1)
 
+    def test_player_location_metadata_is_preserved_for_offscreen_reveal(self):
+        video = player(1)
+        video.token = "player-doc"
+        video.bounds = (100, 1700, 1800, 2600)
+        video.offscreen = True
+        snapshot = snapshot_from_tree(page(video))
+        self.assertEqual(snapshot.videos[0].player_token, "player-doc")
+        self.assertEqual(snapshot.videos[0].player_bounds, (100, 1700, 1800, 2600))
+        self.assertTrue(snapshot.videos[0].player_offscreen)
+
+    def test_compact_video_file_card_is_not_counted_as_pending_player(self):
+        card = Node(name="视频播放器", automation_id="video", token="file-card",
+                    bounds=(278, 997, 1674, 1123),
+                    children=[Node(name="示例.flv", token="file-name"),
+                              Node(name="15.14 MB", token="file-size")])
+        main = player(1)
+        main.children = [button("重新播放", "replay"), Node(name="当前时间"),
+                         Node(name="11:18"), Node(name="/"), Node(name="时长"),
+                         Node(name="11:18")]
+        snapshot = snapshot_from_tree(page(Node(automation_id="mainid", children=[
+            Node(automation_id="pageDiv", children=[Node(token="attachment", bounds=(263, 400, 1745, 1600),
+                children=[Node(kind="DocumentControl", token="video-doc", children=[main]),
+                          Node(name="知识点", role="heading")])]),
+            card,
+        ])))
+        self.assertEqual(len(snapshot.videos), 1)
+        self.assertTrue(snapshot.videos[0].finished)
+        self.assertEqual(snapshot.diagnostics["video_file_cards"][0]["token"], "file-card")
+        self.assertEqual(CourseController().decide(snapshot, 0).action, Action.PAGE_DONE)
+
+    def test_compact_player_with_visible_play_control_is_still_a_player(self):
+        compact = Node(name="视频播放器", automation_id="video", token="compact-player",
+                       bounds=(278, 997, 1674, 1123), children=[button("播放视频", "play-compact")])
+        snapshot = snapshot_from_tree(page(compact))
+        self.assertEqual(len(snapshot.videos), 1)
+        self.assertEqual(snapshot.videos[0].play_token, "play-compact")
+        self.assertEqual(CourseController().decide(snapshot, 0).action, Action.PLAY)
+
+    def test_unloaded_full_size_player_is_not_mistaken_for_file_card(self):
+        pending = Node(name="视频播放器", automation_id="video", token="pending-player", offscreen=True,
+                       bounds=(278, 1600, 1674, 2688), children=[Node(name="播放器加载中")])
+        snapshot = snapshot_from_tree(page(pending))
+        self.assertEqual(len(snapshot.videos), 1)
+        self.assertEqual(snapshot.videos[0].play_token, "")
+        self.assertEqual(CourseController().decide(snapshot, 0).action, Action.WAIT)
+
     def test_sidebar_pending_count_does_not_imply_video_count(self):
         row = Node(automation_id="cur123", children=[Node(name="3.1 心理健康", token="chapter-link"), Node(name="2")])
         snapshot = snapshot_from_tree(page(row))

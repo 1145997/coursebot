@@ -84,6 +84,13 @@ class RetryMemoryTests(unittest.TestCase):
         first.text = '甲-乙'; second.text = '甲乙'
         self.assertNotEqual(question_identity(first), question_identity(second))
 
+    def test_trailing_terminal_punctuation_drift_keeps_option_identity(self):
+        first = question(); second = question()
+        first.options[1].text = '选项乙。'; second.options[1].text = '选项乙'
+        self.assertEqual(question_identity(first), question_identity(second))
+        first.text = '题干结束.'; second.text = '题干结束'
+        self.assertEqual(question_identity(first), question_identity(second))
+
     def test_incomplete_or_unbound_submitted_answer_is_not_evidence(self):
         for incomplete, answer in [(True, ['A']), (False, []), (False, ['D']), (False, ['A', 'B'])]:
             q = question(); q.complete = not incomplete

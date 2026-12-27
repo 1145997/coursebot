@@ -66,11 +66,12 @@ class CachedElement:
         return types.SimpleNamespace(Length=len(self.children), GetElement=self.children.__getitem__)
 
 
-def cached_reader(node_limit=6000):
+def cached_reader(node_limit=6000, doc=None):
     r = reader(node_limit=node_limit)
-    doc = document()
+    if doc is None:
+        doc = document()
+        doc.children[-1].children[0].IsOffscreen = True
     doc.Name = ""  # 浏览器不保证课程文档有标题。
-    doc.children[-1].children[0].IsOffscreen = True
     cached = CachedElement(FakeControl("29 browser tabs", children=[FakeControl("tab") for _ in range(29)] + [doc]))
     request = types.SimpleNamespace(AddProperty=Mock())
     live_root = types.SimpleNamespace(BuildUpdatedCache=Mock(return_value=cached))
@@ -203,6 +204,84 @@ class AccessibilityAdapterTests(unittest.TestCase):
         s = r.read()
         self.assertFalse(s.complete)
         self.assertEqual(s.videos, [])
+
+    def test_paged_exam_page_is_identified_instead_of_generic_missing_course_document(self):
+        exam = FakeControl("考试", "DocumentControl", [FakeControl("下一题", "ButtonControl")],
+            "https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew"
+            "?courseId=c&testId=t&enc=SECRET")
+        r, _, _ = cached_reader(doc=exam)
+        s = r.read()
+        self.assertFalse(s.complete)
+        self.assertEqual(s.page_key, "")
+        self.assertTrue(s.problem.startswith("当前活动页是考试页面"))
+        self.assertIn("分页考试", s.problem)
+        self.assertEqual(s.diagnostics["active_page"], "paged_exam")
+        self.assertNotIn("SECRET", str(s.diagnostics))
+        self.assertEqual(r._controls, {})
+
+    def test_non_native_reader_also_recognizes_paged_exam_page(self):
+        exam = FakeControl("考试", "DocumentControl", [],
+            "https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew?testId=t")
+        s = reader(exam).read()
+        self.assertFalse(s.complete)
+        self.assertTrue(s.problem.startswith("当前活动页是考试页面"))
+        self.assertEqual(s.diagnostics["active_page"], "paged_exam")
+
+    def test_exam_like_url_on_another_host_stays_unrecognized_course(self):
+        fake = FakeControl("另一站点", "DocumentControl", [],
+            "https://not-chaoxing.example/exam-ans/exam/test/reVersionTestStartNew?testId=t")
+        s = reader(fake).read()
+        self.assertFalse(s.complete)
+        self.assertNotIn("active_page", s.diagnostics)
+        self.assertFalse(s.problem.startswith("当前活动页是考试页面"))
+
+    def test_browser_error_page_is_identified_instead_of_generic_missing_course_document(self):
+        error = FakeControl("此页存在问题", "DocumentControl",
+            [FakeControl("请稍后再试访问。"), FakeControl("错误代码: Out of Memory"),
+             FakeControl("刷新", "ButtonControl")],
+            "chrome-error://chromewebdata/")
+        r, _, _ = cached_reader(doc=error)
+        s = r.read()
+        self.assertFalse(s.complete)
+        self.assertEqual(s.page_key, "")
+        self.assertTrue(s.problem.startswith("当前活动页是浏览器错误页"))
+        self.assertIn("Out of Memory", s.problem)
+        self.assertEqual(s.diagnostics["active_page"], "browser_error")
+        self.assertEqual(s.diagnostics["error_code"], "Out of Memory")
+        self.assertEqual(r._controls, {})
+
+    def test_non_native_reader_also_recognizes_browser_error_page(self):
+        error = FakeControl("此页存在问题", "DocumentControl",
+            [FakeControl("错误代码: Out of Memory")], "chrome-error://chromewebdata/")
+        s = reader(error).read()
+        self.assertFalse(s.complete)
+        self.assertTrue(s.problem.startswith("当前活动页是浏览器错误页"))
+        self.assertEqual(s.diagnostics["active_page"], "browser_error")
+        self.assertEqual(s.diagnostics["error_code"], "Out of Memory")
+
+    def test_browser_error_heading_without_code_is_still_identified(self):
+        error = FakeControl("Aw, Snap!", "DocumentControl", [FakeControl("刷新", "ButtonControl")],
+                            "chrome-error://chromewebdata/")
+        s = reader(error).read()
+        self.assertFalse(s.complete)
+        self.assertTrue(s.problem.startswith("当前活动页是浏览器错误页"))
+        self.assertNotIn("错误代码", s.problem)
+        self.assertEqual(s.diagnostics["active_page"], "browser_error")
+
+    def test_error_wording_on_valid_course_document_does_not_trigger_browser_error(self):
+        doc = document()
+        doc.children.append(FakeControl("错误代码: Out of Memory"))
+        r = reader(doc)
+        s = r.read()
+        self.assertTrue(s.complete)
+        self.assertNotIn("active_page", s.diagnostics)
+
+    def test_ordinary_non_course_text_is_not_misclassified_as_browser_error(self):
+        other = FakeControl("another page", "DocumentControl", [FakeControl("Out of Memory")])
+        s = reader(other).read()
+        self.assertFalse(s.complete)
+        self.assertNotIn("active_page", s.diagnostics)
+        self.assertFalse(s.problem.startswith("当前活动页是浏览器错误页"))
 
     def test_unknown_origin_is_not_accepted_as_a_course(self):
         doc = document()

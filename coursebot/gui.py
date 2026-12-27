@@ -20,7 +20,7 @@ from .automation import AutomationWorker
 from .accessibility import BrowserAccessibility
 from .capture import ScreenCapture
 from .editor_capture import read_editor_frame_value
-from .config import CONFIG_PATH, LOG_DIR, Settings, masked_key
+from .config import CONFIG_PATH, COLLECT_DIR, LOG_DIR, Settings, masked_key
 from .llm import LLMClient
 from .ocr import TextOCR
 from .monitor_chain import RepairChain, chain_state_path, load_repair_chain, save_repair_chain
@@ -236,6 +236,7 @@ class CourseBotApp:
         self.var_monitor_overlay = tk.BooleanVar(value=getattr(s, "monitor_overlay", True))
         self.var_preview = tk.BooleanVar(value=s.preview_enabled)
         self.var_debug = tk.BooleanVar(value=s.save_debug_frames)
+        self.var_collect_data = tk.BooleanVar(value=s.collect_data)
         self.var_auto_repair = tk.BooleanVar(value=s.auto_repair)
         self.var_auto_continue = tk.BooleanVar(value=getattr(s, "auto_continue_after_repair", True))
         self.var_repair_provider = tk.StringVar(value=getattr(s, "repair_provider", "codex"))
@@ -259,6 +260,7 @@ class CourseBotApp:
         self.var_model = tk.StringVar(value=s.model)
         self.var_local_url = tk.StringVar(value=s.local_api_url)
         self.var_local_model = tk.StringVar(value=s.local_model)
+        self.var_local_vlm_model = tk.StringVar(value=s.local_vlm_model)
         self.var_local_timeout = tk.StringVar(value=str(s.local_timeout))
         self.var_timeout = tk.StringVar(value=str(s.llm_timeout))
         self.var_max_tokens = tk.StringVar(value=str(s.max_tokens))
@@ -647,23 +649,24 @@ class CourseBotApp:
         local = self.llm_local_frame
         self._entry_row(local, 0, "本地接口", self.var_local_url)
         self._entry_row(local, 1, "本地模型", self.var_local_model)
-        self._entry_row(local, 2, "请求超时", self.var_local_timeout, suffix="秒")
+        self._entry_row(local, 2, "本地视觉模型", self.var_local_vlm_model)
+        self._entry_row(local, 3, "请求超时", self.var_local_timeout, suffix="秒")
         self.button(
             local,
             "检测本地模型",
             self.discover_local_models,
             "ghost",
             font=self.font_tiny,
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
         self.label(
             local,
             "默认 Ollama：http://127.0.0.1:11434/api/chat，需先启动 Ollama；"
-            "本地模式不需要 API Key。",
+            "本地模式不需要 API Key。本地视觉模型留空时图片题直接枚举。",
             font=self.font_tiny,
             fg=MUTED,
             wraplength=self.px(330),
             justify="left",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
 
         self.test_llm_btn = self.button(
             f, "测试 LLM 连接", self.test_llm, "secondary", font=self.font_small
@@ -713,9 +716,31 @@ class CourseBotApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _build_adv_tab(self) -> None:
-        f = self.tab_adv
-        f.configure(padx=self.px(12), pady=self.px(10))
+        outer = self.tab_adv
+        outer.configure(bg=CARD)
+        canvas = tk.Canvas(
+            outer, bg=CARD, highlightthickness=0, bd=0,
+            yscrollincrement=self.px(16),
+        )
+        scrollbar = ttk.Scrollbar(
+            outer, orient="vertical", command=canvas.yview,
+            style="Vertical.TScrollbar",
+        )
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        f = tk.Frame(canvas, bg=CARD, padx=self.px(12), pady=self.px(10))
+        inner_id = canvas.create_window((0, 0), window=f, anchor="nw")
         f.grid_columnconfigure(1, weight=1)
+
+        def sync_scrollregion(_event=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def sync_width(event) -> None:
+            canvas.itemconfigure(inner_id, width=event.width)
+
+        f.bind("<Configure>", sync_scrollregion)
+        canvas.bind("<Configure>", sync_width)
         self._entry_row(f, 0, "轮询间隔", self.var_poll, suffix="秒")
         self._entry_row(f, 1, "定期整页扫描", self.var_full_scan, suffix="秒")
         cb1 = tk.Checkbutton(
@@ -730,7 +755,21 @@ class CourseBotApp:
             selectcolor=INPUT_BG, highlightthickness=0, bd=0, anchor="w"
         )
         cb2.grid(row=3, column=0, columnspan=2, sticky="w", pady=self.px(2))
-        self._separator(f, 4)
+        cb3 = tk.Checkbutton(
+            f, text="收集运行数据（本机压缩保存，默认关闭）", variable=self.var_collect_data,
+            font=self.font_body, bg=CARD, fg=TEXT, activebackground=CARD, activeforeground=TEXT,
+            selectcolor=INPUT_BG, highlightthickness=0, bd=0, anchor="w"
+        )
+        cb3.grid(row=4, column=0, columnspan=2, sticky="w", pady=self.px(2))
+        self.label(
+            f,
+            "仅用于提速、优化和构建题库；含截图、OCR 原文、题目答案及性能数据，不含 API 密钥。下次开始运行时生效。",
+            font=self.font_tiny,
+            fg=MUTED,
+            wraplength=self.px(330),
+            justify="left",
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, self.px(4)))
+        self._separator(f, 6)
         self.label(
             f,
             f"配置文件：{CONFIG_PATH}",
@@ -738,10 +777,11 @@ class CourseBotApp:
             fg=MUTED,
             wraplength=self.px(330),
             justify="left",
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(self.px(8), self.px(2)))
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(self.px(8), self.px(2)))
         btnrow = tk.Frame(f, bg=CARD)
-        btnrow.grid(row=6, column=0, columnspan=2, sticky="w", pady=self.px(6))
+        btnrow.grid(row=8, column=0, columnspan=2, sticky="w", pady=self.px(6))
         self.button(btnrow, "打开日志目录", self.open_logs, "ghost", font=self.font_tiny).pack(side="left", padx=(0, self.px(6)))
+        self.button(btnrow, "采集目录", self.open_collect, "ghost", font=self.font_tiny).pack(side="left", padx=(0, self.px(6)))
         self.button(btnrow, "打开配置", self.open_config, "ghost", font=self.font_tiny).pack(side="left", padx=(0, self.px(6)))
         self.button(btnrow, "恢复默认", self.reset_settings, "ghost", font=self.font_tiny).pack(side="left")
         self.button(
@@ -750,7 +790,7 @@ class CourseBotApp:
             self.test_mouse_input,
             "secondary",
             font=self.font_tiny,
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
+        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
         self.label(
             f,
             "识别使用 RapidOCR 本地模型，首次加载约 2~5 秒；默认每 25 秒整页复核一次。",
@@ -758,14 +798,28 @@ class CourseBotApp:
             fg=MUTED,
             wraplength=self.px(330),
             justify="left",
-        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
         self.verify_exam_btn = self.button(
             f, "核验并提交已作答测验", lambda: self.start(verify_exam_only=True),
             "secondary", font=self.font_tiny)
-        self.verify_exam_btn.grid(row=9, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
+        self.verify_exam_btn.grid(row=11, column=0, columnspan=2, sticky="w", pady=(self.px(8), 0))
         self.label(f, "保留已有选择，不调用模型；仍有未选题时不提交。",
-                   font=self.font_tiny, fg=MUTED).grid(row=10, column=0, columnspan=2, sticky="w")
-        self._field_row(f, 11, "弹题模型重试", self.var_quiz_retry, "次")
+                   font=self.font_tiny, fg=MUTED).grid(row=12, column=0, columnspan=2, sticky="w")
+        self._field_row(f, 13, "弹题模型重试", self.var_quiz_retry, "次")
+
+        def on_mousewheel(event) -> None:
+            delta = getattr(event, "delta", 0)
+            if delta:
+                canvas.yview_scroll(-4 if delta > 0 else 4, "units")
+
+        def bind_mousewheel(widget) -> None:
+            widget.bind("<MouseWheel>", on_mousewheel, add="+")
+            for child in widget.winfo_children():
+                bind_mousewheel(child)
+
+        bind_mousewheel(f)
+        canvas.bind("<MouseWheel>", on_mousewheel, add="+")
+        outer.bind("<MouseWheel>", on_mousewheel, add="+")
 
     def _build_repair_tab(self) -> None:
         f = self.tab_repair
@@ -958,6 +1012,7 @@ class CourseBotApp:
         self.var_monitor_overlay.set(getattr(s, "monitor_overlay", True))
         self.var_preview.set(s.preview_enabled)
         self.var_debug.set(s.save_debug_frames)
+        self.var_collect_data.set(s.collect_data)
         self.var_auto_repair.set(s.auto_repair)
         self.var_auto_continue.set(getattr(s, "auto_continue_after_repair", True))
         self.var_repair_provider.set(getattr(s, "repair_provider", "codex"))
@@ -982,6 +1037,7 @@ class CourseBotApp:
         self.var_model.set(s.model)
         self.var_local_url.set(getattr(s, "local_api_url", ""))
         self.var_local_model.set(getattr(s, "local_model", ""))
+        self.var_local_vlm_model.set(getattr(s, "local_vlm_model", ""))
         self.var_local_timeout.set(str(getattr(s, "local_timeout", 180)))
         if hasattr(self, "llm_local_frame"):
             self._toggle_llm_mode()
@@ -1016,6 +1072,7 @@ class CourseBotApp:
         s.monitor_overlay = bool(self.var_monitor_overlay.get())
         s.preview_enabled = bool(self.var_preview.get())
         s.save_debug_frames = bool(self.var_debug.get())
+        s.collect_data = bool(self.var_collect_data.get())
         s.auto_repair = bool(self.var_auto_repair.get())
         s.auto_continue_after_repair = bool(self.var_auto_continue.get())
         s.repair_provider = self.var_repair_provider.get()
@@ -1039,6 +1096,7 @@ class CourseBotApp:
         s.model = self.var_model.get().strip()
         s.local_api_url = self.var_local_url.get().strip()
         s.local_model = self.var_local_model.get().strip()
+        s.local_vlm_model = self.var_local_vlm_model.get().strip()
         s.local_timeout = int(
             num(self.var_local_timeout, "本地请求超时", s.local_timeout, 10, 600, int)
         )
@@ -2047,6 +2105,10 @@ class CourseBotApp:
     def open_logs(self) -> None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(LOG_DIR))  # type: ignore[attr-defined]
+
+    def open_collect(self) -> None:
+        COLLECT_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(COLLECT_DIR))  # type: ignore[attr-defined]
 
     def open_config(self) -> None:
         try:

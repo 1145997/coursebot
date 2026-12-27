@@ -6,10 +6,14 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import cv2
+import numpy as np
+
 from coursebot.automation import ExamProgress, NavigationFailed
 from coursebot.exam_retry import question_identity
-from coursebot.vision import ExamFeedback
-from test_exam_recovery import page, question, worker
+from coursebot.vision import (ExamFeedback, QuizOption, _question_starts,
+                              read_exam_feedback)
+from test_exam_recovery import line, page, question, worker
 
 
 def reviewed(q, answer, verdict, total=1):
@@ -17,6 +21,47 @@ def reviewed(q, answer, verdict, total=1):
     view.exam.review = True
     view.exam.feedback = [ExamFeedback(q, list(answer), verdict, 'actual-mark')]
     return view
+
+
+def judgment_review_fixture(second_header):
+    starts = _question_starts([
+        line('4【判断题】', 100, 200),
+        line(second_header, 100, 500),
+    ], 1400, 1000)
+    anchor4 = line('我的答案：对', 100, 350, 200, 26)
+    anchor5 = line('我的答案：对', 100, 650, 200, 26)
+    image = np.full((1000, 1400, 3), 255, np.uint8)
+    cv2.line(image, (905, anchor4.cy - 13), (930, anchor4.cy + 12), (0, 0, 255), 5)
+    cv2.line(image, (930, anchor4.cy - 13), (905, anchor4.cy + 12), (0, 0, 255), 5)
+    cv2.line(image, (900, anchor5.cy), (910, anchor5.cy + 10), (0, 180, 0), 4)
+    cv2.line(image, (910, anchor5.cy + 10), (932, anchor5.cy - 14), (0, 180, 0), 4)
+    for start in starts:
+        start.complete = True
+        start.options = [
+            QuizOption('A', '对', line('对', 160, 300)),
+            QuizOption('B', '错', line('错', 160, 380)),
+        ]
+    lines = [starts[0].start, anchor4,
+             *([starts[1].start] if len(starts) > 1 else [line(second_header, 100, 500)]),
+             anchor5]
+    return image, lines, starts
+
+
+class OcrQuestionHeaderFeedbackTests(unittest.TestCase):
+    def test_header_missing_opening_bracket_still_binds_its_own_feedback(self):
+        image, lines, starts = judgment_review_fixture('5判断题】')
+        self.assertEqual([q.number for q in starts], ['4', '5'])
+        self.assertEqual([q.kind for q in starts], ['判断题', '判断题'])
+        feedback = read_exam_feedback(image, lines, starts, 1400)
+        self.assertEqual([(f.question.number, f.answer, f.verdict) for f in feedback],
+                         [('4', ['A'], 'wrong'), ('5', ['A'], 'correct')])
+
+    def test_unparsed_following_question_card_is_not_reassigned_to_previous_question(self):
+        image, lines, starts = judgment_review_fixture('5判断题')
+        self.assertEqual([q.number for q in starts], ['4'])
+        feedback = read_exam_feedback(image, lines, starts, 1400)
+        self.assertEqual([(f.question.number, f.verdict) for f in feedback],
+                         [('4', 'wrong')])
 
 
 class ExamReviewCommitTests(unittest.TestCase):
@@ -120,6 +165,21 @@ class ExamReviewCommitTests(unittest.TestCase):
         self.assertEqual(p.memory.confirmed(old), ['A'])
         self.assertEqual(p.memory.confirmed(second), ['B'])
         self.assertEqual(p.memory.excluded(first), {'A'})
+
+    def test_trailing_punctuation_drift_between_review_scans_is_not_a_conflict(self):
+        q = question('1'); q.kind = '多选题'; q.native_key = 'question405801647'
+        first = reviewed(q, 'AB', 'correct')
+        second = reviewed(deepcopy(q), 'AB', 'correct')
+        first.exam.result = second.exam.result = True
+        first.exam.questions[0].options[1].text = '选项乙。'
+        second.exam.questions[0].options[1].text = '选项乙'
+        w, _ = worker(first); w._scan.side_effect = [first, second, second]
+        p = ExamProgress(scope='course:chapter')
+        with TemporaryDirectory() as folder, patch('coursebot.automation.LOG_DIR', Path(folder)):
+            w._collect_exam_review(p)
+            self.assertFalse((Path(folder) / 'exam_review_conflict_latest.json').exists())
+        self.assertTrue(p.review_all_correct)
+        self.assertEqual(p.memory.confirmed(q), ['A', 'B'])
 
     def test_total_change_cannot_mix_passes_or_commit_a_partial_review(self):
         q = question('1'); a = reviewed(q, 'A', 'correct', 2)

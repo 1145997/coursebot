@@ -245,6 +245,19 @@ class FooterNavigationTests(unittest.TestCase):
         with self.assertRaisesRegex(NavigationFailed,'停止重复点击'):w._navigate_footer(snapshot())
         w._activate_accessible.assert_called_once(); self.assertEqual(w.sections_finished,0)
 
+    def test_same_chapter_card_advance_after_footer_reinventories_without_counting(self):
+        from copy import deepcopy
+        w=worker();w._chapter_quiz_done=True;s=snapshot(visible=True)
+        w._seek_footer=Mock(return_value=(w._grab(),page(),s))
+        next_card=deepcopy(s); next_card.page_key='course:chapter@1'; next_card.page_kind='quiz'
+        w._browser_reader.read.side_effect=[s,next_card]
+        self.assertTrue(w._navigate_footer(s))
+        w._activate_accessible.assert_called_once_with('next','正文页尾下一节')
+        self.assertEqual(w.sections_finished,0)
+        self.assertTrue(w._chapter_quiz_done)
+        w._reset_video_tracking.assert_called_once()
+        self.assertTrue(any('同章下一卡片' in str(call.args[0]) for call in w._log.call_args_list))
+
     def test_confirmed_new_page_increments_count_once(self):
         w=worker();s=snapshot(visible=True)
         w._seek_footer=Mock(return_value=(w._grab(),page(),s));w._browser_reader.read.side_effect=[s,snapshot('course:new')]

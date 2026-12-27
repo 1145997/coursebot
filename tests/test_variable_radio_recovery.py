@@ -51,6 +51,79 @@ class VariableRadioTests(unittest.TestCase):
                     self.assertEqual([o.letter for o in q.options], [chr(65+i) for i in range(count)])
                     self.assertEqual([o.text for o in q.options], [f'实际单选正文{i+1}' for i in range(count)])
 
+    def test_control_antialias_rounding_within_native_box_is_accepted(self):
+        for count in (2, 4):
+            with self.subTest(count=count):
+                q, view, image, groups = radio_case(count)
+                # 原生容器左边界比圆钮检测轮廓内缩 2px，属于真实抗锯齿取整误差。
+                for field in ('bounds', 'stem_bounds', 'type_bounds'):
+                    x0, y0, x1, y1 = groups[0][field]
+                    groups[0][field] = (x0+2, y0, x1, y1)
+                self.assertEqual(apply_native_exam_controls(image, view, groups), ['1'])
+                self.assertTrue(q.complete)
+                self.assertEqual([o.letter for o in q.options], [chr(65+i) for i in range(count)])
+
+    def test_calibrated_native_column_accepts_one_pixel_antialias_rounding(self):
+        q, view, image, groups = radio_case(4, calibrated=True)
+        # 实页底部单选题：同型题的原生列校准圆钮，目标题圆钮轮廓比容器左边界外扩 1px。
+        for field in ('bounds', 'stem_bounds', 'type_bounds'):
+            x0, y0, x1, y1 = groups[0][field]
+            groups[0][field] = (x0+1, y0, x1, y1)
+        self.assertEqual(apply_native_exam_controls(image, view, groups), ['1'])
+        self.assertTrue(q.complete)
+        self.assertEqual([o.letter for o in q.options], list('ABCD'))
+
+    def test_uncalibrated_one_pixel_outline_rounding_recovers_first_visible_question(self):
+        q, view, image, groups = radio_case(4)
+        # 复现顶部首个单选：原生未暴露 radio 子树且无同型列样本，圆钮检测轮廓
+        # 比容器左边界外扩 1px；不能因此把完整题判为不完整并跳过作答。
+        for field in ('bounds', 'stem_bounds', 'type_bounds'):
+            x0, y0, x1, y1 = groups[0][field]
+            groups[0][field] = (x0+1, y0, x1, y1)
+        self.assertEqual(apply_native_exam_controls(image, view, groups), ['1'])
+        self.assertTrue(q.complete)
+        self.assertEqual([o.letter for o in q.options], list('ABCD'))
+
+    def test_consecutive_unlabeled_top_single_choice_questions_all_recover(self):
+        # 同卷开头连续两道单选都未暴露原生选项子树且都有 1px 轮廓取整误差时，
+        # 不能只恢复第一题而把第二题继续留在缺题状态。
+        view = page([question('1'), question('2')], total=2)
+        view.height = 1200
+        view.lines = []
+        image = np.full((1200, 1400, 3), 255, np.uint8)
+        groups = []
+        for index, (number, top) in enumerate((('1', 100), ('2', 620))):
+            q = view.exam.questions[index]
+            q.kind = '单选题'
+            q.text = f'完整的单选题干{number}'
+            q.start = line(f'{number}【单选题】完整的单选题干{number}', 100, top)
+            q.options = []
+            view.lines.append(q.start)
+            for option_index in range(4):
+                cy = top + 200 + option_index * 80
+                cv2.circle(image, (120, cy), 20, (225, 225, 225), 2)
+                view.lines.append(line(f'题目{number}单选正文{option_index+1}',
+                                       180, cy-12))
+            groups.append(dict(
+                number=number, key=f'single-question-{number}', kind='单选题',
+                bounds=(101, top, 901, top+480),
+                stem_bounds=(101, top, 901, top+130),
+                type_bounds=(101, top, 211, top+20),
+                choices=[], option_bounds=None))
+        self.assertEqual(apply_native_exam_controls(image, view, groups), ['1', '2'])
+        self.assertTrue(all(q.complete for q in view.exam.questions))
+        for number, q in zip(('1', '2'), view.exam.questions):
+            self.assertEqual([o.text for o in q.options],
+                             [f'题目{number}单选正文{i}' for i in range(1, 5)])
+
+    def test_control_materially_outside_native_box_is_still_rejected(self):
+        q, view, image, groups = radio_case()
+        for field in ('bounds', 'stem_bounds', 'type_bounds'):
+            x0, y0, x1, y1 = groups[0][field]
+            groups[0][field] = (x0+5, y0, x1, y1)
+        self.assertEqual(apply_native_exam_controls(image, view, groups), [])
+        self.assertFalse(q.complete)
+
     def test_three_options_missing_middle_cannot_masquerade_as_two(self):
         for calibrated in (False, True):
             with self.subTest(calibrated=calibrated):

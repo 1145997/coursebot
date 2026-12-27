@@ -25,8 +25,9 @@ from .editor_caret import read_editor_caret
 from .accessibility import AccessibilityActionError, BrowserAccessibility
 from .course_state import Action, CourseController, CourseSnapshot
 from .config import BASE_DIR, LOG_DIR, Settings, masked_key
+from .collector import RunDataCollector, start_collector
 from .choice_strategy import ChoiceDecision, ChoiceQuestion, LocalAnswerBank, choose_before_model
-from .llm import LLMClient, LLMError, LLMStalledError
+from .llm import LLMAnswer, LLMClient, LLMError, LLMStalledError
 from .exam_retry import ExamRetryMemory, MultiAnswersExhausted, SINGLE_KINDS, question_identity, text_identity
 from .ocr import OcrError, OcrLine, TextOCR
 from .repair_dispatch import report_failure
@@ -120,6 +121,7 @@ class ExamProgress:
     enumeration_plan: dict[str, tuple[str, ...]] = field(default_factory=dict)
     enumeration_targets: dict[str, str] = field(default_factory=dict)
     force_multi_enumeration: set[str] = field(default_factory=set)
+    image_vlm_attempted: set[str] = field(default_factory=set)
     submission_pending: bool = False
     submission_baseline: tuple = ()
     confirmation_sent: bool = False
@@ -135,6 +137,7 @@ class ExamProgress:
     pending_recovery_feedback: set[tuple] = field(default_factory=set)
     review_all_correct: bool = False
     review_all_correct_numbers: tuple[str, ...] = ()
+    review_section_completed: bool = False
     expected_keys: tuple[str, ...] = ()
     compound: bool = False
 
@@ -198,6 +201,15 @@ class ContentTabProgress:
     ready: bool = False
 
 
+@dataclass
+class VideoTabProgress:
+    active_key: str = ""
+    visited: set[str] = field(default_factory=set)
+    last_click_key: str = ""
+    last_click_page: str = ""
+    last_click_at: float = 0.0
+
+
 class AutomationWorker(threading.Thread):
     def __init__(
         self,
@@ -227,6 +239,7 @@ class AutomationWorker(threading.Thread):
         self.logger = logging.getLogger(f"coursebot.{uuid.uuid4().hex[:8]}")
         self.log_file: Path | None = None
         self._handler: logging.Handler | None = None
+        self._collector: RunDataCollector | None = None
         self.view: PageView | None = None
         self._repair_frame: Frame | None = None
         self.sections = []
@@ -295,11 +308,15 @@ class AutomationWorker(threading.Thread):
         self._body_changed_at = 0.0
         self._pending_writeback_at = None
         self._content_tab_progress: dict[str, ContentTabProgress] = {}
+        self._video_tab_progress: dict[str, VideoTabProgress] = {}
         self._last_popup_probe_at = 0.0
         self._popup_unreadable_since = None
         self._focus_generation = 0
         self._exam_scan_context = None
         self._visual_task_evidence: tuple[str, bool] | None = None
+        self._video_reveal_attempts: dict[str, int] = {}
+        self._video_reveal_page = ""
+        self._last_video_reveal_at = 0.0
 
     # ------------------------------------------------------------------ 基础
     def _setup_logging(self) -> None:
@@ -310,15 +327,30 @@ class AutomationWorker(threading.Thread):
         self.logger.addHandler(self._handler)
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
+        self._attach_collector_log()
 
     def _log(self, text: str, level: str = "info") -> None:
         getattr(self.logger, level if level in {"debug", "info", "warning", "error"} else "info")(text)
         self.queue.put({"type": "log", "level": level, "text": text})
 
+    def _attach_collector_log(self) -> None:
+        collector = getattr(self, "_collector", None)
+        if collector is not None and self.log_file is not None:
+            try:
+                collector.attach_run_log(self.log_file)
+            except Exception:
+                pass
+
     def _emit(self, kind: str | None = None, **payload: Any) -> None:
         if kind:
             payload["type"] = kind
         self.queue.put(payload)
+        collector = getattr(self, "_collector", None)
+        if collector is not None:
+            try:
+                collector.record_ui_event(kind or str(payload.get("type") or ""), payload)
+            except Exception:
+                pass
 
     def _status(
         self,
@@ -451,6 +483,12 @@ class AutomationWorker(threading.Thread):
             self._emit("preview", jpeg=data)
 
     def _save_debug(self, frame: Frame, view: PageView | None, tag: str) -> None:
+        collector = getattr(self, "_collector", None)
+        if collector is not None:
+            try:
+                collector.record_image(frame.image, tag, source="debug", frame=frame)
+            except Exception:
+                pass
         if not self.settings.save_debug_frames:
             return
         try:
@@ -472,6 +510,19 @@ class AutomationWorker(threading.Thread):
 
     # ------------------------------------------------------------------ 启动
     def run(self) -> None:
+        collector = start_collector(self.settings)
+        self._collector = collector
+        try:
+            self._run_inner()
+        finally:
+            if collector is not None:
+                try:
+                    collector.close(reason=self._stop_reason)
+                except Exception:
+                    pass
+            self._collector = None
+
+    def _run_inner(self) -> None:
         failure = None
         navigation_failure = False
         try:
@@ -485,6 +536,9 @@ class AutomationWorker(threading.Thread):
                 self._log(
                     f"LLM：{self.settings.model} / Key {masked_key(self.settings.api_key)}"
                 )
+            collector = getattr(self, "_collector", None)
+            if collector is not None:
+                self._log(f"运行数据采集：仅本机压缩保存到 {collector.run_dir}")
             if self.settings.dry_run:
                 self._log("试运行模式：只识别、不点击", "warning")
             self._preflight()
@@ -536,6 +590,22 @@ class AutomationWorker(threading.Thread):
             pending = bool(self._popup_pending_submission is not None or
                            self._exam_progress and self._exam_progress.submission_pending)
             screenshot = self._repair_frame.image if self._repair_frame is not None else None
+            collector = getattr(self, "_collector", None)
+            if collector is not None and self._repair_frame is not None:
+                try:
+                    collector.record_image(
+                        self._repair_frame.image,
+                        "failure",
+                        source="failure",
+                        frame=self._repair_frame,
+                        extra={
+                            "reason": self._stop_reason,
+                            "navigation": bool(navigation_failure),
+                            "pending_submission": pending,
+                        },
+                    )
+                except Exception:
+                    pass
             delivery = report_failure(self.settings, LOG_DIR, failure, view=self.view, navigation=navigation_failure,
                                       pending_submission=pending, screenshot=screenshot, run_log=self.log_file,
                                       notify=lambda message, level: self._emit("log", text=message, level=level))
@@ -1406,7 +1476,10 @@ class AutomationWorker(threading.Thread):
             if self._incomplete_snapshot_since is None:
                 self._incomplete_snapshot_since = now
             if now - self._incomplete_snapshot_since < 10:
-                self._status("scanning", "等待整页任务清单完整，不执行输入")
+                problem = snapshot.problem if isinstance(snapshot.problem, str) else ""
+                self._status("scanning", problem if problem.startswith(
+                                 ("当前活动页是考试页面", "当前活动页是浏览器错误页"))
+                             else "等待整页任务清单完整，不执行输入")
                 return True
             raise NavigationFailed(snapshot.problem or "无法确认完整章节身份和视频清单")
         self._incomplete_snapshot_since = None
@@ -1444,6 +1517,7 @@ class AutomationWorker(threading.Thread):
         if snapshot.page_key != self._course_controller.page_key:
             if snapshot.page_key.split('@')[0] != self._course_controller.page_key.split('@')[0]:
                 self._chapter_quiz_done = False
+                self._video_tab_progress.clear()
             self._reset_video_tracking()
             self._video_retry_count = 0
             self._last_video_retry = 0
@@ -1481,6 +1555,10 @@ class AutomationWorker(threading.Thread):
             # 已通过测验且当前知识正文已确认加载：不再重复切回已选中的学习知识标签，
             # 交给现有待办/页尾门槛决定是否离开；当前节仍有待办时仍保持等待与拦截。
             return self._open_accessible_pending(snapshot)
+        if (decision.action in {Action.WAIT, Action.STOP}
+                and self._reveal_accessible_unloaded_video(
+                    snapshot, decision.video_key, time.monotonic())):
+            return True
         if decision.action is Action.STOP:
             raise NavigationFailed(decision.reason)
         if decision.action is Action.LEGACY_PAGE:
@@ -1536,6 +1614,8 @@ class AutomationWorker(threading.Thread):
                 self._sleep(1)
                 return True
             if current_pending and not self._chapter_quiz_done:
+                if self._advance_accessible_video_tab(snapshot, now):
+                    return True
                 if self._pending_writeback_at is None:
                     self._pending_writeback_at = now
                 if now - self._pending_writeback_at > 30:
@@ -1546,6 +1626,60 @@ class AutomationWorker(threading.Thread):
             self._pending_writeback_at = None
             return self._open_accessible_pending(snapshot)
         return False
+
+    def _advance_accessible_video_tab(self, snapshot: CourseSnapshot, now: float) -> bool:
+        """同一节有多个视频卡片标签时，逐个切换未访问卡片，不把未加载卡片当作已完成。"""
+        if self.settings.dry_run or snapshot.popup_quiz or not snapshot.complete:
+            return False
+        tabs = [tab for tab in snapshot.video_tabs
+                if tab.token and tab.enabled is not False]
+        if len(tabs) < 2:
+            return False
+        scope = snapshot.page_key.split("@")[0]
+        chapter = scope.split(":")[-1]
+        if not any(row.key == f"cur{chapter}" for row in snapshot.pending):
+            return False
+        progress = self._video_tab_progress.setdefault(scope, VideoTabProgress())
+        by_key = {tab.key: tab for tab in tabs}
+        if progress.last_click_at and snapshot.page_key != progress.last_click_page:
+            progress.last_click_at = 0.0
+            progress.last_click_key = ""
+            progress.last_click_page = ""
+        if progress.last_click_at and now - progress.last_click_at < 4:
+            self._status("scanning", "等待视频标签切换后重新盘点正文", duration=0)
+            return True
+        selected = [tab for tab in tabs if tab.selected is True]
+        current = selected[0] if len(selected) == 1 else None
+        if current is None:
+            suffix = snapshot.page_key.rsplit("@", 1)[1] if "@" in snapshot.page_key else ""
+            if suffix.isdigit():
+                # 卡片 iframe 的 num 从 0 开始；标签栏按 DOM 顺序从 1 编号。
+                card_ordinal = int(suffix) + 1
+                current = next((tab for tab in tabs if tab.ordinal == card_ordinal), None)
+        if current is None and progress.active_key in by_key:
+            current = by_key[progress.active_key]
+        if current is not None:
+            progress.visited.add(current.key)
+            progress.active_key = current.key
+        candidates = [tab for tab in tabs if tab.key not in progress.visited]
+        if not candidates:
+            return False
+        target = candidates[0]
+        success = self._activate_accessible(target.token, f"当前章节视频标签:{target.key}")
+        attempted = success or getattr(self, "_last_accessible_action_attempted", False)
+        if not attempted:
+            return True
+        progress.visited.add(target.key)
+        progress.active_key = target.key
+        progress.last_click_key = target.key
+        progress.last_click_page = snapshot.page_key
+        progress.last_click_at = now
+        self._pending_writeback_at = None
+        if success:
+            self._reset_video_tracking()
+            self._log(f"本节仍有目录待办，已切换到未访问的视频标签：{target.label}")
+            self._status("scanning", f"切换到本节视频标签：{target.label}", duration=0)
+        return True
 
     def _probe_accessible_popup(self, snapshot: CourseSnapshot, now: float) -> bool:
         """视频弹层未必暴露到 UIA；定期独立 OCR 检查，不依赖 popup_quiz 标记。"""
@@ -1585,6 +1719,61 @@ class AutomationWorker(threading.Thread):
             return replace(snapshot, videos=[replace(snapshot.videos[0], completed=evidence[1], task_required=True)],
                            diagnostics={**snapshot.diagnostics, 'visual_task_status': evidence[1]})
         return snapshot
+
+    def _accessible_video_needs_reveal(self, video) -> bool:
+        if video.player_offscreen is True:
+            return True
+        if not video.player_bounds:
+            return False
+        left, top, right, bottom = video.player_bounds
+        visible_width = min(right, self.window.right) - max(left, self.window.left)
+        visible_height = min(bottom, self.window.bottom) - max(top, self.window.top)
+        return visible_width < 100 or visible_height < 80
+
+    def _reveal_accessible_unloaded_video(self, snapshot: CourseSnapshot,
+                                          preferred_key: str, now: float) -> bool:
+        """待播视频在屏幕外时控件可能尚未加载；只滚动正文显露，不点击旧按钮。"""
+        if self.settings.dry_run or snapshot.popup_quiz:
+            return False
+        pending_exam = self._exam_progress
+        if (pending_exam and pending_exam.submission_pending
+                and (not pending_exam.scope or pending_exam.scope == snapshot.page_key.split('@')[0])):
+            return False
+        if snapshot.page_key != self._video_reveal_page:
+            self._video_reveal_page = snapshot.page_key
+            self._video_reveal_attempts.clear()
+        for video in snapshot.videos:
+            if video.finished or video.play_token or video.paused is True:
+                self._video_reveal_attempts.pop(video.key, None)
+        pending = [video for video in snapshot.videos
+            if not video.finished and not video.play_token and video.paused is not True
+            and video.player_token and self._accessible_video_needs_reveal(video)
+            and (not preferred_key or video.key == preferred_key)]
+        if not pending:
+            return False
+        video = pending[0]
+        attempts = self._video_reveal_attempts.get(video.key, 0)
+        if attempts >= 3 or now - self._last_video_reveal_at < 0.8:
+            return False
+        self._video_reveal_attempts[video.key] = attempts + 1
+        self._last_video_reveal_at = now
+        revealed = False
+        try:
+            revealed = self._browser_reader.reveal(video.player_token)
+        except AccessibilityActionError as exc:
+            self._log(f'显露待播视频控件失败，作废旧位置后重读：{exc}', 'warning')
+        if not revealed:
+            x = self.window.left + int(self.window.width * 0.42)
+            y = self.window.top + int(self.window.height * 0.58)
+            try:
+                self._scroll_screen(x, y, -3)
+            except Exception as exc:
+                self._log(f'滚动正文显露待播视频失败：{exc}', 'warning')
+        self._log(f'第 {video.order} 个待播视频尚未显露播放控件，滚动正文显露后重新盘点'
+                  f'（{attempts + 1}/3）')
+        self._status('scanning', f'滚动正文显露第 {video.order} 个视频')
+        self._sleep(.5)
+        return True
 
     def _activate_accessible(self, token: str, identity: str) -> bool:
         """失败后只重新观察，不在旧控件上重复切换播放或重复导航。"""
@@ -1917,6 +2106,8 @@ class AutomationWorker(threading.Thread):
             if self._recover_accessible_content(snapshot):
                 return True
             now = time.monotonic()
+            if self._advance_accessible_video_tab(snapshot, now):
+                return True
             if self._pending_writeback_at is None:
                 self._pending_writeback_at = now
             if now-self._pending_writeback_at > 30:
@@ -2104,6 +2295,7 @@ class AutomationWorker(threading.Thread):
 
     def _navigate_footer(self, snapshot: CourseSnapshot) -> bool:
         snapshot = self._verified_document_snapshot(snapshot)
+        origin_key = snapshot.page_key
         self._record_validation_completion(snapshot)
         if not self.settings.auto_next or (self.settings.max_sections > 0 and
                 self.sections_finished >= self.settings.max_sections):
@@ -2148,6 +2340,15 @@ class AutomationWorker(threading.Thread):
                 self._reset_video_tracking()
                 self._emit('stats',sections=self.sections_finished,quizzes=self.quizzes_solved)
                 self._log('已确认页尾导航进入新章节，重新盘点正文','success')
+                return True
+            if (check.complete and check.page_key and check.page_key != fresh.page_key
+                    and (fresh.page_key == origin_key or check.page_key != origin_key)):
+                # 页尾顺序入口先推进到同章下一张卡片（例如知识→测验）时，页面身份只变
+                # @card 后缀；这是真实页面变化，不能当作未导航而停止。重新盘点再由下一张
+                # 卡片离开本章，不计入新章节完成数，也不重复点击。
+                self._pending_writeback_at = None
+                self._reset_video_tracking()
+                self._log('已确认页尾进入同章下一卡片，重新盘点正文（未计新章节）')
                 return True
         raise NavigationFailed('已操作页尾，但未确认章节改变；停止重复点击')
 
@@ -2574,6 +2775,24 @@ class AutomationWorker(threading.Thread):
         self.logger.info('性能扫描 total=%.3fs ocr=%.3fs vision=%.3fs native=%.3fs tiles=%s',
             native_done-started, ocr_done-started, analyzed-ocr_done, native_done-analyzed, diag.get('tiles','?'))
         self.view = view
+        collector = getattr(self, "_collector", None)
+        if collector is not None:
+            try:
+                collector.record_scan(
+                    frame,
+                    view,
+                    lines=lines,
+                    diagnostics=raw_diag,
+                    timings={
+                        "total": native_done - started,
+                        "ocr": ocr_done - started,
+                        "vision": analyzed - ocr_done,
+                        "native": native_done - analyzed,
+                    },
+                    extra={"track_time": bool(track_time)},
+                )
+            except Exception:
+                pass
         if diag:
             profile = (diag.get('width'), diag.get('height'), diag.get('tiles'))
             if profile != getattr(self, '_ocr_profile', None):
@@ -3284,14 +3503,22 @@ class AutomationWorker(threading.Thread):
         self._log(f'已确认当前章节测验通过：{evidence}', 'success')
         return True
 
+    @staticmethod
+    def _current_section_completed(view: PageView) -> bool:
+        if view.current_idx is None or not 0 <= view.current_idx < len(view.sections):
+            return False
+        if not str(view.current_evidence or '').startswith('highlight:'):
+            return False
+        row = view.sections[view.current_idx]
+        return row.completed is True and row.pending_tasks in (None, 0)
+
     def _confirm_review_all_correct(
         self, view: PageView, frame: Frame, progress: ExamProgress | None,
         origin: str = '', *, scanned: bool = False,
     ) -> bool:
-        """通过后的只读批改页可能隐藏选项且无任务点标记；仅整页逐题判对可确认。"""
+        """通过后的只读批改页可能隐藏选项且无任务点标记；须有整页核验证据。"""
         if (progress is None or not view.exam.review or view.exam.confirm
-                or view.exam.retry_required or view.exam.submit is not None
-                or not view.exam.result or self._browser_reader is None):
+                or view.exam.retry_required or self._browser_reader is None):
             return False
         origin = origin or self._course_controller.page_key
         snapshot = self._browser_reader.read()
@@ -3307,30 +3534,30 @@ class AutomationWorker(threading.Thread):
         if snapshot.quiz_completed is True:
             evidence = 'current-chapter-task-completed'
         else:
-            if snapshot.quiz_submit_token:
-                return False
-            diagnostics = snapshot.diagnostics if isinstance(snapshot.diagnostics, dict) else {}
-            keys = diagnostics.get('exam_expected_question_keys')
-            total = diagnostics.get('exam_top_level_total')
-            if (diagnostics.get('exam_structure_complete') is not True
-                    or not isinstance(keys, (list, tuple)) or not keys
-                    or any(not isinstance(key, str) or not key for key in keys)
-                    or len(set(keys)) != len(keys)
-                    or type(total) is not int or total <= 0
-                    or (view.exam.total is not None and view.exam.total != total)):
-                return False
-            evidence = 'all-graded-questions-correct'
             if not scanned:
                 try:
                     frame, view, _ = self._collect_exam_review(progress)
                 except NavigationFailed:
                     return False
-            if (not progress.review_all_correct
-                    or not progress.review_all_correct_numbers
-                    or set(keys) != set(progress.review_all_correct_numbers)):
+            if (not view.exam.review or view.exam.confirm or view.exam.retry_required):
                 return False
-            if (not view.exam.review or view.exam.confirm or view.exam.retry_required
-                    or view.exam.submit is not None or not view.exam.result):
+            diagnostics = snapshot.diagnostics if isinstance(snapshot.diagnostics, dict) else {}
+            keys = diagnostics.get('exam_expected_question_keys')
+            total = diagnostics.get('exam_top_level_total')
+            evidence = ''
+            if (diagnostics.get('exam_structure_complete') is True
+                    and isinstance(keys, (list, tuple)) and keys
+                    and all(isinstance(key, str) and key for key in keys)
+                    and len(set(keys)) == len(keys)
+                    and type(total) is int and total > 0
+                    and (view.exam.total is None or view.exam.total == total)
+                    and progress.review_all_correct
+                    and progress.review_all_correct_numbers
+                    and set(keys) == set(progress.review_all_correct_numbers)):
+                evidence = 'all-graded-questions-correct'
+            elif progress.review_section_completed:
+                evidence = 'completed-section-full-review'
+            if not evidence:
                 return False
         for target in (caller_view, view):
             target.exam.passed = target.exam.result = True
@@ -3379,10 +3606,20 @@ class AutomationWorker(threading.Thread):
         progress.enumeration_plan.clear()
         progress.enumeration_targets.clear()
         if self.settings.exam_enumerate_wrong:
+            for review_item in progress.review_items.values():
+                image_question = getattr(review_item, 'question', None)
+                if (getattr(image_question, 'image_options', False)
+                        and getattr(image_question, 'kind', '') == '多选题'):
+                    image_identity = question_identity(image_question)
+                    if image_identity:
+                        progress.force_multi_enumeration.add(image_identity)
             try:
                 plan = progress.memory.wrong_answer_plan(progress.review_items.values(),
                     enable_multi=True, multi_after=2, force_multi=progress.force_multi_enumeration)
             except MultiAnswersExhausted as exc:
+                if any(getattr(getattr(item, 'question', None), 'image_options', False)
+                        for item in progress.review_items.values()):
+                    raise NavigationFailed(f'{exc}；未改选或提交') from exc
                 self._stop_reason = str(exc)
                 self._log(self._stop_reason, 'warning')
                 raise StopAutomation() from exc
@@ -3425,6 +3662,7 @@ class AutomationWorker(threading.Thread):
             progress.review_feedback.clear()
         progress.review_all_correct = False
         progress.review_all_correct_numbers = ()
+        progress.review_section_completed = False
         frame = self._scroll_exam_to_top()
         view = self._scan(frame)
         previous = None
@@ -3434,6 +3672,8 @@ class AutomationWorker(threading.Thread):
         saw_review = False
         saw_result = False
         saw_retry_required = False
+        saw_confirm = False
+        saw_section_completed = False
         diagnostics = []
         graded = set()
         seen_numbers = set()
@@ -3442,6 +3682,8 @@ class AutomationWorker(threading.Thread):
             saw_review |= view.exam.review
             saw_result |= view.exam.result
             saw_retry_required |= view.exam.retry_required or view.exam.retry_dialog
+            saw_confirm |= view.exam.confirm
+            saw_section_completed |= self._current_section_completed(view)
             if view.exam.total and progress.total and view.exam.total != progress.total:
                 raise NavigationFailed('同次批改盘点题量发生变化，保留旧记忆等待核验')
             progress.bind_structure(view.exam)
@@ -3497,7 +3739,7 @@ class AutomationWorker(threading.Thread):
         missing = [number for number in expected_numbers if number not in graded]
         expected = set(expected_numbers)
         all_correct = bool(
-            expected_numbers and saw_review and saw_result and not saw_retry_required
+            expected_numbers and saw_review and not saw_retry_required
             and set(feedback_verdicts) == expected
             and all('correct' in feedback_verdicts[number]
                 and not (feedback_verdicts[number] & {'wrong', 'partial'})
@@ -3505,8 +3747,19 @@ class AutomationWorker(threading.Thread):
         if all_correct:
             progress.review_all_correct = True
             progress.review_all_correct_numbers = tuple(expected_numbers)
+        section_completed = bool(
+            expected_numbers and saw_review and saw_section_completed
+            and not saw_retry_required and not saw_confirm
+            and expected <= seen_numbers
+            and set(feedback_verdicts) == expected
+            and all(feedback_verdicts[number] & {'correct', 'wrong', 'partial'}
+                for number in expected_numbers))
+        progress.review_section_completed = section_completed
         if graded - expected:
             raise NavigationFailed('批改题号超出当前题量，保留旧记忆等待核验')
+        if section_completed and not all_correct:
+            self._log(f"整页批改 {len(feedback_verdicts)}/{last} 题与目录完成标记一致；确认当前测验已通过", 'success')
+            return frame, view, saw_review
         if missing or not graded:
             if all_correct:
                 self._log(f"整页批改核验 {len(expected_numbers)}/{last} 题均为判对；确认当前测验已通过", 'success')
@@ -3926,6 +4179,17 @@ class AutomationWorker(threading.Thread):
                     raise NavigationFailed('上次提交结果尚未确认，继续等待平台反馈，未重复提交')
             if self._exam_needs_retry(view, progress):
                 return self._retry_failed_exam(view, frame, progress)
+            if (view.exam.review and not view.exam.confirm and not view.exam.retry_required
+                    and self._browser_reader is not None
+                    and (progress.in_retry or not view.exam.result)
+                    and self._confirm_review_all_correct(view, frame, progress)):
+                # 通过后的批改页可能没有“已完成/得分”横幅（例如整页只有我的答案、
+                # 目录完成勾和逐题判对）。必须在处理题目/旧枚举计划前确认完成，
+                # 否则重做后的通过页会被当成待作答页面并触发旧身份不匹配。
+                progress.submission_pending = False
+                self._chapter_quiz_done = True
+                self._status("exam", "章节测验已完成" if self.verify_exam_only else "章节测验已完成，准备下一节")
+                return True
             if view.exam.result and view.exam.review and not progress.in_retry and self._browser_reader is not None:
                 frame = self._scroll_exam_to_top()
                 view = self._scan(frame)
@@ -3979,13 +4243,24 @@ class AutomationWorker(threading.Thread):
                 if view.exam.confirm:
                     progress.submission_pending = True
                     raise ExamRoundRestart(view, frame, progress)
-                if self._exam_result_ready(view) and not progress.in_retry:
-                    score = self._exam_score(view)
-                    if not self._chapter_quiz_done:
-                        self._log(f"章节测验提交成功{('：' + score) if score else ''}", "success")
-                    self._chapter_quiz_done = True
-                    self._status("exam", "章节测验已完成")
-                    return True
+                if view.exam.result and not progress.in_retry:
+                    if self._exam_result_ready(view):
+                        score = self._exam_score(view)
+                        if not self._chapter_quiz_done:
+                            self._log(f"章节测验提交成功{('：' + score) if score else ''}", "success")
+                        self._chapter_quiz_done = True
+                        self._status("exam", "章节测验已完成")
+                        return True
+                    if (view.exam.review and self._browser_reader is not None
+                            and not view.exam.confirm and not view.exam.retry_required):
+                        if self._confirm_review_all_correct(view, frame, progress):
+                            score = self._exam_score(view)
+                            if not self._chapter_quiz_done:
+                                self._log(f"章节测验提交成功{('：' + score) if score else ''}", "success")
+                            self._chapter_quiz_done = True
+                            self._status("exam", "章节测验已完成")
+                            return True
+                        raise NavigationFailed('结果页已出现，但尚未确认当前测验通过状态；未重复作答或提交')
                 if view.exam.alert:
                     self._log(f"提交提示：{view.exam.alert}", "warning")
                     ok = find_button(view.lines, ["确定", "确认"], exact=True)
@@ -4024,6 +4299,23 @@ class AutomationWorker(threading.Thread):
                         continue
                     question = ChoiceQuestion.from_exam(q)
                     if question is None:
+                        if (getattr(q, 'image_options', False)
+                                or (q.kind in ('单选题', '多选题', '判断题')
+                                    and len(q.options) >= 2
+                                    and all(not compact_text(option.text) for option in q.options))):
+                            if not q.complete:
+                                # 图片题可能只是还在屏幕外；先走正常滚动补全，
+                                # 不把暂时未完整显示当成无法作答的终局。
+                                continue
+                            reason = (
+                                f"章节测验第 {q.number} 题图片选项未形成可作答结构，"
+                                "无法继续尝试或枚举；未改选或提交"
+                            )
+                            self._stop_reason = reason
+                            self._log(reason, 'warning')
+                            self._status("exam", "测验图片题结构异常，交给自动排障")
+                            self._save_debug(frame, view, f"exam_unsupported_options_{q.number}")
+                            raise NavigationFailed(reason)
                         continue
                     options = {option.letter: option.text for option in q.options}
                     existing = {opt.letter for opt in q.options if opt.selected}
@@ -4077,6 +4369,10 @@ class AutomationWorker(threading.Thread):
                     answer = None
                     try:
                         if not allowed:
+                            if q.image_options:
+                                raise NavigationFailed(
+                                    f"第 {q.number} 题图片选项已被全部判错，无法继续枚举；未改选或提交"
+                                )
                             raise LLMError("平台判错记录覆盖了本题全部选项，需检查批改识别")
                         try:
                             decision = choose_before_model(
@@ -4091,24 +4387,58 @@ class AutomationWorker(threading.Thread):
                             mode = ('多选独立枚举下一未失败整组' if q.kind == '多选题' else '独立尝试下一候选')
                             self._log(f"第 {q.number} 题{mode if identity in progress.enumeration_targets else '保留正确答案'}：{','.join(decision.letters)}")
                         if decision is None:
-                            if excluded:
-                                self._log(f"第 {q.number} 题排除已判错选项：{','.join(sorted(excluded))}")
-                                answer = self.llm.solve(q.text, options, kind=q.kind, excluded_letters=excluded,
-                                    feedback="只排除平台逐题明确判错的单选/判断选项；没有显示正确答案。")
+                            if q.image_options:
+                                if excluded:
+                                    self._log(f"第 {q.number} 题排除已判错选项：{','.join(sorted(excluded))}")
+                                attempt_key = identity or q.key
+                                if attempt_key not in progress.image_vlm_attempted:
+                                    progress.image_vlm_attempted.add(attempt_key)
+                                    try:
+                                        answer = self._solve_image_exam_question(q, frame, allowed)
+                                        if not question.accepts(answer.letters, allowed, rejected):
+                                            raise LLMError("本地视觉模型答案不符合当前题型或选项约束")
+                                        decision = ChoiceDecision(tuple(answer.letters), "image_vlm")
+                                    except Exception as exc:
+                                        self._log(
+                                            f"第 {q.number} 题本地视觉模型未采用：{exc}；改为图片选项枚举",
+                                            "warning",
+                                        )
+                                        answer = None
+                                        decision = None
+                                if decision is None:
+                                    fallback_letters = self._image_exam_fallback_letters(
+                                        q, question, progress, allowed, rejected
+                                    )
+                                    answer = LLMAnswer(
+                                        list(fallback_letters), "", 0.0,
+                                        "本地视觉模型未给出可用答案，按未失败候选枚举", "", 0.0,
+                                    )
+                                    decision = ChoiceDecision(
+                                        tuple(fallback_letters), "image_enumeration"
+                                    )
+                                    self._log(
+                                        f"第 {q.number} 题图片选项枚举尝试 {','.join(fallback_letters)}",
+                                        "warning",
+                                    )
                             else:
-                                if history:
-                                    summary = '；'.join(f'{",".join(answer)}：{"部分正确" if verdict=="partial" else "错误"}'
-                                        for answer,verdict in history)
-                                    feedback = (f'平台对本题历次整组答案的批改为：{summary}。'
-                                        '这只表示整组未答全对，不能据此排除任何单个选项。'
-                                        '请重新判断全部选项，结合该反馈修正答案；不要原样重复已未通过的整组答案。')
-                                    self._log(f'第 {q.number} 题匹配本题历次 {len(history)} 组未通过反馈，交原模型复核；不排除单个选项')
-                                    answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback,
-                                        rejected_answers=[answer for answer,_ in history],
-                                        retry_scope=f'{self._course_controller.page_key.split("@")[0]}:{identity}')
+                                if excluded:
+                                    self._log(f"第 {q.number} 题排除已判错选项：{','.join(sorted(excluded))}")
+                                    answer = self.llm.solve(q.text, options, kind=q.kind, excluded_letters=excluded,
+                                        feedback="只排除平台逐题明确判错的单选/判断选项；没有显示正确答案。")
                                 else:
-                                    answer = self.llm.solve(q.text, options, kind=q.kind)
-                            decision = ChoiceDecision(tuple(answer.letters), "model")
+                                    if history:
+                                        summary = '；'.join(f'{",".join(answer)}：{"部分正确" if verdict=="partial" else "错误"}'
+                                            for answer,verdict in history)
+                                        feedback = (f'平台对本题历次整组答案的批改为：{summary}。'
+                                            '这只表示整组未答全对，不能据此排除任何单个选项。'
+                                            '请重新判断全部选项，结合该反馈修正答案；不要原样重复已未通过的整组答案。')
+                                        self._log(f'第 {q.number} 题匹配本题历次 {len(history)} 组未通过反馈，交原模型复核；不排除单个选项')
+                                        answer = self.llm.solve(q.text,options,kind=q.kind,feedback=feedback,
+                                            rejected_answers=[answer for answer,_ in history],
+                                            retry_scope=f'{self._course_controller.page_key.split("@")[0]}:{identity}')
+                                    else:
+                                        answer = self.llm.solve(q.text, options, kind=q.kind)
+                                decision = ChoiceDecision(tuple(answer.letters), "model")
                         letters = list(decision.letters)
                         if letters and not question.accepts(letters, allowed, rejected):
                             raise LLMError("答案与题型或平台批改约束冲突，未点击")
@@ -4184,7 +4514,8 @@ class AutomationWorker(threading.Thread):
                     solved_here += 1
                     sources = {"confirmed": "平台判对记录", "retry_plan": "错题重做计划",
                                "current_run": "本次同题计划", "single_remaining": "批改后唯一剩余选项",
-                               "local_bank": "本地题库精确匹配", "model": "已配置的模型"}
+                               "local_bank": "本地题库精确匹配", "model": "已配置的模型",
+                               "image_vlm": "本地视觉模型", "image_enumeration": "图片选项枚举"}
                     source = sources[decision.source]
                     model_reason = getattr(answer, "reason", "")
                     explanation = model_reason or source
@@ -4436,6 +4767,59 @@ class AutomationWorker(threading.Thread):
                 return False
         return True
 
+    @staticmethod
+    def _image_exam_jpeg(q: ExamQuestion, frame: Frame) -> bytes:
+        """从当前帧裁出图片题区域，交给本地视觉模型。"""
+        xs = [q.start.x0, q.start.x1]
+        ys = [q.start.y0, q.start.y1]
+        for option in q.options:
+            xs.extend((option.line.x0, option.line.x1))
+            ys.extend((option.line.y0, option.line.y1))
+            if option.control_center is not None:
+                cx, cy = option.control_center
+                radius = option.control_radius or 0
+                xs.extend((cx - radius, cx + radius))
+                ys.extend((cy - radius, cy + radius))
+        left = max(0, min(xs) - 16)
+        top = max(0, min(ys) - 16)
+        # 选项文字与图片可能超出 OCR 行框；给足正文宽度，但不带入右侧栏。
+        right = min(frame.width, max(max(xs) + 24, int(frame.width * .72)))
+        bottom = min(frame.height, max(ys) + 16)
+        if right - left < 24 or bottom - top < 24:
+            raise LLMError(f"第 {q.number} 题图片选项区域过小，无法识别")
+        crop = frame.image[top:bottom, left:right]
+        ok, encoded = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+        if not ok:
+            raise LLMError(f"第 {q.number} 题截图编码失败，图片题改用枚举")
+        return encoded.tobytes()
+
+    def _solve_image_exam_question(self, q: ExamQuestion, frame: Frame, allowed: set[str]) -> LLMAnswer:
+        image = self._image_exam_jpeg(q, frame)
+        return self.llm.solve_image(q.text, sorted(allowed), image, q.kind)
+
+    @staticmethod
+    def _image_exam_fallback_letters(
+        q: ExamQuestion,
+        question: ChoiceQuestion,
+        progress: ExamProgress,
+        allowed: set[str],
+        rejected: set[frozenset[str]],
+    ) -> list[str]:
+        if question.kind == "多选题":
+            try:
+                letters = progress.memory.next_multi_answer(q, force=True)
+            except MultiAnswersExhausted as exc:
+                raise NavigationFailed(f"{exc}；未改选或提交") from exc
+            if not letters:
+                raise NavigationFailed(f"第 {q.number} 题图片选项没有可用的下一组候选；未改选或提交")
+            if not question.accepts(letters, allowed, rejected):
+                raise NavigationFailed(f"第 {q.number} 题图片选项的下一组候选与当前题面冲突；未改选或提交")
+            return list(letters)
+        for letter in sorted(allowed):
+            if question.accepts([letter], allowed, rejected):
+                return [letter]
+        raise NavigationFailed(f"第 {q.number} 题图片选项已无可用未判错候选；未改选或提交")
+
     def _select_exam_options(self, q: ExamQuestion, letters: list[str]) -> bool:
         desired = set(letters)
         option_map = {o.letter: o for o in q.options}
@@ -4647,6 +5031,8 @@ class AutomationWorker(threading.Thread):
             view = self._scan(frame)
         if self._exam_result_ready(view) or self._confirm_exam_result(view, origin):
             return frame, view
+        if self._confirm_review_all_correct(view, frame, progress, origin):
+            return frame, view
         self._save_debug(frame, view, 'exam_submission_pending')
         raise NavigationFailed('提交后未确认结果或有效提示，已保留页面并停止重复提交')
 
@@ -4830,10 +5216,12 @@ class AutomationWorker(threading.Thread):
         # OCR 可能把小号选项与大号讲义合框，控件尺寸不能随异常行高一起放大。
         reference = max(12, min(96, min(heights, default=28)))
         ordered = sorted(quiz.options, key=lambda option: option.line.cy)
+        # 漏掉“C、”等字母前缀的无标签恢复项正文会右移；圆钮仍与其余选项同列。
+        column_x = min((opt.line.x0 for opt in quiz.options), default=0)
         for index, opt in enumerate(ordered):
             line = opt.line
             margin = max(12, reference)
-            x0 = max(0, line.x0 - max(100, reference * 4))
+            x0 = max(0, column_x - max(100, reference * 4))
             x1 = min(w, line.x0 + reference // 2)
             y0, y1 = max(0, line.y0 - margin), min(h, line.y1 + margin)
             # 不能借用相邻选项的圆钮，尤其不能把 B 的按钮配给大框中的 A。
@@ -4852,7 +5240,7 @@ class AutomationWorker(threading.Thread):
                 continue
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
             yy, xx = np.ogrid[:roi.shape[0], :roi.shape[1]]
-            expected_x = line.x0 - 42 * max(.45, reference / 28)
+            expected_x = column_x - 42 * max(.45, reference / 28)
             candidates = []
             for x, y, radius in circles[0]:
                 dx = abs(x + x0 - expected_x)
@@ -4881,10 +5269,12 @@ class AutomationWorker(threading.Thread):
         try:
             hsv = cv2.cvtColor(frame.image, cv2.COLOR_BGR2HSV)
             h, w = hsv.shape[:2]
+            # 复选框按整列左对齐；漏掉字母前缀的恢复项正文会右移，不能据此偏移控件列。
+            column_x = min(opt.line.x0 for opt in quiz.options)
             for opt in quiz.options:
                 y = int(opt.line.cy)
-                x1 = max(0, int(opt.line.x0) - 20)
-                x0 = max(0, int(opt.line.x0) - 95)
+                x1 = max(0, int(column_x) - 20)
+                x0 = max(0, int(column_x) - 95)
                 y0, y1 = max(0, y - 22), min(h, y + 22)
                 if x1 <= x0 or y1 <= y0:
                     continue
@@ -4909,10 +5299,11 @@ class AutomationWorker(threading.Thread):
             return set()
         return selected
 
-    def _click_popup_option(self, opt) -> None:
+    def _click_popup_option(self, opt, column_x: int | None = None) -> None:
         """点复选框本身，而不是文字中心；不同播放器只有方框可勾选。"""
         scale = max(0.9, opt.line.height / 28.0)
-        x = self.window.left + max(8, int(opt.line.x0) - int(42 * scale))
+        anchor = opt.line.x0 if column_x is None else column_x
+        x = self.window.left + max(8, int(anchor) - int(42 * scale))
         y = self.window.top + opt.line.cy
         self._click_screen(x, y, f"弹题选项 {opt.letter}")
 
@@ -4942,7 +5333,7 @@ class AutomationWorker(threading.Thread):
                 if (not refreshed.detected or refreshed.kind != quiz.kind or
                         compact_text(refreshed.question) != compact_text(quiz.question) or
                         set(refreshed.option_map()) != set(quiz.option_map())):
-                    self._save_debug(frame, "popup_radio_context_changed")
+                    self._save_debug(frame, self.view, "popup_radio_context_changed")
                     return frame, False
                 quiz.options = refreshed.options
                 quiz.submit = refreshed.submit
@@ -4950,7 +5341,7 @@ class AutomationWorker(threading.Thread):
         if confirmed:
             self._log(f"已确认选中弹题选项 {letter}")
         else:
-            self._save_debug(frame, "popup_radio_unconfirmed")
+            self._save_debug(frame, self.view, "popup_radio_unconfirmed")
         return frame, confirmed
 
     def _submit_popup_answer(self, quiz: QuizView) -> tuple[Frame, str, QuizView | None]:
@@ -5019,10 +5410,11 @@ class AutomationWorker(threading.Thread):
                     "error",
                 )
                 return frame, False
+            column_x = min(opt.line.x0 for opt in quiz.options) if quiz.options else None
             for opt in quiz.options:
                 want = opt.letter in desired
                 if want != (opt.letter in selected):
-                    self._click_popup_option(opt)
+                    self._click_popup_option(opt, column_x)
                     self._sleep(0.025)
             self._sleep(0.08)
             frame = self._grab()

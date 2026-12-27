@@ -50,6 +50,25 @@ class PopupResultScopeTests(unittest.TestCase):
         ):
             self.assertIsNone(find_popup_result_button(rejected, 2560, 1528))
 
+    def test_observed_bottom_result_bar_is_recognized_before_remaining_options(self):
+        lines = [
+            line('判断题', 244, 575, 68, 28),
+            line('A、对', 333, 692, 59, 25),
+            line('B、错', 336, 763, 55, 25),
+            line('正确答案：B', 282, 1409, 108, 23),
+            line('真遗憾，再接再厉！', 1451, 1468, 175, 26),
+            line('知识点回看', 1689, 1470, 79, 21),
+            line('继续学习', 1840, 1469, 65, 21),
+        ]
+        button = lines[-1]
+        self.assertIs(find_popup_result_button(lines, 2560, 1528), button)
+        result = detect_quiz(lines, 2560, 1528)
+        self.assertTrue(result.is_result)
+        self.assertEqual(result.kind, '结果')
+        self.assertEqual(result.result_verdict, 'wrong')
+        self.assertEqual(result.options, [])
+        self.assertIs(result.next_button, button)
+
     def test_observed_lecture_answer_and_completion_rule_are_not_a_result(self):
         lines = [line('完成条件', 438, 458, 96, 30),
                  line('观看时长需≥总时长的90%(未完成任务点前,当前视频不可拖拽、观看时不可离开或将页面最小化)',

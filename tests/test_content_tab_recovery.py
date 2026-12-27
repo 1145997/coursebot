@@ -241,6 +241,34 @@ class ContentTabRecoveryTests(unittest.TestCase):
         w._activate_accessible.assert_not_called()
         self.assertEqual(s.pending[0].key, 'curnext')
 
+    def test_paged_exam_page_stops_with_expected_message_instead_of_generic_navigation_failure(self):
+        problem = "当前活动页是考试页面；自动学习未操作试卷，请切回课程学习页或使用“开始分页考试”"
+        s = CourseSnapshot("", complete=False, problem=problem,
+                           diagnostics={"active_page": "paged_exam"})
+        w, _ = setup()
+        w._ensure_foreground = Mock(return_value=True)
+        with patch('coursebot.automation.time.monotonic', return_value=100):
+            self.assertTrue(w._accessible_video_tick(s))
+        w._status.assert_called_with("scanning", problem)
+        with patch('coursebot.automation.time.monotonic', return_value=111):
+            with self.assertRaises(NavigationFailed) as caught:
+                w._accessible_video_tick(s)
+        self.assertEqual(str(caught.exception), problem)
+
+    def test_browser_error_page_stops_with_expected_message_instead_of_generic_navigation_failure(self):
+        problem = "当前活动页是浏览器错误页（错误代码：Out of Memory）；请刷新或重新打开课程页后再继续"
+        s = CourseSnapshot("", complete=False, problem=problem,
+                           diagnostics={"active_page": "browser_error", "error_code": "Out of Memory"})
+        w, _ = setup()
+        w._ensure_foreground = Mock(return_value=True)
+        with patch('coursebot.automation.time.monotonic', return_value=100):
+            self.assertTrue(w._accessible_video_tick(s))
+        w._status.assert_called_with("scanning", problem)
+        with patch('coursebot.automation.time.monotonic', return_value=111):
+            with self.assertRaises(NavigationFailed) as caught:
+                w._accessible_video_tick(s)
+        self.assertEqual(str(caught.exception), problem)
+
     def test_unpassed_text_knowledge_page_still_opens_only_quiz_tab(self):
         s = text_content_snapshot(); w, _ = setup(s)
         w._ensure_foreground = Mock(return_value=True)

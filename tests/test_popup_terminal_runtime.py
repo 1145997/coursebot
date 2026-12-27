@@ -46,6 +46,27 @@ class PopupTerminalRuntimeTests(unittest.TestCase):
         w._click_line.assert_called_once()
         self.assertIsNone(w._popup_pending_submission)
 
+    def test_observed_bottom_result_bar_is_returned_as_result_not_unknown(self):
+        w, frame = setup()
+        lines = [
+            line('判断题', 244, 575, 68, 28),
+            line('A、对', 333, 692, 59, 25),
+            line('B、错', 336, 763, 55, 25),
+            line('正确答案：B', 282, 1409, 108, 23),
+            line('真遗憾，再接再厉！', 1451, 1468, 175, 26),
+            line('知识点回看', 1689, 1470, 79, 21),
+            line('继续学习', 1840, 1469, 65, 21),
+        ]
+        result = PageView(2560, 1528, lines, quiz=detect_quiz(lines, 2560, 1528))
+        self.assertTrue(result.quiz.is_result)
+        w._scan.return_value = result
+        _, state, found = w._submit_popup_answer(answerable())
+        self.assertEqual(state, 'result')
+        self.assertIs(found, result.quiz)
+        self.assertEqual(found.result_verdict, 'wrong')
+        self.assertIsNone(w._popup_pending_submission)
+        w._click_line.assert_called_once()
+
     def test_terminal_wrong_is_continued_once_without_reenumerating_five_options_or_claiming_correct(self):
         w, frame = setup(); result = terminal_view(leftovers=True)
         w._submit_popup_answer = Mock(return_value=(frame, 'result', result.quiz))

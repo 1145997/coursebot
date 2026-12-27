@@ -17,6 +17,9 @@ class CourseVideo:
     error_text: str = ""
     task_required: bool | None = None
     playback_finished: bool = False
+    player_token: str = ""
+    player_bounds: tuple[float, float, float, float] | None = None
+    player_offscreen: bool | None = None
 
     @property
     def finished(self) -> bool:
@@ -50,6 +53,18 @@ class PendingChapter:
     token: str
 
 
+@dataclass(frozen=True)
+class VideoTab:
+    """正文标签栏里的一个视频卡片入口；不根据标签名推断其任务是否完成。"""
+    key: str
+    label: str
+    token: str
+    ordinal: int = 0
+    selected: bool | None = None
+    offscreen: bool | None = None
+    enabled: bool | None = None
+
+
 @dataclass
 class CourseSnapshot:
     page_key: str
@@ -61,6 +76,7 @@ class CourseSnapshot:
     quiz_tab_token: str = ""
     popup_quiz: bool = False
     video_tab_selected: bool | None = None
+    video_tabs: list[VideoTab] = field(default_factory=list)
     diagnostics: dict = field(default_factory=dict)
     page_kind: str = "unknown"
     next_token: str = ""

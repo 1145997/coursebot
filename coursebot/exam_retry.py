@@ -27,9 +27,13 @@ class MultiAnswersExhausted(ValueError):
     """真实批改已覆盖本题全部非空整组，须等待新证据，不再重复候选。"""
 
 
+_TRAILING_PUNCTUATION = '.。．,，;；:：、!！?？…'
+
+
 def text_identity(text: str) -> str:
-    # 保留减号等有语义的标点，不能把不同题目或选项合并。
-    return ''.join(normalize_text(text).casefold().split())
+    # 保留减号等有语义的标点，不能把不同题目或选项合并；只忽略末尾句读标点，
+    # 避免 OCR 在滚屏/裁切时漏掉末尾句号，把同一题判成题面变化。
+    return ''.join(normalize_text(text).casefold().split()).rstrip(_TRAILING_PUNCTUATION)
 
 
 def question_identity(question) -> str:

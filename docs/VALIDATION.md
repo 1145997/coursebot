@@ -1,5 +1,25 @@
 # 本轮验证记录
 
+## exp.66 公开预发布版：图片选项题 VLM、运行数据采集与累积修复
+
+2026-12-27 将 exp.60–exp.65 的本地累积和后续实页修复合并为公开预发布版。
+
+图片选项题：
+
+- 使用 2026-12-26 17:13 的 2560×1528 章节测验截图及同页 CourseSnapshot 回放，当前 `apply_native_exam_controls` 将 Q1 的 3 个可见、无可读文字的图片控件行识别为 `image_options=True`，生成占位选项并保留完整性阻止（第 4 项在视口外时 `complete=False`）；原有原生空标签 OCR 测试保持空文本、不自动完成。
+- 真实 Q1 裁图通过 `LLMClient.solve_image` 向本地 Ollama `qwen2.5vl:3b` 发一次请求，返回 A（confidence 0.95，约 46.1 秒）；`tests/test_image_option_exam_stop.py` 15 项覆盖图片识别、只尝试一次、VLM 失败后枚举、图片题不调用文本模型、HTTP 不重试和缺模型不发请求。
+- 2026-12-26 19:47 被旧逻辑误判为图片的页面用当前 OCR/解析回放，返回可读 A.2/B.3/C.4/D.5、`image_options=False`；实机继续运行该页并通过章节测验。
+- 真实图片题在自动答题流程中整题端到端仍未再次实机命中；当前依据是上述离线回放、真实本地视觉模型请求和图片题分支回归。
+
+运行数据采集：
+
+- 高级页改为可滚动 Canvas。1250×830 主窗口下内容需 520 px、可见 378 px，滚到底按钮可达；1080×720 下也可滚动；默认关闭，打开/保存/重开配置可回读，「采集目录」入口可调用。
+- 用 2026-12-27 的一张真实 2560×1528 失败帧运行 `start_collector`/`record_scan`：OCR 67 行，生成 1 个 308,235 字节 JPEG（原 PNG 截图 574,363 字节）、5,476 字节 gzip 事件和 gzip 运行日志；元数据无 API 密钥，预览二进制事件被跳过，`record_scan` 约 0.204 秒。
+- `tests/test_run_data_collection.py` 6 项覆盖默认关闭、压缩事件和去重、敏感字段去除、采集失败隔离、worker 启动/收尾生命周期和预览事件跳过；GUI 布局与真实截图采集冒烟使用临时脚本，不写入仓库。
+- 多视频卡片标签、弹题噪声/未标注选项/单选框/拆分成功结果、已完成测验批改恢复等新增回归均并入全量测试。
+
+全量 `python -X utf8 -m unittest discover -s tests` 1207 项通过；`python -m compileall -q coursebot main.py tests` 与 `git diff --check` 通过。公开构建和 GitHub Release 的 ZIP/源码包以 Release 资产为准。
+
 ## exp.65 单题分页考试
 
 合并另一工作区的 exp.64 监视浮窗、DSH 排障和自动继续，以及同目录中尚未提交的章节识别修复。分页考试使用单独入口，排障后先确认起始题号再重启这条流程。

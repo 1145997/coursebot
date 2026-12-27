@@ -3,6 +3,7 @@ __pycache__/
 config.json
 config.broken.json
 logs/
+collected/
 .venv/
 venv/
 *.log
